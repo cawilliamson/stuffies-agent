@@ -1018,13 +1018,26 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) -> Option<(u16, u16)> {
 
     frame.render_widget(Paragraph::new(tab_bar(app, screen.tabs.width)), screen.tabs);
 
-    let border = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(RULE));
-    let inner = border.inner(screen.transcript);
-    frame.render_widget(border, screen.transcript);
-    transcript(frame, inner, app);
+    // a session that has not been asked anything yet opens on the greeting, and a greeting
+    // is not a transcript: it is drawn on the pane rather than inside a frame. that puts the
+    // wordmark on the pane's first row instead of one row down behind a border, and there is
+    // nothing in an empty transcript for a frame to hold.
+    let greeting = !app
+        .tab()
+        .transcript
+        .iter()
+        .any(|entry| entry.role == app::Role::User);
+    if greeting {
+        transcript(frame, screen.transcript, app);
+    } else {
+        let border = Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(RULE));
+        let inner = border.inner(screen.transcript);
+        frame.render_widget(border, screen.transcript);
+        transcript(frame, inner, app);
+    }
 
     let cursor = composer(frame, screen.composer, app);
     // work in progress reads as a moving bar along the composer's edge, the way a browser

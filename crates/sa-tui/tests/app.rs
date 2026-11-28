@@ -203,6 +203,7 @@ fn the_tab_bar_is_one_row_of_lit_and_dim_tabs() {
     app.tab_mut().cwd = "/tmp/one".to_owned();
     app.add_tab("session-two", "m");
     app.tab_mut().cwd = "/tmp/two".to_owned();
+    app.tab_mut().push(Role::User, "hello");
 
     let backend = TestBackend::new(100, 24);
     let mut terminal = Terminal::new(backend).expect("terminal");
@@ -830,6 +831,7 @@ fn reasoning_is_always_grey_and_the_divider_matches_its_frame() {
 #[test]
 fn a_standalone_reasoning_frame_is_grey() {
     let mut app = App::new("s", "deepseek-v4");
+    app.tab_mut().push(Role::User, "hello");
     app.tab_mut().push(Role::Thinking, "pondering");
 
     let backend = TestBackend::new(100, 20);
@@ -1041,6 +1043,7 @@ fn markdown_bold_is_rendered_as_bold_without_markers() {
 #[test]
 fn long_text_is_truncated_inside_the_frame_not_wrapped_outside_it() {
     let mut app = App::new("s", "m");
+    app.tab_mut().push(Role::User, "hello");
     app.tab_mut().push(
         Role::Assistant,
         "The user just says hello. I should respond briefly. Maybe check the workspace? \
@@ -3243,6 +3246,7 @@ fn a_file_deployed_elsewhere_names_the_directory_it_lives_in() {
 #[test]
 fn a_markdown_table_is_drawn_as_a_table() {
     let mut app = App::new("s", "m");
+    app.tab_mut().push(Role::User, "hello");
     app.tab_mut().push(
         Role::Assistant,
         "before\n| name | tokens |\n| --- | ---: |\n| AGENTS.md | 1074 |\n| SOUL.md | 240 |\nafter",
@@ -3450,6 +3454,7 @@ fn a_long_tool_output_is_shown_in_full_across_rows() {
 #[test]
 fn a_fenced_code_block_is_drawn_as_code_without_its_fences() {
     let mut app = App::new("s", "m");
+    app.tab_mut().push(Role::User, "hello");
     app.tab_mut().push(
         Role::Assistant,
         "Here is the file:\n\n```php\n<?php\necho 1;\n?>\n```\n",
@@ -4481,4 +4486,29 @@ fn the_new_tab_button_stands_clear_of_the_last_tab() {
             );
         }
     }
+}
+
+/// the greeting sits on the pane rather than inside a frame, so the wordmark starts on the
+/// pane's first row. framed, it began one row lower, behind a border around nothing.
+#[test]
+fn the_greeting_starts_on_the_panes_first_row() {
+    let mut app = App::new("session-abcdef", "m");
+    let shown = screen(&mut app, 100, 24);
+    let chars: Vec<char> = shown.chars().collect();
+    let rows: Vec<String> = chars
+        .chunks(100)
+        .map(|row| row.iter().collect::<String>())
+        .collect();
+
+    // row 0 is the tab strip; the wordmark's first row follows it directly.
+    assert!(
+        rows[1].contains("____"),
+        "the wordmark starts on the pane's first row:\n{}",
+        rows[1]
+    );
+    assert!(
+        !rows[1].contains('\u{256d}'),
+        "the greeting is not framed:\n{}",
+        rows[1]
+    );
 }
