@@ -2315,10 +2315,6 @@ impl App {
                 KeyCode::Char('c' | 'd') => Action::Quit,
                 // plain ctrl+n / ctrl+w, with the shifted forms accepted as aliases.
                 KeyCode::Char('n' | 'N' | 't' | 'T') => Action::NewTab,
-                // ctrl+tab walks the tabs forward and ctrl+shift+tab back, for terminals
-                // that report a tab with the modifier rather than a back tab.
-                KeyCode::Tab | KeyCode::Char('\t') | KeyCode::BackTab if shift => Action::PrevTab,
-                KeyCode::Tab | KeyCode::Char('\t') | KeyCode::BackTab => Action::NextTab,
                 KeyCode::Char('-' | 'z') => {
                     self.tab_mut().undo();
                     Action::None

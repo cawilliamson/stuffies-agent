@@ -313,7 +313,7 @@ fn suggestion_list(frame: &mut Frame<'_>, above: Rect, title: &str, items: Vec<S
 pub const CLOSE_GLYPH: &str = "\u{2715}";
 const CLOSE_CELLS: usize = 4;
 pub const NEW_TAB_GLYPH: &str = "+";
-const NEW_TAB_CELLS: usize = 2;
+const NEW_TAB_CELLS: usize = 3;
 
 /// one cell run in the tab strip: a tab's chip, its close button, the new-tab button, or one
 /// of the markers that says more tabs are hidden behind an edge.
@@ -356,7 +356,7 @@ fn tab_chips(app: &App, width: u16) -> Vec<Chip> {
         // the chip against a marker loses the padding the marker already provides, so the
         // strip reads `\u{2039}12 ... 18\u{203a}` rather than `\u{2039} 12 ... 18 \u{203a}`.
         let first = offset == 0 && start > 0;
-        let last = index + 1 == end && end < labels.len();
+        let last = index + 1 == end;
         let lead = if first { "" } else { " " };
         let trail = if last { "" } else { " " };
         let active = index == app.active;
@@ -396,11 +396,10 @@ fn tab_chips(app: &App, width: u16) -> Vec<Chip> {
     // than stranded at the far edge of an empty bar. the cells it needs are kept clear of the
     // tabs above, whatever the bar's width.
     //
-    // a tab's close button already closes the run with a space, so the button only supplies
-    // its own where the hidden-tabs marker sits in front of it.
-    let lead = if end < labels.len() { " " } else { "" };
+    // it always keeps a space in front of it. without one it sat flush against the active
+    // tab's coloured block and read as part of that tab rather than as its own button.
     chips.push(Chip {
-        text: format!("{lead}{NEW_TAB_GLYPH}"),
+        text: format!(" {NEW_TAB_GLYPH}"),
         style: Style::default().fg(app::FAINT),
         hit: Some(Hit::NewTab),
     });

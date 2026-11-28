@@ -91,26 +91,6 @@ fn shift_tab_requests_the_next_tab() {
         app.on_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT)),
         Action::NextTab
     );
-    // ctrl+tab is the same next tab, reported as a tab with the modifier.
-    assert_eq!(
-        app.on_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::CONTROL)),
-        Action::NextTab
-    );
-    // and ctrl+shift+tab walks the same strip backwards.
-    assert_eq!(
-        app.on_key(KeyEvent::new(
-            KeyCode::Tab,
-            KeyModifiers::CONTROL | KeyModifiers::SHIFT
-        )),
-        Action::PrevTab
-    );
-    assert_eq!(
-        app.on_key(KeyEvent::new(
-            KeyCode::BackTab,
-            KeyModifiers::CONTROL | KeyModifiers::SHIFT
-        )),
-        Action::PrevTab
-    );
 }
 
 #[test]
@@ -4472,4 +4452,33 @@ fn the_attachment_preview_goes_when_the_prompt_does() {
     assert_eq!(app.tab().attachments.len(), 1);
     app.on_key(key(KeyCode::Enter));
     assert_eq!(app.tab().attachments.len(), 1, "the bytes are still there");
+}
+
+/// the new-tab button is its own control. drawn flush against the last tab's close glyph it
+/// reads as part of that tab, which is what it used to do.
+#[test]
+fn the_new_tab_button_stands_clear_of_the_last_tab() {
+    let mut app = many_tabs();
+    for active in [0usize, 14, 29] {
+        app.switch_tab(active);
+        for width in [40u16, 60, 80, 120, 200] {
+            let row = strip(&mut app, width);
+            let drawn = row.trim_end();
+            let mut chars = drawn.chars().rev();
+            assert_eq!(
+                chars.next(),
+                Some('+'),
+                "the button is the last thing drawn at width {width}:\n{row}"
+            );
+            assert_eq!(
+                chars.next(),
+                Some(' '),
+                "the button needs a space before it at width {width}:\n{row}"
+            );
+            assert!(
+                !row.contains("\u{2715}+"),
+                "the button is crowded against the close glyph at width {width}:\n{row}"
+            );
+        }
+    }
 }
