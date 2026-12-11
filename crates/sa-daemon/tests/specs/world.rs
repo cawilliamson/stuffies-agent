@@ -17,7 +17,7 @@ use sa_proto::session::{Event, SessionState};
 use serde_json::{json, Value};
 
 /// one scenario's world.
-#[derive(Default, cucumber::World)]
+#[derive(Default)]
 pub struct Spec {
     /// the directory the scenario works in, which is also the workspace a tool sees.
     pub dir: Option<tempfile::TempDir>,

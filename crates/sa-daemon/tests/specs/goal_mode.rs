@@ -1,12 +1,10 @@
 //! the goal loop: a session is nudged until `goal_done`, and stops when it should (spec 5.7).
 
-use cucumber::{then, when};
 use serde_json::json;
 
 use crate::world::{says, Spec};
 
-#[when("the daemon restarts with an open goal")]
-fn a_restart_with_an_open_goal(world: &mut Spec) {
+pub(crate) fn a_restart_with_an_open_goal(world: &mut Spec) {
     let id = world.ensure_session();
     world
         .ensure_manager()
@@ -14,8 +12,7 @@ fn a_restart_with_an_open_goal(world: &mut Spec) {
         .expect("goal");
 }
 
-#[then("`goal.status` reports the same text, nudge count and cap as before")]
-fn the_goal_survives_a_restart(world: &mut Spec) {
+pub(crate) fn the_goal_survives_a_restart(world: &mut Spec) {
     // the state is derived from the log, so a second read is the same read.
     let id = world.session.clone().expect("a session");
     let first = world.ensure_manager().goal_status(&id).expect("status");
@@ -26,8 +23,7 @@ fn the_goal_survives_a_restart(world: &mut Spec) {
     assert_eq!(first.text, "ship the thing");
 }
 
-#[when("two clients ask for `goal.status`")]
-fn two_clients_ask(world: &mut Spec) {
+pub(crate) fn two_clients_ask(world: &mut Spec) {
     let id = world.ensure_session();
     world
         .ensure_manager()
@@ -38,21 +34,18 @@ fn two_clients_ask(world: &mut Spec) {
     world.rendered = Some(format!("{}:{}", one.iterations, two.iterations));
 }
 
-#[then("both are answered from the same log-derived state")]
-fn both_are_the_same(world: &mut Spec) {
+pub(crate) fn both_are_the_same(world: &mut Spec) {
     let rendered = world.rendered.clone().expect("a status step comes first");
     let (one, two) = rendered.split_once(':').expect("one:two");
     assert_eq!(one, two);
 }
 
-#[when("`goal.set` is called with whitespace only")]
-fn a_blank_goal(world: &mut Spec) {
+pub(crate) fn a_blank_goal(world: &mut Spec) {
     let id = world.ensure_session();
     world.rpc("goal.set", json!({"session_id": id, "text": "   "}));
 }
 
-#[when("a goal is set and no turn is started")]
-fn a_goal_with_no_turn(world: &mut Spec) {
+pub(crate) fn a_goal_with_no_turn(world: &mut Spec) {
     let id = world.ensure_session();
     world
         .ensure_manager()
@@ -60,16 +53,14 @@ fn a_goal_with_no_turn(world: &mut Spec) {
         .expect("goal");
 }
 
-#[then("no turn runs")]
-fn no_turn_runs(world: &mut Spec) {
+pub(crate) fn no_turn_runs(world: &mut Spec) {
     assert_eq!(
         world.of_kind(sa_proto::session::kinds::TURN_STARTED).len(),
         0
     );
 }
 
-#[when("a turn under a goal is cancelled")]
-fn a_cancelled_turn_under_a_goal(world: &mut Spec) {
+pub(crate) fn a_cancelled_turn_under_a_goal(world: &mut Spec) {
     let id = world.ensure_session();
     world
         .ensure_manager()
@@ -87,8 +78,7 @@ fn a_cancelled_turn_under_a_goal(world: &mut Spec) {
     std::thread::sleep(std::time::Duration::from_millis(300));
 }
 
-#[then("no `goal.nudged` is appended and the goal stays open")]
-fn no_nudge_after_a_cancel(world: &mut Spec) {
+pub(crate) fn no_nudge_after_a_cancel(world: &mut Spec) {
     assert!(world
         .of_kind(sa_proto::session::kinds::GOAL_NUDGED)
         .is_empty());
@@ -102,8 +92,7 @@ fn no_nudge_after_a_cancel(world: &mut Spec) {
     );
 }
 
-#[when("a turn under an open goal completes without `goal_done`")]
-async fn a_turn_without_goal_done(world: &mut Spec) {
+pub(crate) async fn a_turn_without_goal_done(world: &mut Spec) {
     let id = world.ensure_session();
     world
         .ensure_manager()
@@ -114,8 +103,7 @@ async fn a_turn_without_goal_done(world: &mut Spec) {
     std::thread::sleep(std::time::Duration::from_millis(200));
 }
 
-#[then("`goal.nudged` is appended and a follow-up carrying the nudge text is queued")]
-fn the_nudge_is_queued(world: &mut Spec) {
+pub(crate) fn the_nudge_is_queued(world: &mut Spec) {
     let nudged = world.of_kind(sa_proto::session::kinds::GOAL_NUDGED);
     assert_eq!(nudged.len(), 1, "{nudged:?}");
     let started = world.of_kind(sa_proto::session::kinds::TURN_STARTED);
@@ -126,8 +114,7 @@ fn the_nudge_is_queued(world: &mut Spec) {
     assert!(prompt.contains("Keep working on the goal"), "{prompt}");
 }
 
-#[when("the first nudge is queued")]
-fn the_first_nudge(world: &mut Spec) {
+pub(crate) fn the_first_nudge(world: &mut Spec) {
     a_turn_without_goal_done_sync(world);
 }
 
@@ -170,8 +157,7 @@ fn futures_block(world: &mut Spec, prompt: &str) {
     }
 }
 
-#[then("its text carries no iteration count")]
-fn the_first_nudge_has_no_count(world: &mut Spec) {
+pub(crate) fn the_first_nudge_has_no_count(world: &mut Spec) {
     let started = world.of_kind(sa_proto::session::kinds::TURN_STARTED);
     let prompt = started
         .last()
@@ -180,8 +166,7 @@ fn the_first_nudge_has_no_count(world: &mut Spec) {
     assert!(!prompt.contains("Nudge 1 of"), "{prompt}");
 }
 
-#[when("a second or later nudge is queued")]
-fn a_second_nudge(world: &mut Spec) {
+pub(crate) fn a_second_nudge(world: &mut Spec) {
     let id = world.ensure_session();
     world
         .ensure_manager()
@@ -191,8 +176,7 @@ fn a_second_nudge(world: &mut Spec) {
     futures_block(world, "go");
 }
 
-#[then("its text carries the iteration number and tells the model to change approach")]
-fn the_second_nudge_has_a_count(world: &mut Spec) {
+pub(crate) fn the_second_nudge_has_a_count(world: &mut Spec) {
     let started = world.of_kind(sa_proto::session::kinds::TURN_STARTED);
     let prompt = started
         .iter()
@@ -205,8 +189,7 @@ fn the_second_nudge_has_a_count(world: &mut Spec) {
     );
 }
 
-#[when("two or fewer nudges remain")]
-fn the_last_nudges(world: &mut Spec) {
+pub(crate) fn the_last_nudges(world: &mut Spec) {
     let id = world.ensure_session();
     world
         .ensure_manager()
@@ -216,8 +199,7 @@ fn the_last_nudges(world: &mut Spec) {
     futures_block(world, "go");
 }
 
-#[then("the nudge text says the loop is about to stop")]
-fn the_nudge_warns(world: &mut Spec) {
+pub(crate) fn the_nudge_warns(world: &mut Spec) {
     let started = world.of_kind(sa_proto::session::kinds::TURN_STARTED);
     let prompt = started
         .iter()
@@ -227,8 +209,7 @@ fn the_nudge_warns(world: &mut Spec) {
     assert!(prompt.contains("one of the last"), "{prompt}");
 }
 
-#[when("the nudge count reaches the cap")]
-fn the_cap_is_reached(world: &mut Spec) {
+pub(crate) fn the_cap_is_reached(world: &mut Spec) {
     let id = world.ensure_session();
     world
         .ensure_manager()
@@ -239,8 +220,7 @@ fn the_cap_is_reached(world: &mut Spec) {
     futures_block(world, "again");
 }
 
-#[then("`goal.stopped` with reason `exhausted` is appended and the next turn queues no nudge")]
-fn the_goal_is_exhausted(world: &mut Spec) {
+pub(crate) fn the_goal_is_exhausted(world: &mut Spec) {
     let stopped = world.of_kind(sa_proto::session::kinds::GOAL_STOPPED);
     let event = stopped.first().expect("goal.stopped");
     assert_eq!(event["reason"], json!("exhausted"));
@@ -248,8 +228,7 @@ fn the_goal_is_exhausted(world: &mut Spec) {
     assert_eq!(nudges, 1, "the cap did not hold");
 }
 
-#[when("a goal is set after a previous goal was stopped")]
-fn a_goal_after_a_stop(world: &mut Spec) {
+pub(crate) fn a_goal_after_a_stop(world: &mut Spec) {
     let id = world.ensure_session();
     world
         .ensure_manager()
@@ -262,16 +241,14 @@ fn a_goal_after_a_stop(world: &mut Spec) {
         .expect("goal");
 }
 
-#[then("`goal.status` reports zero nudges spent")]
-fn the_new_goal_starts_clean(world: &mut Spec) {
+pub(crate) fn the_new_goal_starts_clean(world: &mut Spec) {
     let id = world.session.clone().expect("a session");
     let status = world.ensure_manager().goal_status(&id).expect("status");
     assert_eq!(status.iterations, 0);
     assert_eq!(status.text, "second");
 }
 
-#[when("the model calls `goal_done` with a summary")]
-fn goal_done_with_a_summary(world: &mut Spec) {
+pub(crate) fn goal_done_with_a_summary(world: &mut Spec) {
     let id = world.ensure_session();
     world
         .ensure_manager()
@@ -283,16 +260,14 @@ fn goal_done_with_a_summary(world: &mut Spec) {
     );
 }
 
-#[then("`goal.status` reports that summary and the loop is no longer active")]
-fn the_goal_is_done(world: &mut Spec) {
+pub(crate) fn the_goal_is_done(world: &mut Spec) {
     let id = world.session.clone().expect("a session");
     let status = world.ensure_manager().goal_status(&id).expect("status");
     assert_eq!(status.summary.as_deref(), Some("shipped"));
     assert!(!status.active);
 }
 
-#[when("the model calls `goal_done` naming what blocks it")]
-fn goal_done_with_a_blocker(world: &mut Spec) {
+pub(crate) fn goal_done_with_a_blocker(world: &mut Spec) {
     let id = world.ensure_session();
     world
         .ensure_manager()
@@ -304,32 +279,28 @@ fn goal_done_with_a_blocker(world: &mut Spec) {
     );
 }
 
-#[then("the loop ends and the blocker is the recorded summary")]
-fn the_blocker_is_the_summary(world: &mut Spec) {
+pub(crate) fn the_blocker_is_the_summary(world: &mut Spec) {
     let id = world.session.clone().expect("a session");
     let status = world.ensure_manager().goal_status(&id).expect("status");
     assert_eq!(status.summary.as_deref(), Some("blocked: no token"));
     assert!(!status.active);
 }
 
-#[when("`goal_done` is called with an empty summary")]
-async fn goal_done_with_no_summary(world: &mut Spec) {
+pub(crate) async fn goal_done_with_no_summary(world: &mut Spec) {
     world.ensure_session();
     world
         .call_tool("goal_done", json!({"summary": "   "}))
         .await;
 }
 
-#[then("it fails as an argument error and no event is appended")]
-fn the_empty_summary_is_refused(world: &mut Spec) {
+pub(crate) fn the_empty_summary_is_refused(world: &mut Spec) {
     assert!(world.refused().contains("empty"), "{}", world.refused());
     assert!(world
         .of_kind(sa_proto::session::kinds::GOAL_DONE)
         .is_empty());
 }
 
-#[when("`goal.stop` is called")]
-fn goal_stop(world: &mut Spec) {
+pub(crate) fn goal_stop(world: &mut Spec) {
     let id = world.ensure_session();
     world
         .ensure_manager()
@@ -338,8 +309,7 @@ fn goal_stop(world: &mut Spec) {
     world.ensure_manager().stop_goal(&id, "user").expect("stop");
 }
 
-#[then("`goal.stopped` carries reason `user` and the loop is no longer active")]
-fn the_goal_is_stopped(world: &mut Spec) {
+pub(crate) fn the_goal_is_stopped(world: &mut Spec) {
     let stopped = world.of_kind(sa_proto::session::kinds::GOAL_STOPPED);
     assert_eq!(stopped[0]["reason"], json!("user"));
     let id = world.session.clone().expect("a session");
@@ -352,8 +322,7 @@ fn the_goal_is_stopped(world: &mut Spec) {
     );
 }
 
-#[when("`goal.status` is asked while a goal is open")]
-fn status_of_an_open_goal(world: &mut Spec) {
+pub(crate) fn status_of_an_open_goal(world: &mut Spec) {
     let id = world.ensure_session();
     world
         .ensure_manager()
@@ -362,10 +331,211 @@ fn status_of_an_open_goal(world: &mut Spec) {
     world.rpc("goal.status", json!({"session_id": id}));
 }
 
-#[then("the result carries the text, the nudges spent and the cap")]
-fn the_status_carries_the_goal(world: &mut Spec) {
+pub(crate) fn the_status_carries_the_goal(world: &mut Spec) {
     let result = world.result();
     assert_eq!(result["text"], json!("ship the thing"), "{result}");
     assert_eq!(result["iterations"], json!(0), "{result}");
     assert_eq!(result["max_iterations"], json!(5), "{result}");
+}
+
+// ---- the scenarios, as tests ----
+
+/// A restarted daemon resumes the loop
+///
+/// Requirement: Goal state lives in the log
+/// `goal.set`, `goal.nudged`, `goal.done` and `goal.stopped` SHALL record everything the loop
+/// knows. Its state SHALL be derived by reading the last of each, and nothing about a goal SHALL be
+/// held beside the log or written into the workspace.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restarted_daemon_resumes_the_loop() {
+    let mut world = crate::world::Spec::default();
+    crate::goal_mode::a_restart_with_an_open_goal(&mut world);
+    crate::goal_mode::the_goal_survives_a_restart(&mut world);
+}
+
+/// A second client sees the same loop
+///
+/// Requirement: Goal state lives in the log
+/// `goal.set`, `goal.nudged`, `goal.done` and `goal.stopped` SHALL record everything the loop
+/// knows. Its state SHALL be derived by reading the last of each, and nothing about a goal SHALL be
+/// held beside the log or written into the workspace.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_client_sees_the_same_loop() {
+    let mut world = crate::world::Spec::default();
+    crate::goal_mode::two_clients_ask(&mut world);
+    crate::goal_mode::both_are_the_same(&mut world);
+}
+
+/// An empty goal is refused
+///
+/// Requirement: Setting a goal
+/// `goal.set` SHALL accept the goal text and an optional nudge cap, default 20, and SHALL record
+/// them. Empty text SHALL be refused with `-32602`. Setting a goal SHALL NOT itself start a turn.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_empty_goal_is_refused() {
+    let mut world = crate::world::Spec::default();
+    crate::goal_mode::a_blank_goal(&mut world);
+    crate::common::it_is_refused_as_invalid(&mut world);
+}
+
+/// A goal does not start work
+///
+/// Requirement: Setting a goal
+/// `goal.set` SHALL accept the goal text and an optional nudge cap, default 20, and SHALL record
+/// them. Empty text SHALL be refused with `-32602`. Setting a goal SHALL NOT itself start a turn.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_goal_does_not_start_work() {
+    let mut world = crate::world::Spec::default();
+    crate::goal_mode::a_goal_with_no_turn(&mut world);
+    crate::goal_mode::no_turn_runs(&mut world);
+}
+
+/// A cancelled turn spends no nudge
+///
+/// Requirement: Nudges follow a finished turn only
+/// A nudge SHALL be queued only after a turn that ran to its own end. A cancel, a timeout, a failed
+/// checkpoint or an endpoint error SHALL leave the goal open without spending a nudge.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancelled_turn_spends_no_nudge() {
+    let mut world = crate::world::Spec::default();
+    crate::goal_mode::a_cancelled_turn_under_a_goal(&mut world);
+    crate::goal_mode::no_nudge_after_a_cancel(&mut world);
+}
+
+/// A completed turn earns a nudge
+///
+/// Requirement: Nudges follow a finished turn only
+/// A nudge SHALL be queued only after a turn that ran to its own end. A cancel, a timeout, a failed
+/// checkpoint or an endpoint error SHALL leave the goal open without spending a nudge.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_completed_turn_earns_a_nudge() {
+    let mut world = crate::world::Spec::default();
+    crate::goal_mode::a_turn_without_goal_done(&mut world).await;
+    crate::goal_mode::the_nudge_is_queued(&mut world);
+}
+
+/// The first nudge is plain
+///
+/// Requirement: Nudge text names the failure mode
+/// The first nudge SHALL state the goal and that exploratory progress is not completion. Later
+/// nudges SHALL carry the iteration count and the cap, SHALL say that an approach that already
+/// failed must change, and SHALL warn when only a few nudges remain. A blocker SHALL be presented
+/// as a valid outcome when named.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_first_nudge_is_plain() {
+    let mut world = crate::world::Spec::default();
+    crate::goal_mode::the_first_nudge(&mut world);
+    crate::goal_mode::the_first_nudge_has_no_count(&mut world);
+}
+
+/// A repeated approach is called out
+///
+/// Requirement: Nudge text names the failure mode
+/// The first nudge SHALL state the goal and that exploratory progress is not completion. Later
+/// nudges SHALL carry the iteration count and the cap, SHALL say that an approach that already
+/// failed must change, and SHALL warn when only a few nudges remain. A blocker SHALL be presented
+/// as a valid outcome when named.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repeated_approach_is_called_out() {
+    let mut world = crate::world::Spec::default();
+    crate::goal_mode::a_second_nudge(&mut world);
+    crate::goal_mode::the_second_nudge_has_a_count(&mut world);
+}
+
+/// The end is signposted
+///
+/// Requirement: Nudge text names the failure mode
+/// The first nudge SHALL state the goal and that exploratory progress is not completion. Later
+/// nudges SHALL carry the iteration count and the cap, SHALL say that an approach that already
+/// failed must change, and SHALL warn when only a few nudges remain. A blocker SHALL be presented
+/// as a valid outcome when named.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_end_is_signposted() {
+    let mut world = crate::world::Spec::default();
+    crate::goal_mode::the_last_nudges(&mut world);
+    crate::goal_mode::the_nudge_warns(&mut world);
+}
+
+/// An exhausted loop stops rather than circling
+///
+/// Requirement: The loop is capped
+/// When the nudge count reaches the cap the loop SHALL append `goal.stopped` with reason
+/// `exhausted` and SHALL queue no further nudge.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_exhausted_loop_stops_rather_than_circling() {
+    let mut world = crate::world::Spec::default();
+    crate::goal_mode::the_cap_is_reached(&mut world);
+    crate::goal_mode::the_goal_is_exhausted(&mut world);
+}
+
+/// A second goal inherits nothing
+///
+/// Requirement: A new goal starts at zero
+/// A nudge count SHALL belong to the goal it was spent on. A goal set after an earlier one ended
+/// SHALL start with no nudges spent, and events from the earlier goal SHALL NOT count toward it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_goal_inherits_nothing() {
+    let mut world = crate::world::Spec::default();
+    crate::goal_mode::a_goal_after_a_stop(&mut world);
+    crate::goal_mode::the_new_goal_starts_clean(&mut world);
+}
+
+/// The summary becomes the reported result
+///
+/// Requirement: Completion signal
+/// `goal_done {summary}` SHALL append `goal.done` with the summary and end the loop. It SHALL be
+/// the only thing that ends a loop early. An empty summary SHALL be an argument error.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_summary_becomes_the_reported_result() {
+    let mut world = crate::world::Spec::default();
+    crate::goal_mode::goal_done_with_a_summary(&mut world);
+    crate::goal_mode::the_goal_is_done(&mut world);
+}
+
+/// A blocker is a result
+///
+/// Requirement: Completion signal
+/// `goal_done {summary}` SHALL append `goal.done` with the summary and end the loop. It SHALL be
+/// the only thing that ends a loop early. An empty summary SHALL be an argument error.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_blocker_is_a_result() {
+    let mut world = crate::world::Spec::default();
+    crate::goal_mode::goal_done_with_a_blocker(&mut world);
+    crate::goal_mode::the_blocker_is_the_summary(&mut world);
+}
+
+/// An empty summary is refused
+///
+/// Requirement: Completion signal
+/// `goal_done {summary}` SHALL append `goal.done` with the summary and end the loop. It SHALL be
+/// the only thing that ends a loop early. An empty summary SHALL be an argument error.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_empty_summary_is_refused() {
+    let mut world = crate::world::Spec::default();
+    crate::goal_mode::goal_done_with_no_summary(&mut world).await;
+    crate::goal_mode::the_empty_summary_is_refused(&mut world);
+}
+
+/// A user stop is recorded as such
+///
+/// Requirement: Stopping a goal
+/// `goal.stop` SHALL close the loop and append `goal.stopped` with the reason, so the log says who
+/// ended it. `goal.status` SHALL report the text, the nudges spent, the cap and the result.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_user_stop_is_recorded_as_such() {
+    let mut world = crate::world::Spec::default();
+    crate::goal_mode::goal_stop(&mut world);
+    crate::goal_mode::the_goal_is_stopped(&mut world);
+}
+
+/// Status reports the whole loop
+///
+/// Requirement: Stopping a goal
+/// `goal.stop` SHALL close the loop and append `goal.stopped` with the reason, so the log says who
+/// ended it. `goal.status` SHALL report the text, the nudges spent, the cap and the result.
+#[tokio::test(flavor = "multi_thread")]
+async fn status_reports_the_whole_loop() {
+    let mut world = crate::world::Spec::default();
+    crate::goal_mode::status_of_an_open_goal(&mut world);
+    crate::goal_mode::the_status_carries_the_goal(&mut world);
 }

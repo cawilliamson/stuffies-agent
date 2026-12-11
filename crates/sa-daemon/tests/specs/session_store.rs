@@ -1,12 +1,10 @@
 //! the event log: where it lives, how it is versioned, and what a reader gets back (spec 6).
 
-use cucumber::{then, when};
 use serde_json::json;
 
 use crate::world::Spec;
 
-#[when("a daemon starts against a workspace")]
-fn a_daemon_starts(world: &mut Spec) {
+pub(crate) fn a_daemon_starts(world: &mut Spec) {
     world.ensure_session();
     let root = world.root();
     world.rendered = Some(
@@ -19,8 +17,7 @@ fn a_daemon_starts(world: &mut Spec) {
     );
 }
 
-#[then("`sa.db` and its WAL files are under the state directory and the workspace gains no file")]
-fn the_database_is_outside(world: &mut Spec) {
+pub(crate) fn the_database_is_outside(world: &mut Spec) {
     let listed = world.rendered.clone().unwrap_or_default();
     for name in ["sa.db", "sa.db-wal", "sa.db-shm"] {
         assert!(
@@ -34,8 +31,7 @@ fn the_database_is_outside(world: &mut Spec) {
     );
 }
 
-#[when("a command runs under `--standalone`")]
-fn a_standalone_command_runs(world: &mut Spec) {
+pub(crate) fn a_standalone_command_runs(world: &mut Spec) {
     // standalone opens in memory: nothing of ours appears on disk.
     let store = sa_core::store::Store::open_in_memory().expect("store");
     let id = store
@@ -54,8 +50,7 @@ fn a_standalone_command_runs(world: &mut Spec) {
     world.rendered = Some(world.root().display().to_string());
 }
 
-#[then("it opens an in-memory database and the on-disk one is not migrated or written")]
-fn it_opens_in_memory(world: &mut Spec) {
+pub(crate) fn it_opens_in_memory(world: &mut Spec) {
     let root = world
         .rendered
         .clone()
@@ -66,8 +61,7 @@ fn it_opens_in_memory(world: &mut Spec) {
     );
 }
 
-#[when("the database records a schema version this build does not know")]
-fn an_unknown_schema_version(world: &mut Spec) {
+pub(crate) fn an_unknown_schema_version(world: &mut Spec) {
     let path = world.ensure_dir().join("sa.db");
     {
         let store = sa_core::store::Store::open(&path).expect("store");
@@ -83,8 +77,7 @@ fn an_unknown_schema_version(world: &mut Spec) {
     });
 }
 
-#[then("opening fails with both versions named and no migration is attempted")]
-fn opening_fails(world: &mut Spec) {
+pub(crate) fn opening_fails(world: &mut Spec) {
     let error = world.error.clone().expect("a schema step comes first");
     assert!(
         error.contains("999"),
@@ -96,8 +89,7 @@ fn opening_fails(world: &mut Spec) {
     );
 }
 
-#[when("two appends for one session race")]
-fn two_appends_race(world: &mut Spec) {
+pub(crate) fn two_appends_race(world: &mut Spec) {
     let id = world.ensure_session();
     let manager = world.ensure_manager();
     let store = manager.store().clone();
@@ -119,8 +111,7 @@ fn two_appends_race(world: &mut Spec) {
     );
 }
 
-#[then("they receive consecutive `seq` values and both rows exist")]
-fn the_appends_are_consecutive(world: &mut Spec) {
+pub(crate) fn the_appends_are_consecutive(world: &mut Spec) {
     let seqs: Vec<u64> = world
         .rendered
         .clone()
@@ -133,15 +124,13 @@ fn the_appends_are_consecutive(world: &mut Spec) {
     assert!(world.events().len() >= 2);
 }
 
-#[when("a session's events are read in order")]
-fn events_are_read_in_order(world: &mut Spec) {
+pub(crate) fn events_are_read_in_order(world: &mut Spec) {
     world.ensure_session();
     world.record("llm.delta", json!({"text": "a"}));
     world.record("llm.delta", json!({"text": "b"}));
 }
 
-#[then("the sequence starts at 1 and has no gap")]
-fn the_sequence_has_no_gap(world: &mut Spec) {
+pub(crate) fn the_sequence_has_no_gap(world: &mut Spec) {
     let seqs: Vec<u64> = world.events().iter().map(|event| event.seq).collect();
     assert_eq!(seqs.first(), Some(&1), "{seqs:?}");
     for pair in seqs.windows(2) {
@@ -149,14 +138,12 @@ fn the_sequence_has_no_gap(world: &mut Spec) {
     }
 }
 
-#[when("any event is appended")]
-fn any_event_is_appended(world: &mut Spec) {
+pub(crate) fn any_event_is_appended(world: &mut Spec) {
     world.ensure_session();
     world.record("llm.delta", json!({"text": "a"}));
 }
 
-#[then("its stored payload contains `v` even when the caller did not set it")]
-fn the_payload_is_versioned(world: &mut Spec) {
+pub(crate) fn the_payload_is_versioned(world: &mut Spec) {
     let payload = world
         .events()
         .into_iter()
@@ -166,14 +153,12 @@ fn the_payload_is_versioned(world: &mut Spec) {
     assert_eq!(payload["v"], json!(1), "{payload}");
 }
 
-#[when("a tool output above 64 KiB is appended")]
-fn a_large_tool_output(world: &mut Spec) {
+pub(crate) fn a_large_tool_output(world: &mut Spec) {
     world.ensure_session();
     world.record("tool.completed", json!({"output": "x".repeat(70 * 1024)}));
 }
 
-#[then("the event payload carries a blob reference and the blob table holds one row whose hash matches the content")]
-fn the_payload_is_a_blob(world: &mut Spec) {
+pub(crate) fn the_payload_is_a_blob(world: &mut Spec) {
     let payload = world
         .of_kind("tool.completed")
         .into_iter()
@@ -193,16 +178,14 @@ fn the_payload_is_a_blob(world: &mut Spec) {
     );
 }
 
-#[when("the event is replayed")]
-fn the_event_is_replayed(world: &mut Spec) {
+pub(crate) fn the_event_is_replayed(world: &mut Spec) {
     world.ensure_session();
     let body = "x".repeat(70 * 1024);
     world.record("tool.completed", json!({"output": body}));
     world.rendered = Some(body);
 }
 
-#[then("the caller receives the original string, not the reference")]
-fn the_original_string_comes_back(world: &mut Spec) {
+pub(crate) fn the_original_string_comes_back(world: &mut Spec) {
     let wanted = world.rendered.clone().expect("a replay step comes first");
     let payload = world
         .of_kind("tool.completed")
@@ -216,8 +199,7 @@ fn the_original_string_comes_back(world: &mut Spec) {
     );
 }
 
-#[when("events are read with `to_seq` set")]
-fn events_are_read_to_seq(world: &mut Spec) {
+pub(crate) fn events_are_read_to_seq(world: &mut Spec) {
     world.ensure_session();
     for n in 0..5 {
         world.record("llm.delta", json!({"text": n}));
@@ -237,8 +219,7 @@ fn events_are_read_to_seq(world: &mut Spec) {
     );
 }
 
-#[then("no event with a higher `seq` is returned")]
-fn nothing_past_the_bound(world: &mut Spec) {
+pub(crate) fn nothing_past_the_bound(world: &mut Spec) {
     let seqs = world.rendered.clone().expect("a window step comes first");
     assert!(
         !seqs.split(',').any(|seq| seq == "4" || seq == "5"),
@@ -246,8 +227,7 @@ fn nothing_past_the_bound(world: &mut Spec) {
     );
 }
 
-#[when("a turn appended `tool.requested` and then the daemon died")]
-fn a_turn_died_mid_call(world: &mut Spec) {
+pub(crate) fn a_turn_died_mid_call(world: &mut Spec) {
     world.ensure_session();
     world.record("turn.started", json!({"turn_id": "t1", "prompt": "go"}));
     world.record(
@@ -256,8 +236,7 @@ fn a_turn_died_mid_call(world: &mut Spec) {
     );
 }
 
-#[then("the store reports that call id as pending for that turn")]
-fn the_call_is_pending(world: &mut Spec) {
+pub(crate) fn the_call_is_pending(world: &mut Spec) {
     let pending = world
         .ensure_manager()
         .store()
@@ -265,4 +244,135 @@ fn the_call_is_pending(world: &mut Spec) {
         .expect("open turns");
     let turn = pending.first().expect("an open turn");
     assert_eq!(turn.pending_calls, vec!["c1".to_owned()]);
+}
+
+// ---- the scenarios, as tests ----
+
+/// The database lives outside the workspace
+///
+/// Requirement: Sole source of truth
+/// The daemon SHALL keep live sessions in a sqlite database at `$XDG_STATE_HOME/stuffies-
+/// agent/sa.db`, with `SA_STATE_DIR` overriding the directory. It SHALL open it in WAL mode with
+/// synchronous commits. There SHALL be no second mutable store of session state.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_database_lives_outside_the_workspace() {
+    let mut world = crate::world::Spec::default();
+    crate::session_store::a_daemon_starts(&mut world);
+    crate::session_store::the_database_is_outside(&mut world);
+}
+
+/// Standalone never touches the on-disk database
+///
+/// Requirement: Sole source of truth
+/// The daemon SHALL keep live sessions in a sqlite database at `$XDG_STATE_HOME/stuffies-
+/// agent/sa.db`, with `SA_STATE_DIR` overriding the directory. It SHALL open it in WAL mode with
+/// synchronous commits. There SHALL be no second mutable store of session state.
+#[tokio::test(flavor = "multi_thread")]
+async fn standalone_never_touches_the_on_disk_database() {
+    let mut world = crate::world::Spec::default();
+    crate::session_store::a_standalone_command_runs(&mut world);
+    crate::session_store::it_opens_in_memory(&mut world);
+}
+
+/// A future schema is refused rather than guessed
+///
+/// Requirement: Schema versioning
+/// The store SHALL record its schema version and SHALL refuse to open a database whose version
+/// differs from the one this build expects, naming both.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_future_schema_is_refused_rather_than_guessed() {
+    let mut world = crate::world::Spec::default();
+    crate::session_store::an_unknown_schema_version(&mut world);
+    crate::session_store::opening_fails(&mut world);
+}
+
+/// Concurrent appends do not collide
+///
+/// Requirement: Event append is atomic and ordered
+/// Appending an event SHALL allocate the session's next `seq` inside one immediate transaction,
+/// store the payload as JSON, and update the session's `updated_at` in the same transaction. `seq`
+/// SHALL start at 1 and increase by one per event.
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_appends_do_not_collide() {
+    let mut world = crate::world::Spec::default();
+    crate::session_store::two_appends_race(&mut world);
+    crate::session_store::the_appends_are_consecutive(&mut world);
+}
+
+/// Sequence numbers are contiguous
+///
+/// Requirement: Event append is atomic and ordered
+/// Appending an event SHALL allocate the session's next `seq` inside one immediate transaction,
+/// store the payload as JSON, and update the session's `updated_at` in the same transaction. `seq`
+/// SHALL start at 1 and increase by one per event.
+#[tokio::test(flavor = "multi_thread")]
+async fn sequence_numbers_are_contiguous() {
+    let mut world = crate::world::Spec::default();
+    crate::session_store::events_are_read_in_order(&mut world);
+    crate::session_store::the_sequence_has_no_gap(&mut world);
+}
+
+/// An appended payload always carries its version
+///
+/// Requirement: Payload versioning
+/// Every stored payload SHALL carry a `v` field naming its payload version, written by the one
+/// append path rather than by each caller. A payload version this build does not know SHALL be
+/// refused rather than decoded best-effort.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_appended_payload_always_carries_its_version() {
+    let mut world = crate::world::Spec::default();
+    crate::session_store::any_event_is_appended(&mut world);
+    crate::session_store::the_payload_is_versioned(&mut world);
+}
+
+/// A large tool output is stored once
+///
+/// Requirement: Oversized payloads spill to blobs
+/// Any string payload field above 64 KiB SHALL be written once to the blob table and replaced in
+/// the event payload with `{"$blob": "<hex sha256>", "bytes": N}`, at any depth of the payload.
+/// Reading an event SHALL expand the reference back to the original string.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_large_tool_output_is_stored_once() {
+    let mut world = crate::world::Spec::default();
+    crate::session_store::a_large_tool_output(&mut world);
+    crate::session_store::the_payload_is_a_blob(&mut world);
+}
+
+/// A spilled payload reads back whole
+///
+/// Requirement: Oversized payloads spill to blobs
+/// Any string payload field above 64 KiB SHALL be written once to the blob table and replaced in
+/// the event payload with `{"$blob": "<hex sha256>", "bytes": N}`, at any depth of the payload.
+/// Reading an event SHALL expand the reference back to the original string.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_spilled_payload_reads_back_whole() {
+    let mut world = crate::world::Spec::default();
+    crate::session_store::the_event_is_replayed(&mut world);
+    crate::session_store::the_original_string_comes_back(&mut world);
+}
+
+/// A bounded window stops at its upper bound
+///
+/// Requirement: Event window reads
+/// The store SHALL return events after a given `seq`, optionally bounded above by `to_seq`, in
+/// ascending order, with a `more` flag when the requested limit was exceeded. A read SHALL NOT
+/// return a partial event.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bounded_window_stops_at_its_upper_bound() {
+    let mut world = crate::world::Spec::default();
+    crate::session_store::events_are_read_to_seq(&mut world);
+    crate::session_store::nothing_past_the_bound(&mut world);
+}
+
+/// An interrupted call is reported as pending
+///
+/// Requirement: Open turn detection
+/// The store SHALL report every session whose last turn event is `turn.started` rather than a
+/// terminal kind, together with the tool call ids that never received a terminal event, so recovery
+/// can close them.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_interrupted_call_is_reported_as_pending() {
+    let mut world = crate::world::Spec::default();
+    crate::session_store::a_turn_died_mid_call(&mut world);
+    crate::session_store::the_call_is_pending(&mut world);
 }

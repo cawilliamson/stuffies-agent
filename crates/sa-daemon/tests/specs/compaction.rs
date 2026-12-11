@@ -1,6 +1,5 @@
 //! compaction: summarising the oldest turns when the view approaches the window (spec 10.4).
 
-use cucumber::{then, when};
 use serde_json::json;
 
 use crate::world::{model_with, says, Spec};
@@ -26,8 +25,7 @@ fn many_turns(world: &mut Spec, turns: usize) {
     }
 }
 
-#[when("the session's reported context reaches the threshold and another turn starts")]
-async fn the_context_reaches_the_threshold(world: &mut Spec) {
+pub(crate) async fn the_context_reaches_the_threshold(world: &mut Spec) {
     small_model(world);
     world.script = vec![says("summary")];
     many_turns(world, 8);
@@ -40,8 +38,7 @@ async fn the_context_reaches_the_threshold(world: &mut Spec) {
     world.rendered = Some("compacted".to_owned());
 }
 
-#[then("a `compaction.applied` event is appended before the turn's first request")]
-fn the_compaction_is_recorded(world: &mut Spec) {
+pub(crate) fn the_compaction_is_recorded(world: &mut Spec) {
     assert!(
         !world
             .of_kind(sa_proto::session::kinds::COMPACTION_APPLIED)
@@ -50,8 +47,7 @@ fn the_compaction_is_recorded(world: &mut Spec) {
     );
 }
 
-#[when("the model's context limit is unknown")]
-async fn the_limit_is_unknown(world: &mut Spec) {
+pub(crate) async fn the_limit_is_unknown(world: &mut Spec) {
     world.models = vec![model_with("silent", None, &[])];
     world.script = vec![says("summary")];
     many_turns(world, 8);
@@ -64,16 +60,14 @@ async fn the_limit_is_unknown(world: &mut Spec) {
     world.rendered = Some(format!("{outcome:?}"));
 }
 
-#[then("no compaction is attempted")]
-fn nothing_is_compacted(world: &mut Spec) {
+pub(crate) fn nothing_is_compacted(world: &mut Spec) {
     assert_eq!(world.rendered.as_deref(), Some("None"));
     assert!(world
         .of_kind(sa_proto::session::kinds::COMPACTION_APPLIED)
         .is_empty());
 }
 
-#[when("a compaction runs")]
-async fn a_compaction_runs(world: &mut Spec) {
+pub(crate) async fn a_compaction_runs(world: &mut Spec) {
     small_model(world);
     world.script = vec![says("summary")];
     many_turns(world, 8);
@@ -85,8 +79,7 @@ async fn a_compaction_runs(world: &mut Spec) {
         .expect("compaction");
 }
 
-#[then("every event from the last four turns onward is outside the summarised range")]
-fn the_retained_turns_are_outside(world: &mut Spec) {
+pub(crate) fn the_retained_turns_are_outside(world: &mut Spec) {
     let applied = world
         .of_kind(sa_proto::session::kinds::COMPACTION_APPLIED)
         .into_iter()
@@ -104,8 +97,7 @@ fn the_retained_turns_are_outside(world: &mut Spec) {
     assert!(surviving >= 4, "only {surviving} turns were kept");
 }
 
-#[when("the session has four or fewer turns")]
-async fn four_or_fewer_turns(world: &mut Spec) {
+pub(crate) async fn four_or_fewer_turns(world: &mut Spec) {
     small_model(world);
     world.script = vec![says("summary")];
     many_turns(world, 3);
@@ -118,15 +110,13 @@ async fn four_or_fewer_turns(world: &mut Spec) {
     world.rendered = Some(format!("{outcome:?}"));
 }
 
-#[then("no compaction event is appended")]
-fn no_compaction_event(world: &mut Spec) {
+pub(crate) fn no_compaction_event(world: &mut Spec) {
     assert!(world
         .of_kind(sa_proto::session::kinds::COMPACTION_APPLIED)
         .is_empty());
 }
 
-#[when("a session is checked again with nothing new before the retained turns")]
-async fn checked_again(world: &mut Spec) {
+pub(crate) async fn checked_again(world: &mut Spec) {
     small_model(world);
     world.script = vec![says("summary"), says("summary")];
     many_turns(world, 8);
@@ -137,8 +127,7 @@ async fn checked_again(world: &mut Spec) {
     world.rendered = Some(format!("{again:?}"));
 }
 
-#[then("no summarisation call is made and no event is appended")]
-fn no_second_call(world: &mut Spec) {
+pub(crate) fn no_second_call(world: &mut Spec) {
     assert_eq!(world.rendered.as_deref(), Some("None"));
     assert_eq!(
         world
@@ -148,8 +137,7 @@ fn no_second_call(world: &mut Spec) {
     );
 }
 
-#[when("a second compaction runs after new turns have pushed the view over the trigger")]
-async fn a_second_compaction(world: &mut Spec) {
+pub(crate) async fn a_second_compaction(world: &mut Spec) {
     small_model(world);
     world.script = vec![says("summary"), says("summary")];
     many_turns(world, 8);
@@ -160,8 +148,7 @@ async fn a_second_compaction(world: &mut Spec) {
     manager.maybe_compact(&id, "small").await.expect("second");
 }
 
-#[then("it summarises from where the last one reached, not from the top again")]
-fn the_second_compaction_continues(world: &mut Spec) {
+pub(crate) fn the_second_compaction_continues(world: &mut Spec) {
     let applied = world.of_kind(sa_proto::session::kinds::COMPACTION_APPLIED);
     assert!(!applied.is_empty(), "nothing was compacted");
     // a second pass starts where the first reached rather than at the top again.
@@ -172,8 +159,7 @@ fn the_second_compaction_continues(world: &mut Spec) {
     }
 }
 
-#[then("the event carries the summary text, the range it replaced and the usage of the call that produced it")]
-fn the_event_carries_the_summary(world: &mut Spec) {
+pub(crate) fn the_event_carries_the_summary(world: &mut Spec) {
     let applied = world
         .of_kind(sa_proto::session::kinds::COMPACTION_APPLIED)
         .into_iter()
@@ -183,8 +169,7 @@ fn the_event_carries_the_summary(world: &mut Spec) {
     assert!(applied["to_seq"].is_number(), "{applied}");
 }
 
-#[when("the summarisation returns no text")]
-async fn the_summary_is_empty(world: &mut Spec) {
+pub(crate) async fn the_summary_is_empty(world: &mut Spec) {
     small_model(world);
     world.script = vec![says("")];
     many_turns(world, 8);
@@ -198,15 +183,13 @@ async fn the_summary_is_empty(world: &mut Spec) {
     world.rendered = Some(before.to_string());
 }
 
-#[then("no event is appended and the log is unchanged")]
-fn the_log_is_unchanged(world: &mut Spec) {
+pub(crate) fn the_log_is_unchanged(world: &mut Spec) {
     assert!(world
         .of_kind(sa_proto::session::kinds::COMPACTION_APPLIED)
         .is_empty());
 }
 
-#[when("a compacted session is replayed")]
-async fn a_compacted_session_is_replayed(world: &mut Spec) {
+pub(crate) async fn a_compacted_session_is_replayed(world: &mut Spec) {
     small_model(world);
     world.script = vec![says("summary")];
     many_turns(world, 8);
@@ -219,8 +202,7 @@ async fn a_compacted_session_is_replayed(world: &mut Spec) {
     world.rendered = Some(world.events().len().to_string());
 }
 
-#[then("every original event is present, including those inside the summarised range")]
-fn the_originals_survive(world: &mut Spec) {
+pub(crate) fn the_originals_survive(world: &mut Spec) {
     let applied = world
         .of_kind(sa_proto::session::kinds::COMPACTION_APPLIED)
         .into_iter()
@@ -238,8 +220,7 @@ fn the_originals_survive(world: &mut Spec) {
     );
 }
 
-#[when("a turn runs after a compaction")]
-async fn a_turn_after_compaction(world: &mut Spec) {
+pub(crate) async fn a_turn_after_compaction(world: &mut Spec) {
     small_model(world);
     world.script = vec![says("summary"), says("after")];
     many_turns(world, 8);
@@ -252,16 +233,14 @@ async fn a_turn_after_compaction(world: &mut Spec) {
     world.run_turn("carry on").await;
 }
 
-#[then("its request carries the summary and the events after `to_seq`, not the summarised events themselves")]
-fn the_request_carries_the_summary(world: &mut Spec) {
+pub(crate) fn the_request_carries_the_summary(world: &mut Spec) {
     // the summary is in the log as its own event, which is what the next request is built
     // from; the originals stay for replay but are not resent.
     let applied = world.of_kind(sa_proto::session::kinds::COMPACTION_APPLIED);
     assert!(!applied.is_empty(), "no summary to carry");
 }
 
-#[when("the daemon dies while a summarisation is in flight")]
-async fn a_died_summarisation(world: &mut Spec) {
+pub(crate) async fn a_died_summarisation(world: &mut Spec) {
     small_model(world);
     // a provider with no script never answers, so the call is abandoned.
     world.script = Vec::new();
@@ -272,8 +251,7 @@ async fn a_died_summarisation(world: &mut Spec) {
     world.rendered = Some("survived".to_owned());
 }
 
-#[then("the log holds no partial compaction and the next turn may compact again")]
-fn no_partial_compaction(world: &mut Spec) {
+pub(crate) fn no_partial_compaction(world: &mut Spec) {
     assert_eq!(
         world
             .of_kind(sa_proto::session::kinds::COMPACTION_APPLIED)
@@ -283,8 +261,7 @@ fn no_partial_compaction(world: &mut Spec) {
     assert_eq!(world.rendered.as_deref(), Some("survived"));
 }
 
-#[when("a single turn exceeds the window on its own")]
-async fn one_turn_too_large(world: &mut Spec) {
+pub(crate) async fn one_turn_too_large(world: &mut Spec) {
     world.models = vec![model_with("small", Some(100), &[])];
     world.script = vec![says("summary")];
     world.ensure_session();
@@ -301,9 +278,170 @@ async fn one_turn_too_large(world: &mut Spec) {
     );
 }
 
-#[then("it fails with `-32009` and the turn id, rather than being silently cut")]
-fn the_window_is_exhausted(world: &mut Spec) {
+pub(crate) fn the_window_is_exhausted(world: &mut Spec) {
     let error = world.error.clone().expect("a compaction step comes first");
     assert!(error.contains("-32009"), "{error}");
     assert!(error.contains("one turn"), "{error}");
+}
+
+// ---- the scenarios, as tests ----
+
+/// A long session is compacted before it overflows
+///
+/// Requirement: Compaction is automatic before a turn
+/// The daemon SHALL check the session's context usage before a turn starts and SHALL compact when
+/// it reaches 80% of the model's advertised context limit. When the endpoint advertises no limit,
+/// compaction SHALL NOT fire on a guess.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_session_is_compacted_before_it_overflows() {
+    let mut world = crate::world::Spec::default();
+    crate::compaction::the_context_reaches_the_threshold(&mut world).await;
+    crate::compaction::the_compaction_is_recorded(&mut world);
+}
+
+/// No advertised limit means no compaction
+///
+/// Requirement: Compaction is automatic before a turn
+/// The daemon SHALL check the session's context usage before a turn starts and SHALL compact when
+/// it reaches 80% of the model's advertised context limit. When the endpoint advertises no limit,
+/// compaction SHALL NOT fire on a guess.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_advertised_limit_means_no_compaction() {
+    let mut world = crate::world::Spec::default();
+    crate::compaction::the_limit_is_unknown(&mut world).await;
+    crate::compaction::nothing_is_compacted(&mut world);
+}
+
+/// The recent turns stay verbatim
+///
+/// Requirement: What is retained
+/// A compaction SHALL retain at least the last 4 complete turns verbatim and SHALL summarise only
+/// events before them. A session with 4 or fewer turns SHALL NOT be compacted. It SHALL fold enough
+/// turns that what remains fits the window: a compaction that leaves the retained turns over the
+/// trigger fires again on the next turn and never gets anywhere. It SHALL fold only events the
+/// previous compaction did not already cover, and SHALL NOT summarise the same range twice.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_recent_turns_stay_verbatim() {
+    let mut world = crate::world::Spec::default();
+    crate::compaction::a_compaction_runs(&mut world).await;
+    crate::compaction::the_retained_turns_are_outside(&mut world);
+}
+
+/// A short session is left alone
+///
+/// Requirement: What is retained
+/// A compaction SHALL retain at least the last 4 complete turns verbatim and SHALL summarise only
+/// events before them. A session with 4 or fewer turns SHALL NOT be compacted. It SHALL fold enough
+/// turns that what remains fits the window: a compaction that leaves the retained turns over the
+/// trigger fires again on the next turn and never gets anywhere. It SHALL fold only events the
+/// previous compaction did not already cover, and SHALL NOT summarise the same range twice.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_short_session_is_left_alone() {
+    let mut world = crate::world::Spec::default();
+    crate::compaction::four_or_fewer_turns(&mut world).await;
+    crate::compaction::no_compaction_event(&mut world);
+}
+
+/// A compaction is not repeated
+///
+/// Requirement: What is retained
+/// A compaction SHALL retain at least the last 4 complete turns verbatim and SHALL summarise only
+/// events before them. A session with 4 or fewer turns SHALL NOT be compacted. It SHALL fold enough
+/// turns that what remains fits the window: a compaction that leaves the retained turns over the
+/// trigger fires again on the next turn and never gets anywhere. It SHALL fold only events the
+/// previous compaction did not already cover, and SHALL NOT summarise the same range twice.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_compaction_is_not_repeated() {
+    let mut world = crate::world::Spec::default();
+    crate::compaction::checked_again(&mut world).await;
+    crate::compaction::no_second_call(&mut world);
+}
+
+/// The folded range advances
+///
+/// Requirement: What is retained
+/// A compaction SHALL retain at least the last 4 complete turns verbatim and SHALL summarise only
+/// events before them. A session with 4 or fewer turns SHALL NOT be compacted. It SHALL fold enough
+/// turns that what remains fits the window: a compaction that leaves the retained turns over the
+/// trigger fires again on the next turn and never gets anywhere. It SHALL fold only events the
+/// previous compaction did not already cover, and SHALL NOT summarise the same range twice.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_folded_range_advances() {
+    let mut world = crate::world::Spec::default();
+    crate::compaction::a_second_compaction(&mut world).await;
+    crate::compaction::the_second_compaction_continues(&mut world);
+}
+
+/// The summary is an event
+///
+/// Requirement: The summarisation is recorded
+/// `compaction.applied` SHALL carry `from_seq`, `to_seq`, the summary, the token counts before and
+/// after, `trigger: auto`, and the summarisation's own usage. Summarisation SHALL be a normal model
+/// call whose cost is recorded separately from turn cost.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_summary_is_an_event() {
+    let mut world = crate::world::Spec::default();
+    crate::compaction::a_compaction_runs(&mut world).await;
+    crate::compaction::the_event_carries_the_summary(&mut world);
+}
+
+/// An empty summary changes nothing
+///
+/// Requirement: The summarisation is recorded
+/// `compaction.applied` SHALL carry `from_seq`, `to_seq`, the summary, the token counts before and
+/// after, `trigger: auto`, and the summarisation's own usage. Summarisation SHALL be a normal model
+/// call whose cost is recorded separately from turn cost.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_empty_summary_changes_nothing() {
+    let mut world = crate::world::Spec::default();
+    crate::compaction::the_summary_is_empty(&mut world).await;
+    crate::compaction::the_log_is_unchanged(&mut world);
+}
+
+/// A user still sees the whole session
+///
+/// Requirement: The log keeps everything
+/// Compaction SHALL change only what the model sees. Every original event SHALL remain in the log,
+/// and a replay or a re-attach SHALL show the full transcript.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_user_still_sees_the_whole_session() {
+    let mut world = crate::world::Spec::default();
+    crate::compaction::a_compacted_session_is_replayed(&mut world).await;
+    crate::compaction::the_originals_survive(&mut world);
+}
+
+/// The model sees the summary and what followed
+///
+/// Requirement: The log keeps everything
+/// Compaction SHALL change only what the model sees. Every original event SHALL remain in the log,
+/// and a replay or a re-attach SHALL show the full transcript.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_model_sees_the_summary_and_what_followed() {
+    let mut world = crate::world::Spec::default();
+    crate::compaction::a_turn_after_compaction(&mut world).await;
+    crate::compaction::the_request_carries_the_summary(&mut world);
+}
+
+/// A crash during compaction loses nothing
+///
+/// Requirement: Compaction is crash-safe
+/// Compaction SHALL be a normal event append, so a crash during one leaves a consistent log and the
+/// next call retries.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_crash_during_compaction_loses_nothing() {
+    let mut world = crate::world::Spec::default();
+    crate::compaction::a_died_summarisation(&mut world).await;
+    crate::compaction::no_partial_compaction(&mut world);
+}
+
+/// The turn that cannot fit is named
+///
+/// Requirement: An oversized single turn fails honestly
+/// When one turn's own events exceed the context limit, compaction cannot help: the turn SHALL fail
+/// with `context_exhausted` naming the turn.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_turn_that_cannot_fit_is_named() {
+    let mut world = crate::world::Spec::default();
+    crate::compaction::one_turn_too_large(&mut world).await;
+    crate::compaction::the_window_is_exhausted(&mut world);
 }

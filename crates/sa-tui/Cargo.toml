@@ -11,18 +11,20 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-directories.workspace = true
 ansi-to-tui.workspace = true
 base64.workspace = true
 crossterm.workspace = true
+directories.workspace = true
 edtui.workspace = true
 futures-util.workspace = true
+gix-discover.workspace = true
+gix-hash.workspace = true
+gix-ref.workspace = true
 image.workspace = true
 infer.workspace = true
-ratatui-image.workspace = true
 ratatui.workspace = true
+ratatui-image.workspace = true
 sa-client.workspace = true
-gix = { version = "0.91", default-features = false, features = ["revision", "sha1"] }
 sa-proto.workspace = true
 serde_json.workspace = true
 termtree.workspace = true

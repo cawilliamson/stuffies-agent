@@ -1,16 +1,20 @@
 //! the spec tree, executed (spec 9).
 //!
-//! every scenario under `specs/` is a claim the build makes about the daemon. a step with no
-//! definition is a skipped step, and `fail_on_skipped` makes a skipped step a failure, so a
-//! scenario that nothing implements cannot pass. `@allow.skipped` marks the scenarios whose
-//! steps are not written yet: the gap is visible and countable rather than silent.
+//! every scenario is a `#[tokio::test]` in the module named for the feature it came from, and
+//! its doc comment carries the requirement it checks. a scenario is a claim the build makes
+//! about the daemon, so a claim the code does not meet is a red build.
+//!
+//! the allowances below are the test vocabulary's, not the daemon's: a step asserts, so it
+//! panics and unwraps, and a helper takes `&mut Spec` whether or not that step mutates it.
 #![allow(
+    clippy::assert_is_empty,
+    clippy::doc_markdown,
     clippy::expect_used,
     clippy::needless_pass_by_ref_mut,
     clippy::needless_pass_by_value,
-    clippy::assert_is_empty,
     clippy::panic,
     clippy::print_stderr,
+    clippy::redundant_pub_crate,
     clippy::too_many_lines
 )]
 
@@ -33,13 +37,3 @@ mod tools;
 mod turns;
 mod workspace;
 mod world;
-
-use cucumber::World as _;
-
-#[tokio::main]
-async fn main() {
-    world::Spec::cucumber()
-        .fail_on_skipped()
-        .run_and_exit(concat!(env!("CARGO_MANIFEST_DIR"), "/../../specs"))
-        .await;
-}

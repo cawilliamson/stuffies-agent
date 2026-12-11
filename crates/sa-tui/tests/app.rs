@@ -885,7 +885,14 @@ fn a_tool_call_and_its_output_share_one_split_frame() {
         !screen.contains("\u{256d}\u{2500} bash ls -la"),
         "the command is not repeated in the title:\n{screen}"
     );
-    assert!(screen.contains("$ ls -la"), "bash gets a prompt:\n{screen}");
+    assert!(
+        screen.contains("\u{2502} ls -la"),
+        "the command is the body, with nothing in front of it:\n{screen}"
+    );
+    assert!(
+        !screen.contains("$ "),
+        "no shell prompt is drawn:\n{screen}"
+    );
     assert!(
         !screen.contains("\u{251c}\u{2500} "),
         "the rule must carry no text:\n{screen}"
@@ -893,7 +900,7 @@ fn a_tool_call_and_its_output_share_one_split_frame() {
     assert!(screen.contains("file.txt"), "{screen}");
 
     // the invocation sits above the rule, the output below it.
-    let call_at = screen.find("$ ls -la").expect("call");
+    let call_at = screen.find("ls -la").expect("call");
     let rule_at = screen.find("\u{251c}").expect("rule");
     let out_at = screen.find("file.txt").expect("output");
     assert!(call_at < rule_at && rule_at < out_at, "{screen}");
@@ -908,7 +915,7 @@ fn a_tool_without_output_yet_is_its_own_frame() {
     );
     let screen = screen(&mut app, 100, 20);
     assert!(screen.contains("\u{256d}\u{2500} bash"), "{screen}");
-    assert!(screen.contains("$ sleep 10"), "{screen}");
+    assert!(screen.contains("\u{2502} sleep 10"), "{screen}");
     assert!(
         !screen.contains("\u{251c}"),
         "no split without a result:\n{screen}"
@@ -932,6 +939,29 @@ fn a_web_fetch_names_the_url_it_was_pointed_at() {
         screen.matches("https://example.com/a").count(),
         2,
         "the url belongs in the title and the body:\n{screen}"
+    );
+}
+
+#[test]
+fn an_edit_heading_names_the_tool_and_not_the_file_again() {
+    let mut app = App::new("s", "m");
+    app.tab_mut().on_event(
+        "tool.requested",
+        &json!({"tool": "edit", "args": {"path": "src/app.rs"}}),
+    );
+    app.tab_mut()
+        .on_event("tool.completed", &json!({"output": "wrote 2 lines"}));
+
+    let screen = screen(&mut app, 100, 20);
+    assert!(
+        screen.contains("\u{256d}\u{2500} edit \u{2500}"),
+        "the heading is the tool alone:\n{screen}"
+    );
+    // the path is the invocation above the rule, and only there.
+    assert_eq!(
+        screen.matches("src/app.rs").count(),
+        1,
+        "the file is named once, in the body:\n{screen}"
     );
 }
 
@@ -1163,6 +1193,57 @@ fn a_long_tool_output_shows_its_tail_and_opens_on_ctrl_x() {
 }
 
 #[test]
+fn ctrl_x_opens_every_folded_output_in_the_session() {
+    // the newest entry is not the only one worth opening: an earlier command's output is
+    // still on screen, and the key that offers to open it must open all of them.
+    let mut app = App::new("s", "m");
+    for command in ["seq 40", "seq 80"] {
+        app.tab_mut().on_event(
+            "tool.requested",
+            &json!({"tool": "bash", "args": {"command": command}}),
+        );
+        let output: String = (0..40)
+            .map(|n| format!("{command} line {n}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        app.tab_mut()
+            .on_event("tool.completed", &json!({"output": output, "exit_code": 0}));
+    }
+
+    assert_eq!(
+        app.on_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('x'),
+            crossterm::event::KeyModifiers::CONTROL,
+        )),
+        sa_tui::app::Action::None
+    );
+    let opened = screen(&mut app, 100, 80);
+    assert!(
+        opened.contains("seq 80 line 0"),
+        "the newest output opens:\n{opened}"
+    );
+    assert!(
+        app.tab()
+            .transcript
+            .iter()
+            .filter(|entry| entry.role == sa_tui::app::Role::ToolOutput)
+            .all(|entry| entry.expanded),
+        "the earlier output opens too, not just the newest"
+    );
+
+    // the same key folds them all back once nothing is folded.
+    app.on_key(crossterm::event::KeyEvent::new(
+        crossterm::event::KeyCode::Char('x'),
+        crossterm::event::KeyModifiers::CONTROL,
+    ));
+    let folded = screen(&mut app, 100, 80);
+    assert!(
+        !folded.contains("seq 40 line 0") && !folded.contains("seq 80 line 0"),
+        "both outputs fold again:\n{folded}"
+    );
+}
+
+#[test]
 fn markdown_italics_and_code_render_without_markers() {
     use ratatui::style::Modifier;
 
@@ -1286,7 +1367,7 @@ fn tool_output_is_never_treated_as_markdown() {
         "tool output must keep its markers:\n{screen}"
     );
     assert!(
-        screen.contains("$ echo **not bold**"),
+        screen.contains("echo **not bold**"),
         "the command is literal too:\n{screen}"
     );
 }

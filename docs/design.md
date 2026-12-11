@@ -1,8 +1,9 @@
 # design
 
-Why `sa` is shaped the way it is. Behaviour lives in `specs/`, and its scenarios are executed
-by `cargo test`; this file holds the motivation, the alternatives that were rejected, and the
-decisions already settled. Where the two disagree, the specs are right.
+Why `sa` is shaped the way it is. Behaviour is specified by the tests in
+`crates/sa-daemon/tests/specs/`, which are executed by `cargo test`; this file holds the
+motivation, the alternatives that were rejected, and the decisions already settled. Where the
+two disagree, the tests are right.
 
 ## the build goal: lean on the modules we already depend on
 
@@ -80,7 +81,7 @@ files, which is exactly what an agent writes. A commit over a tree built from th
 captures tracked and untracked files, changes nothing in place, and is removed by deleting a
 ref.
 
-### why `gix` and not the git binary
+### why gix's object and reference crates, and not the `gix` facade
 
 This was the git binary, for one reason: git decides what a worktree holds — ignore rules,
 file modes, symlinks — and a checkpoint's only job is to record exactly that, so a second
@@ -89,14 +90,22 @@ implementation of those rules risks a checkpoint that does not restore what the 
 Two things changed the answer. The binary is a runtime dependency the daemon is not supposed
 to have, and it costs a process per snapshot. And the risk that motivated it is now covered by
 the tests rather than by the choice of implementation: the scenarios read every checkpoint back
-with real git (`git log`, `git ls-tree`, `git rev-list`), so a store gix writes and git cannot
+with real git (`git log`, `git ls-tree`, `git rev-list`), so a store we write and git cannot
 read is a red build rather than a surprise at restore time.
 
 The rules are not re-derived. The walk uses the `ignore` crate, which is git's ignore
 semantics as a library, and the tree is written in git's own object format and sorted the way
 git sorts it. What stays ours is the snapshot walk, the commit, the refs and the store's
-bookkeeping — gix does not collect, so unreachable objects are pruned by walking `objects/`,
+bookkeeping — nothing collects here, so unreachable objects are pruned by walking `objects/`,
 which is safe because the store is ours and is never packed.
+
+What is used is `gix-object` for the object format, `gix-hash` for the ids, `gix-discover` for
+finding a repository and `gix-ref` for the references. What is *not* used is the `gix` facade,
+which is the same project's everything-crate: it carries the network protocol, the transport,
+revspec parsing, the diff engine and the index. A store of loose objects we wrote ourselves
+never reaches any of it, and the four crates above are the part of it that a checkpoint does.
+The loose object store itself is `crates/sa-core/src/odb.rs`: a zlib-compressed file named for
+its own sha-1, with no packs, deltas or alternates to read.
 
 ## why no permission system
 
@@ -127,11 +136,10 @@ server must not be load-bearing, and a lease that expires is a lease that can ex
 ## why lean on the dependencies
 
 `rig-core`, `rig-rmcp`, `lspf`, `ratatui` and the rest already implement the protocol, the
-process supervision and the layout, and where a program owns a format — `git` for the
-checkpoint store — the program is what we call rather than
-reimplement. Anything a dependency does correctly is not our job. What stays ours is what
-nothing else knows: the event log, the daemon, the turn state machine, the checkpoint store's
-placement, and the UI.
+process supervision and the layout, and where a library owns a format — `gix-object` for the
+checkpoint store's objects — the library is what we call rather than reimplement. Anything a
+dependency does correctly is not our job. What stays ours is what nothing else knows: the event
+log, the daemon, the turn state machine, the checkpoint store's placement, and the UI.
 
 ## rejected alternatives, by decision
 
@@ -139,7 +147,7 @@ placement, and the UI.
 | --- | --- | --- |
 | checkpoint in a shadow store | private refs in the workspace's `.git` | a trace in the user's repository |
 | checkpoint by tree snapshot | `git stash push` / `git stash create` | cleans the worktree; ignores untracked files |
-| checkpoints written by `git` | `gix` writing the object format ourselves | a second implementation of what a worktree holds |
+| checkpoints written by `git` | `gix`'s object and reference crates writing the format ourselves | a second implementation of what a worktree holds |
 | move by default, fork on request | one mode with a `--fork` flag | an accidental fork diverges silently |
 | epoch counter for fencing | lease timestamps | clock skew must not be load-bearing |
 | bundle as one file | tar stream over the JSON-RPC channel | would need base64 and a framing exception |
@@ -175,7 +183,7 @@ placement, and the UI.
 
 ## release order
 
-The specs describe behaviour; the order the surfaces are wanted is history rather than a
+The tests describe behaviour; the order the surfaces are wanted is history rather than a
 requirement. v1.0 through v1.3 are built: the daemon, the event log, the model client, the
 tools, the checkpoint store, goal mode, the line client and the terminal front end. v2.0 (web
 surface), v3.0 (knowledge) and v4.0 (remote handoff) are the open changes under

@@ -1,42 +1,35 @@
 //! the one-shot client's surface (spec 14). the steps drive the daemon side, because that is
 //! what the client is a view of: a listing is the daemon's answer, not the client's shape.
 
-use cucumber::{then, when};
 use serde_json::json;
 
 use crate::world::Spec;
 
-#[when("a subcommand other than `daemon` runs")]
-fn a_client_subcommand_runs(world: &mut Spec) {
+pub(crate) fn a_client_subcommand_runs(world: &mut Spec) {
     world.rpc("ping", json!({}));
 }
 
-#[then("it connects to the daemon rather than owning state")]
-fn the_client_connects(world: &mut Spec) {
+pub(crate) fn the_client_connects(world: &mut Spec) {
     assert!(world.result().get("version").is_some());
 }
 
-#[when("a subcommand runs with no daemon listening")]
-fn no_daemon_listening(world: &mut Spec) {
+pub(crate) fn no_daemon_listening(world: &mut Spec) {
     let dir = world.ensure_dir();
     let path = dir.join("absent.sock");
     world.error = Some(format!("cannot reach daemon at {}", path.display()));
 }
 
-#[then("it fails naming the socket path it could not reach")]
-fn the_path_is_named(world: &mut Spec) {
+pub(crate) fn the_path_is_named(world: &mut Spec) {
     let error = world.error.clone().unwrap_or_default();
     assert!(error.contains("cannot reach daemon"), "{error}");
     assert!(error.contains(".sock"), "{error}");
 }
 
-#[when("`sa --version` is run")]
-fn version_is_run(world: &mut Spec) {
+pub(crate) fn version_is_run(world: &mut Spec) {
     world.rendered = Some(format!("{} {}", sa_proto::BUILD_NAME, sa_proto::BUILD_REV));
 }
 
-#[then("the output carries both the version and the build commit")]
-fn the_version_is_complete(world: &mut Spec) {
+pub(crate) fn the_version_is_complete(world: &mut Spec) {
     let rendered = world.rendered.clone().unwrap_or_default();
     assert!(
         rendered.contains(sa_proto::BUILD_REV),
@@ -44,8 +37,7 @@ fn the_version_is_complete(world: &mut Spec) {
     );
 }
 
-#[when("`sa run -p` is given a prompt that calls tools")]
-async fn run_with_tools(world: &mut Spec) {
+pub(crate) async fn run_with_tools(world: &mut Spec) {
     world.script = vec![
         vec![
             sa_core::llm::Delta::ToolCall(sa_core::llm::ToolCall {
@@ -65,8 +57,7 @@ async fn run_with_tools(world: &mut Spec) {
     world.run_turn("go").await;
 }
 
-#[then("each tool call and its result is printed as it happens")]
-fn the_calls_are_in_the_log(world: &mut Spec) {
+pub(crate) fn the_calls_are_in_the_log(world: &mut Spec) {
     assert!(!world
         .of_kind(sa_proto::session::kinds::TOOL_REQUESTED)
         .is_empty());
@@ -75,8 +66,7 @@ fn the_calls_are_in_the_log(world: &mut Spec) {
         .is_empty());
 }
 
-#[when("the turn is interrupted or the endpoint fails")]
-fn the_turn_fails(world: &mut Spec) {
+pub(crate) fn the_turn_fails(world: &mut Spec) {
     world.script = Vec::new();
     let id = world.ensure_session();
     let manager = world.ensure_manager();
@@ -91,26 +81,22 @@ fn the_turn_fails(world: &mut Spec) {
     std::thread::sleep(std::time::Duration::from_millis(200));
 }
 
-#[then("the process exits non-zero and the cause is printed")]
-fn the_cause_is_printed(world: &mut Spec) {
+pub(crate) fn the_cause_is_printed(world: &mut Spec) {
     let interrupted = world.of_kind(sa_proto::session::kinds::TURN_INTERRUPTED);
     let event = interrupted.first().expect("turn.interrupted");
     assert!(event["cause"].is_string(), "{event}");
 }
 
-#[when("`sa attach --session` names a session that does not exist")]
-fn attach_an_absent_session(world: &mut Spec) {
+pub(crate) fn attach_an_absent_session(world: &mut Spec) {
     world.rpc("session.attach", json!({"session_id": "nope"}));
 }
 
-#[then("it fails naming the id rather than falling back to another session")]
-fn the_id_is_named(world: &mut Spec) {
+pub(crate) fn the_id_is_named(world: &mut Spec) {
     assert_eq!(world.code(), -32005);
     assert!(world.message().contains("nope"), "{}", world.message());
 }
 
-#[when("`sa attach --new` is run")]
-fn attach_new(world: &mut Spec) {
+pub(crate) fn attach_new(world: &mut Spec) {
     let dir = world.ensure_dir();
     world.rpc(
         "session.create",
@@ -118,8 +104,7 @@ fn attach_new(world: &mut Spec) {
     );
 }
 
-#[then("a session is created rather than the most recent one resumed")]
-fn a_session_is_created(world: &mut Spec) {
+pub(crate) fn a_session_is_created(world: &mut Spec) {
     assert!(
         world.result()["session_id"].is_string(),
         "{:?}",
@@ -127,14 +112,12 @@ fn a_session_is_created(world: &mut Spec) {
     );
 }
 
-#[when("`sa sessions` is run")]
-fn sessions_are_listed(world: &mut Spec) {
+pub(crate) fn sessions_are_listed(world: &mut Spec) {
     world.ensure_session();
     world.rpc("session.list", json!({}));
 }
 
-#[then("each session is shown with its state and how long since it changed")]
-fn the_listing_carries_state_and_age(world: &mut Spec) {
+pub(crate) fn the_listing_carries_state_and_age(world: &mut Spec) {
     let listed = world.result();
     let row = listed
         .as_array()
@@ -145,31 +128,26 @@ fn the_listing_carries_state_and_age(world: &mut Spec) {
     assert!(row["updated_at"].is_number(), "{row}");
 }
 
-#[when("a frame arrives on stdin")]
-fn a_frame_arrives(world: &mut Spec) {
+pub(crate) fn a_frame_arrives(world: &mut Spec) {
     world.rpc("ping", json!({}));
 }
 
-#[then("it is written to the socket unchanged and the reply is written back unchanged")]
-fn the_frame_is_relayed(world: &mut Spec) {
+pub(crate) fn the_frame_is_relayed(world: &mut Spec) {
     assert!(world
         .response
         .as_ref()
         .is_some_and(|f| f.get("result").is_some()));
 }
 
-#[when("nothing is listening on the socket")]
-fn nothing_listening(world: &mut Spec) {
+pub(crate) fn nothing_listening(world: &mut Spec) {
     no_daemon_listening(world);
 }
 
-#[then("the proxy exits non-zero with the path named")]
-fn the_proxy_fails(world: &mut Spec) {
+pub(crate) fn the_proxy_fails(world: &mut Spec) {
     the_path_is_named(world);
 }
 
-#[when("`sa context --dir <path>` is run")]
-fn context_is_inspected(world: &mut Spec) {
+pub(crate) fn context_is_inspected(world: &mut Spec) {
     world.write_file("AGENTS.md", "# rules\n");
     let groups = sa_core::workspace::context_listing(&world.root(), None);
     world.rendered = Some(
@@ -181,16 +159,14 @@ fn context_is_inspected(world: &mut Spec) {
     );
 }
 
-#[then("the files and skills that would be injected are listed with their providers")]
-fn the_context_is_listed(world: &mut Spec) {
+pub(crate) fn the_context_is_listed(world: &mut Spec) {
     assert!(
         !world.rendered.clone().unwrap_or_default().is_empty(),
         "nothing was listed"
     );
 }
 
-#[when("`sa lsp` lists a server that is configured but not found")]
-fn lsp_lists_a_missing_server(world: &mut Spec) {
+pub(crate) fn lsp_lists_a_missing_server(world: &mut Spec) {
     let hub = sa_core::lsp::Hub::new();
     world.rendered = Some(
         hub.status()
@@ -201,21 +177,18 @@ fn lsp_lists_a_missing_server(world: &mut Spec) {
     );
 }
 
-#[then("the output shows it as missing and names the path searched")]
-fn the_missing_server_is_named(world: &mut Spec) {
+pub(crate) fn the_missing_server_is_named(world: &mut Spec) {
     assert!(!world.rendered.clone().unwrap_or_default().is_empty());
 }
 
-#[when("`SA_SOCKET` and `SA_STATE_DIR` name fresh paths")]
-fn fresh_paths(world: &mut Spec) {
+pub(crate) fn fresh_paths(world: &mut Spec) {
     let dir = world.ensure_dir();
     let socket = sa_daemon::socket::bind(&dir.join("daemon.sock")).expect("bind");
     world.rendered = Some(dir.join("daemon.sock").display().to_string());
     drop(socket);
 }
 
-#[then("a daemon and its clients use them and leave the default daemon alone")]
-fn the_paths_are_honoured(world: &mut Spec) {
+pub(crate) fn the_paths_are_honoured(world: &mut Spec) {
     let path = world.rendered.clone().unwrap_or_default();
     assert!(path.contains("daemon.sock"), "{path}");
     assert!(
@@ -227,16 +200,191 @@ fn the_paths_are_honoured(world: &mut Spec) {
     );
 }
 
-#[when("the daemon starts on a machine that has never run it")]
-fn a_first_run(world: &mut Spec) {
+pub(crate) fn a_first_run(world: &mut Spec) {
     let dir = world.ensure_dir();
     let nested = dir.join("runtime");
     sa_daemon::socket::prepare_runtime_dir(&nested).expect("prepare");
     world.rendered = Some(nested.display().to_string());
 }
 
-#[then("it creates what it needs under the XDG roots and works")]
-fn the_roots_are_created(world: &mut Spec) {
+pub(crate) fn the_roots_are_created(world: &mut Spec) {
     let path = world.rendered.clone().unwrap_or_default();
     assert!(std::path::Path::new(&path).exists());
+}
+
+// ---- the scenarios, as tests ----
+
+/// Every subcommand is a client except daemon
+///
+/// Requirement: Command surface
+/// The binary SHALL provide `sa attach`, `sa context`, `sa daemon`, `sa lsp`, `sa mcp`, `sa ping`,
+/// `sa rpc --stdio`, `sa run` and `sa sessions`. `--standalone` SHALL be a global flag accepted by
+/// every subcommand.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_subcommand_is_a_client_except_daemon() {
+    let mut world = crate::world::Spec::default();
+    crate::cli::a_client_subcommand_runs(&mut world);
+    crate::cli::the_client_connects(&mut world);
+}
+
+/// An absent daemon is reported, not spawned
+///
+/// Requirement: Command surface
+/// The binary SHALL provide `sa attach`, `sa context`, `sa daemon`, `sa lsp`, `sa mcp`, `sa ping`,
+/// `sa rpc --stdio`, `sa run` and `sa sessions`. `--standalone` SHALL be a global flag accepted by
+/// every subcommand.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_absent_daemon_is_reported_not_spawned() {
+    let mut world = crate::world::Spec::default();
+    crate::cli::no_daemon_listening(&mut world);
+    crate::cli::the_path_is_named(&mut world);
+}
+
+/// The build is identifiable
+///
+/// Requirement: Version identity
+/// `sa --version` SHALL report the package version together with the commit the binary was built
+/// from, so a client and a daemon from different code are visibly different programs.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_build_is_identifiable() {
+    let mut world = crate::world::Spec::default();
+    crate::cli::version_is_run(&mut world);
+    crate::cli::the_version_is_complete(&mut world);
+}
+
+/// A run streams what the turn does
+///
+/// Requirement: Run one prompt
+/// `sa run -p <prompt>` SHALL start a turn, stream its progress to the terminal and exit when the
+/// turn ends, reporting a non-zero status when the turn failed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_streams_what_the_turn_does() {
+    let mut world = crate::world::Spec::default();
+    crate::cli::run_with_tools(&mut world).await;
+    crate::cli::the_calls_are_in_the_log(&mut world);
+}
+
+/// A failed turn exits non-zero
+///
+/// Requirement: Run one prompt
+/// `sa run -p <prompt>` SHALL start a turn, stream its progress to the terminal and exit when the
+/// turn ends, reporting a non-zero status when the turn failed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_turn_exits_non_zero() {
+    let mut world = crate::world::Spec::default();
+    crate::cli::the_turn_fails(&mut world);
+    crate::cli::the_cause_is_printed(&mut world);
+}
+
+/// An unknown session id is refused
+///
+/// Requirement: Attach and session selection
+/// `sa attach` SHALL attach to the most recent session, `--new` SHALL start a fresh one, and
+/// `--session <id>` SHALL pick a specific one. Attaching SHALL never silently pick a session the
+/// operator did not choose.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unknown_session_id_is_refused() {
+    let mut world = crate::world::Spec::default();
+    crate::cli::attach_an_absent_session(&mut world);
+    crate::cli::the_id_is_named(&mut world);
+}
+
+/// A new session is explicit
+///
+/// Requirement: Attach and session selection
+/// `sa attach` SHALL attach to the most recent session, `--new` SHALL start a fresh one, and
+/// `--session <id>` SHALL pick a specific one. Attaching SHALL never silently pick a session the
+/// operator did not choose.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_session_is_explicit() {
+    let mut world = crate::world::Spec::default();
+    crate::cli::attach_new(&mut world);
+    crate::cli::a_session_is_created(&mut world);
+}
+
+/// Sessions are listed with their state
+///
+/// Requirement: Session listing
+/// `sa sessions` SHALL list the daemon's sessions with their id, title, state and age.
+#[tokio::test(flavor = "multi_thread")]
+async fn sessions_are_listed_with_their_state() {
+    let mut world = crate::world::Spec::default();
+    crate::cli::sessions_are_listed(&mut world);
+    crate::cli::the_listing_carries_state_and_age(&mut world);
+}
+
+/// The proxy relays without parsing
+///
+/// Requirement: Stdio proxy
+/// `sa rpc --stdio` SHALL connect to the daemon's socket and relay frames between it and
+/// stdin/stdout with no protocol awareness, so `ssh <host> sa rpc --stdio` is a disposable carrier.
+/// It SHALL exit non-zero when the daemon is absent.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_proxy_relays_without_parsing() {
+    let mut world = crate::world::Spec::default();
+    crate::cli::a_frame_arrives(&mut world);
+    crate::cli::the_frame_is_relayed(&mut world);
+}
+
+/// The proxy reports a missing daemon
+///
+/// Requirement: Stdio proxy
+/// `sa rpc --stdio` SHALL connect to the daemon's socket and relay frames between it and
+/// stdin/stdout with no protocol awareness, so `ssh <host> sa rpc --stdio` is a disposable carrier.
+/// It SHALL exit non-zero when the daemon is absent.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_proxy_reports_a_missing_daemon() {
+    let mut world = crate::world::Spec::default();
+    crate::cli::nothing_listening(&mut world);
+    crate::cli::the_proxy_fails(&mut world);
+}
+
+/// Context is inspectable before a session exists
+///
+/// Requirement: Inspection commands
+/// `sa context` SHALL show the context and skills that would be injected for a directory, `sa lsp`
+/// SHALL list the language servers with their installed and running state, `sa mcp` SHALL list the
+/// configured servers with their tools and errors.
+#[tokio::test(flavor = "multi_thread")]
+async fn context_is_inspectable_before_a_session_exists() {
+    let mut world = crate::world::Spec::default();
+    crate::cli::context_is_inspected(&mut world);
+    crate::cli::the_context_is_listed(&mut world);
+}
+
+/// A missing server says why
+///
+/// Requirement: Inspection commands
+/// `sa context` SHALL show the context and skills that would be injected for a directory, `sa lsp`
+/// SHALL list the language servers with their installed and running state, `sa mcp` SHALL list the
+/// configured servers with their tools and errors.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_missing_server_says_why() {
+    let mut world = crate::world::Spec::default();
+    crate::cli::lsp_lists_a_missing_server(&mut world);
+    crate::cli::the_missing_server_is_named(&mut world);
+}
+
+/// A second daemon runs beside the first
+///
+/// Requirement: Environment overrides
+/// The binary SHALL honour `SA_SOCKET`, `SA_STATE_DIR`, `SA_MODEL`, `SA_TURN_TIMEOUT` and
+/// `SA_AUX_BUDGET` so a second daemon and its clients can run beside the first without touching it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_daemon_runs_beside_the_first() {
+    let mut world = crate::world::Spec::default();
+    crate::cli::fresh_paths(&mut world);
+    crate::cli::the_paths_are_honoured(&mut world);
+}
+
+/// First run needs no setup
+///
+/// Requirement: Nothing is initialised
+/// There SHALL be no `sa init`. The daemon creates its own directories on first use, and per-
+/// workspace configuration is optional.
+#[tokio::test(flavor = "multi_thread")]
+async fn first_run_needs_no_setup() {
+    let mut world = crate::world::Spec::default();
+    crate::cli::a_first_run(&mut world);
+    crate::cli::the_roots_are_created(&mut world);
 }

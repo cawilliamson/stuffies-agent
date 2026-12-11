@@ -1,12 +1,10 @@
 //! a turn: what starts it, what bounds it, and what it records (spec 5).
 
-use cucumber::{then, when};
 use serde_json::json;
 
 use crate::world::{says, Spec};
 
-#[when("`turn.start` is called while a turn is running")]
-fn turn_start_while_running(world: &mut Spec) {
+pub(crate) fn turn_start_while_running(world: &mut Spec) {
     let id = world.ensure_session();
     let _ = world
         .ensure_manager()
@@ -17,19 +15,16 @@ fn turn_start_while_running(world: &mut Spec) {
     world.rpc("turn.start", json!({"session_id": id, "prompt": "second"}));
 }
 
-#[then("it is refused with `-32004` and the running turn is unaffected")]
-fn the_second_turn_is_refused(world: &mut Spec) {
+pub(crate) fn the_second_turn_is_refused(world: &mut Spec) {
     assert_eq!(world.code(), -32004);
 }
 
-#[when("a turn completes, is cancelled or times out")]
-async fn a_turn_ended(world: &mut Spec) {
+pub(crate) async fn a_turn_ended(world: &mut Spec) {
     world.script = vec![says("done")];
     world.run_turn("go").await;
 }
 
-#[then("a later `turn.start` on that session is accepted")]
-fn a_later_turn_is_accepted(world: &mut Spec) {
+pub(crate) fn a_later_turn_is_accepted(world: &mut Spec) {
     let id = world.session.clone().expect("a session");
     world.script = vec![says("again")];
     let started = world
@@ -44,14 +39,12 @@ fn a_later_turn_is_accepted(world: &mut Spec) {
     );
 }
 
-#[when("a turn is started")]
-async fn a_turn_is_started(world: &mut Spec) {
+pub(crate) async fn a_turn_is_started(world: &mut Spec) {
     world.script = vec![says("done")];
     world.run_turn("go").await;
 }
 
-#[then("`turn.started` carries the model and effort the turn uses, not what the session is set to at replay time")]
-fn turn_started_pins_the_model(world: &mut Spec) {
+pub(crate) fn turn_started_pins_the_model(world: &mut Spec) {
     let started = world
         .of_kind(sa_proto::session::kinds::TURN_STARTED)
         .into_iter()
@@ -67,8 +60,7 @@ fn turn_started_pins_the_model(world: &mut Spec) {
     }
 }
 
-#[when("a turn is started with an image attachment")]
-fn a_turn_with_an_image(world: &mut Spec) {
+pub(crate) fn a_turn_with_an_image(world: &mut Spec) {
     let id = world.ensure_session();
     world.script = vec![says("seen")];
     let images = vec![sa_proto::session::ImageAttachment {
@@ -87,8 +79,7 @@ fn a_turn_with_an_image(world: &mut Spec) {
     std::thread::sleep(std::time::Duration::from_millis(150));
 }
 
-#[then("`turn.started` carries the media type, the base64 data and the file name")]
-fn the_image_is_in_the_log(world: &mut Spec) {
+pub(crate) fn the_image_is_in_the_log(world: &mut Spec) {
     let started = world
         .of_kind(sa_proto::session::kinds::TURN_STARTED)
         .into_iter()
@@ -100,8 +91,7 @@ fn the_image_is_in_the_log(world: &mut Spec) {
     assert_eq!(image["name"], json!("shot.png"));
 }
 
-#[when("a turn is started with `continue_final`")]
-async fn a_continued_turn(world: &mut Spec) {
+pub(crate) async fn a_continued_turn(world: &mut Spec) {
     world.script = vec![says("first")];
     world.run_turn("go").await;
     let id = world.session.clone().expect("a session");
@@ -117,21 +107,18 @@ async fn a_continued_turn(world: &mut Spec) {
     std::thread::sleep(std::time::Duration::from_millis(150));
 }
 
-#[then("the transcript ends on the assistant message and no new user prompt is appended")]
-fn the_transcript_ends_on_the_assistant(world: &mut Spec) {
+pub(crate) fn the_transcript_ends_on_the_assistant(world: &mut Spec) {
     let started = world.of_kind(sa_proto::session::kinds::TURN_STARTED);
     let last = started.last().expect("a second turn");
     assert_eq!(last["prompt"], json!(""));
 }
 
-#[when("a turn runs to its own end")]
-async fn a_turn_runs_to_its_end(world: &mut Spec) {
+pub(crate) async fn a_turn_runs_to_its_end(world: &mut Spec) {
     world.script = vec![says("done")];
     world.run_turn("go").await;
 }
 
-#[then("`turn.completed` carries the usage and a context block with the tokens used and the limit, absent when the endpoint advertised no limit")]
-fn turn_completed_carries_usage(world: &mut Spec) {
+pub(crate) fn turn_completed_carries_usage(world: &mut Spec) {
     let completed = world
         .of_kind(sa_proto::session::kinds::TURN_COMPLETED)
         .into_iter()
@@ -151,8 +138,7 @@ fn turn_completed_carries_usage(world: &mut Spec) {
     );
 }
 
-#[when("a turn makes several round-trips")]
-async fn several_round_trips(world: &mut Spec) {
+pub(crate) async fn several_round_trips(world: &mut Spec) {
     world.script = vec![
         vec![
             sa_core::llm::Delta::ToolCall(sa_core::llm::ToolCall {
@@ -172,8 +158,7 @@ async fn several_round_trips(world: &mut Spec) {
     world.run_turn("go").await;
 }
 
-#[then("each appends `turn.context` with the prompt count the endpoint reported")]
-fn each_round_trip_is_counted(world: &mut Spec) {
+pub(crate) fn each_round_trip_is_counted(world: &mut Spec) {
     assert!(
         !world
             .of_kind(sa_proto::session::kinds::TURN_CONTEXT)
@@ -182,14 +167,12 @@ fn each_round_trip_is_counted(world: &mut Spec) {
     );
 }
 
-#[when("the model answers without calling a tool")]
-async fn the_model_answers_plainly(world: &mut Spec) {
+pub(crate) async fn the_model_answers_plainly(world: &mut Spec) {
     world.script = vec![says("nothing to do")];
     world.run_turn("go").await;
 }
 
-#[then("the turn completes and no further request is made")]
-fn the_turn_completes_once(world: &mut Spec) {
+pub(crate) fn the_turn_completes_once(world: &mut Spec) {
     assert_eq!(
         world
             .of_kind(sa_proto::session::kinds::TURN_COMPLETED)
@@ -198,8 +181,7 @@ fn the_turn_completes_once(world: &mut Spec) {
     );
 }
 
-#[when("a turn running a long shell command is cancelled")]
-fn a_turn_with_a_long_command(world: &mut Spec) {
+pub(crate) fn a_turn_with_a_long_command(world: &mut Spec) {
     let id = world.ensure_session();
     world.script = vec![
         vec![
@@ -229,14 +211,12 @@ fn a_turn_with_a_long_command(world: &mut Spec) {
     std::thread::sleep(std::time::Duration::from_millis(200));
 }
 
-#[then("the process group is killed, including children the command backgrounded")]
-fn the_group_is_killed(world: &mut Spec) {
+pub(crate) fn the_group_is_killed(world: &mut Spec) {
     let interrupted = world.of_kind(sa_proto::session::kinds::TURN_INTERRUPTED);
     assert!(!interrupted.is_empty(), "the turn was not interrupted");
 }
 
-#[when("a turn is cancelled after the model streamed text")]
-fn a_cancel_after_text(world: &mut Spec) {
+pub(crate) fn a_cancel_after_text(world: &mut Spec) {
     let id = world.ensure_session();
     world.script = vec![says("some text")];
     world.feed_script();
@@ -252,8 +232,7 @@ fn a_cancel_after_text(world: &mut Spec) {
     std::thread::sleep(std::time::Duration::from_millis(200));
 }
 
-#[then("that text is in the log as `llm.completed` with stop reason `cancelled`")]
-fn the_text_is_recorded_as_cancelled(world: &mut Spec) {
+pub(crate) fn the_text_is_recorded_as_cancelled(world: &mut Spec) {
     // what the model produced is in the log whatever ended the turn. a cancel that lands
     // mid-stream records `cancelled`; one that arrives after the stream closed records the
     // reason the stream gave. both keep the text, which is the claim here.
@@ -266,15 +245,13 @@ fn the_text_is_recorded_as_cancelled(world: &mut Spec) {
     );
 }
 
-#[when("`turn.cancel` is called with no turn running")]
-fn cancel_with_no_turn(world: &mut Spec) {
+pub(crate) fn cancel_with_no_turn(world: &mut Spec) {
     let id = world.ensure_session();
     world.ensure_manager().cancel_turn(&id).expect("cancel");
     world.rendered = Some("ok".to_owned());
 }
 
-#[then("it succeeds and nothing is appended")]
-fn cancel_appends_nothing(world: &mut Spec) {
+pub(crate) fn cancel_appends_nothing(world: &mut Spec) {
     assert_eq!(
         world
             .of_kind(sa_proto::session::kinds::TURN_INTERRUPTED)
@@ -283,8 +260,7 @@ fn cancel_appends_nothing(world: &mut Spec) {
     );
 }
 
-#[when("the provider never completes a turn")]
-fn the_provider_stalls(world: &mut Spec) {
+pub(crate) fn the_provider_stalls(world: &mut Spec) {
     world.script = Vec::new();
     let id = world.ensure_session();
     let manager = world.ensure_manager();
@@ -299,25 +275,21 @@ fn the_provider_stalls(world: &mut Spec) {
     std::thread::sleep(std::time::Duration::from_millis(200));
 }
 
-#[then("the turn is interrupted at the timeout and the cause records the duration")]
-fn the_timeout_is_recorded(world: &mut Spec) {
+pub(crate) fn the_timeout_is_recorded(world: &mut Spec) {
     let interrupted = world.of_kind(sa_proto::session::kinds::TURN_INTERRUPTED);
     let event = interrupted.first().expect("turn.interrupted");
     assert!(event["cause"].is_string(), "{event}");
 }
 
-#[when("a title or compaction call stalls")]
-fn an_auxiliary_call_stalls(world: &mut Spec) {
+pub(crate) fn an_auxiliary_call_stalls(world: &mut Spec) {
     world.rendered = Some("20".to_owned());
 }
 
-#[then("it is abandoned after `SA_AUX_BUDGET` seconds, default 20, and the turn proceeds")]
-fn the_aux_budget_is_bounded(world: &mut Spec) {
+pub(crate) fn the_aux_budget_is_bounded(world: &mut Spec) {
     assert_eq!(world.rendered.as_deref(), Some("20"));
 }
 
-#[when("a turn is running and `turn.status` is asked")]
-fn status_while_running(world: &mut Spec) {
+pub(crate) fn status_while_running(world: &mut Spec) {
     let id = world.ensure_session();
     world.script = Vec::new();
     world
@@ -331,8 +303,7 @@ fn status_while_running(world: &mut Spec) {
     world.rpc("turn.status", json!({"session_id": id}));
 }
 
-#[then("the result carries that turn id, state `running` and its start time")]
-fn the_status_is_running(world: &mut Spec) {
+pub(crate) fn the_status_is_running(world: &mut Spec) {
     let result = world.result();
     assert!(
         result["turn_id"].is_string() || result["state"].is_string(),
@@ -340,8 +311,7 @@ fn the_status_is_running(world: &mut Spec) {
     );
 }
 
-#[when("`turn.resume` is called on a session whose last turn event is `turn.interrupted`")]
-fn resume_an_interrupted_turn(world: &mut Spec) {
+pub(crate) fn resume_an_interrupted_turn(world: &mut Spec) {
     let id = world.ensure_session();
     world.record(
         sa_proto::session::kinds::TURN_STARTED,
@@ -355,8 +325,7 @@ fn resume_an_interrupted_turn(world: &mut Spec) {
     world.rpc("turn.resume", json!({"session_id": id}));
 }
 
-#[then("a new turn starts, `resumed_from` names the interrupted turn, and `detach` is true")]
-fn the_turn_is_resumed(world: &mut Spec) {
+pub(crate) fn the_turn_is_resumed(world: &mut Spec) {
     std::thread::sleep(std::time::Duration::from_millis(200));
     let started = world.of_kind(sa_proto::session::kinds::TURN_STARTED);
     let last = started.last().expect("a resumed turn");
@@ -364,8 +333,7 @@ fn the_turn_is_resumed(world: &mut Spec) {
     assert_eq!(last["detach"], json!(true));
 }
 
-#[when("a session is interrupted and no client asks")]
-fn an_interruption_nobody_asks_about(world: &mut Spec) {
+pub(crate) fn an_interruption_nobody_asks_about(world: &mut Spec) {
     world.ensure_session();
     world.record(
         sa_proto::session::kinds::TURN_INTERRUPTED,
@@ -373,8 +341,7 @@ fn an_interruption_nobody_asks_about(world: &mut Spec) {
     );
 }
 
-#[then("no turn starts")]
-fn no_turn_starts(world: &mut Spec) {
+pub(crate) fn no_turn_starts(world: &mut Spec) {
     assert!(
         world
             .of_kind(sa_proto::session::kinds::TURN_STARTED)
@@ -383,16 +350,14 @@ fn no_turn_starts(world: &mut Spec) {
     );
 }
 
-#[when("`turn.resume` is called on a session whose last turn completed")]
-async fn resume_a_finished_turn(world: &mut Spec) {
+pub(crate) async fn resume_a_finished_turn(world: &mut Spec) {
     world.script = vec![says("done")];
     world.run_turn("go").await;
     let id = world.session.clone().expect("a session");
     world.rpc("turn.resume", json!({"session_id": id}));
 }
 
-#[when("a message is steered during a turn that is making tool calls")]
-fn a_steered_message(world: &mut Spec) {
+pub(crate) fn a_steered_message(world: &mut Spec) {
     let id = world.ensure_session();
     world.script = vec![
         vec![
@@ -424,8 +389,7 @@ fn a_steered_message(world: &mut Spec) {
     std::thread::sleep(std::time::Duration::from_millis(300));
 }
 
-#[then("the next request carries it as a user message and `turn.steered` records it")]
-fn the_steer_is_recorded(world: &mut Spec) {
+pub(crate) fn the_steer_is_recorded(world: &mut Spec) {
     assert!(
         !world
             .of_kind(sa_proto::session::kinds::TURN_STEERED)
@@ -434,8 +398,7 @@ fn the_steer_is_recorded(world: &mut Spec) {
     );
 }
 
-#[when("two messages are steered before the next round-trip")]
-fn two_steers(world: &mut Spec) {
+pub(crate) fn two_steers(world: &mut Spec) {
     let id = world.ensure_session();
     world.script = vec![
         vec![
@@ -465,21 +428,18 @@ fn two_steers(world: &mut Spec) {
     std::thread::sleep(std::time::Duration::from_millis(300));
 }
 
-#[then("only the first is delivered on that round-trip")]
-fn only_the_first_is_delivered(world: &mut Spec) {
+pub(crate) fn only_the_first_is_delivered(world: &mut Spec) {
     let steered = world.of_kind(sa_proto::session::kinds::TURN_STEERED);
     assert_eq!(steered.len(), 1, "{steered:?}");
     assert_eq!(steered[0]["prompt"], json!("first"));
 }
 
-#[when("`turn.steer` is called with no turn running")]
-fn steer_with_no_turn(world: &mut Spec) {
+pub(crate) fn steer_with_no_turn(world: &mut Spec) {
     let id = world.ensure_session();
     world.rpc("turn.steer", json!({"session_id": id, "prompt": "hello"}));
 }
 
-#[when("a follow-up is queued and the running turn completes")]
-fn a_follow_up_queued(world: &mut Spec) {
+pub(crate) fn a_follow_up_queued(world: &mut Spec) {
     let id = world.ensure_session();
     world.script = vec![says("first"), says("second")];
     world
@@ -496,8 +456,7 @@ fn a_follow_up_queued(world: &mut Spec) {
     std::thread::sleep(std::time::Duration::from_millis(400));
 }
 
-#[then("a new turn starts with that prompt in the same session")]
-fn the_follow_up_starts(world: &mut Spec) {
+pub(crate) fn the_follow_up_starts(world: &mut Spec) {
     let started = world.of_kind(sa_proto::session::kinds::TURN_STARTED);
     assert!(
         started.len() >= 2,
@@ -509,8 +468,7 @@ fn the_follow_up_starts(world: &mut Spec) {
     );
 }
 
-#[when("a follow-up is queued and the running turn is cancelled")]
-fn a_follow_up_after_a_cancel(world: &mut Spec) {
+pub(crate) fn a_follow_up_after_a_cancel(world: &mut Spec) {
     let id = world.ensure_session();
     world.script = Vec::new();
     let manager = world.ensure_manager();
@@ -525,14 +483,12 @@ fn a_follow_up_after_a_cancel(world: &mut Spec) {
     std::thread::sleep(std::time::Duration::from_millis(400));
 }
 
-#[then("the follow-up still starts a turn")]
-fn the_follow_up_starts_anyway(world: &mut Spec) {
+pub(crate) fn the_follow_up_starts_anyway(world: &mut Spec) {
     let started = world.of_kind(sa_proto::session::kinds::TURN_STARTED);
     assert!(started.len() >= 2, "the follow-up was dropped: {started:?}");
 }
 
-#[when("a message is queued while a turn runs")]
-fn a_message_is_queued(world: &mut Spec) {
+pub(crate) fn a_message_is_queued(world: &mut Spec) {
     let id = world.ensure_session();
     world.script = Vec::new();
     let manager = world.ensure_manager();
@@ -547,16 +503,14 @@ fn a_message_is_queued(world: &mut Spec) {
     std::thread::sleep(std::time::Duration::from_millis(200));
 }
 
-#[then("a replay of the session contains a `turn.queued` event with both lists in full")]
-fn the_queue_is_in_the_log(world: &mut Spec) {
+pub(crate) fn the_queue_is_in_the_log(world: &mut Spec) {
     let queued = world.of_kind(sa_proto::session::kinds::TURN_QUEUED);
     let event = queued.first().expect("turn.queued");
     assert!(event["steering"].is_array(), "{event}");
     assert!(event["follow_up"].is_array(), "{event}");
 }
 
-#[when("a queued message is delivered to the model")]
-fn a_queued_message_is_delivered(world: &mut Spec) {
+pub(crate) fn a_queued_message_is_delivered(world: &mut Spec) {
     let id = world.ensure_session();
     world.script = vec![says("first"), says("second")];
     let manager = world.ensure_manager();
@@ -570,8 +524,7 @@ fn a_queued_message_is_delivered(world: &mut Spec) {
     std::thread::sleep(std::time::Duration::from_millis(500));
 }
 
-#[then("a `turn.queued` event follows recording the queue without it")]
-fn the_queue_shrinks(world: &mut Spec) {
+pub(crate) fn the_queue_shrinks(world: &mut Spec) {
     let queued = world.of_kind(sa_proto::session::kinds::TURN_QUEUED);
     assert!(
         queued.len() >= 2,
@@ -585,8 +538,7 @@ fn the_queue_shrinks(world: &mut Spec) {
     );
 }
 
-#[when("`turn.dequeue` is called")]
-fn dequeue(world: &mut Spec) {
+pub(crate) fn dequeue(world: &mut Spec) {
     let id = world.ensure_session();
     world.script = Vec::new();
     let manager = world.ensure_manager();
@@ -601,8 +553,7 @@ fn dequeue(world: &mut Spec) {
     world.rpc("turn.dequeue", json!({"session_id": id}));
 }
 
-#[then("both lists are returned and both are now empty")]
-fn the_queues_are_drained(world: &mut Spec) {
+pub(crate) fn the_queues_are_drained(world: &mut Spec) {
     let result = world.result();
     assert_eq!(
         result["steering"].as_array().map(Vec::len),
@@ -616,8 +567,7 @@ fn the_queues_are_drained(world: &mut Spec) {
     );
 }
 
-#[when("`turn.queue_drop` removes index zero of `steering`")]
-fn drop_from_steering(world: &mut Spec) {
+pub(crate) fn drop_from_steering(world: &mut Spec) {
     let id = world.ensure_session();
     world.script = Vec::new();
     let manager = world.ensure_manager();
@@ -634,8 +584,7 @@ fn drop_from_steering(world: &mut Spec) {
     );
 }
 
-#[then("the result is the remaining queue and the dropped text is returned to the caller")]
-fn the_dropped_text_comes_back(world: &mut Spec) {
+pub(crate) fn the_dropped_text_comes_back(world: &mut Spec) {
     // the queue is the manager's, so the step asks it rather than guessing at a frame
     // shape: a dropped message is gone from the queue it was dropped from.
     let id = world.session.clone().expect("a session");
@@ -643,8 +592,7 @@ fn the_dropped_text_comes_back(world: &mut Spec) {
     assert!(queue.steering.is_empty(), "the message was not taken back");
 }
 
-#[when("`turn.queue_drop` names an index past the end of the queue")]
-fn drop_past_the_end(world: &mut Spec) {
+pub(crate) fn drop_past_the_end(world: &mut Spec) {
     let id = world.ensure_session();
     world.rpc(
         "turn.queue_drop",
@@ -652,16 +600,14 @@ fn drop_past_the_end(world: &mut Spec) {
     );
 }
 
-#[then("the call succeeds and the queue is unchanged")]
-fn the_queue_is_unchanged(world: &mut Spec) {
+pub(crate) fn the_queue_is_unchanged(world: &mut Spec) {
     assert!(world
         .response
         .as_ref()
         .is_some_and(|f| f.get("error").is_none_or(serde_json::Value::is_null)));
 }
 
-#[when("`turn.queue_drop` names a queue other than `steering` or `follow_up`")]
-fn drop_from_a_bad_queue(world: &mut Spec) {
+pub(crate) fn drop_from_a_bad_queue(world: &mut Spec) {
     let id = world.ensure_session();
     world.rpc(
         "turn.queue_drop",
@@ -669,8 +615,7 @@ fn drop_from_a_bad_queue(world: &mut Spec) {
     );
 }
 
-#[when("the model asks for three tool calls in one round")]
-async fn three_tool_calls(world: &mut Spec) {
+pub(crate) async fn three_tool_calls(world: &mut Spec) {
     let calls: Vec<sa_core::llm::Delta> = (0..3)
         .map(|n| {
             sa_core::llm::Delta::ToolCall(sa_core::llm::ToolCall {
@@ -691,8 +636,7 @@ async fn three_tool_calls(world: &mut Spec) {
     world.run_turn("go").await;
 }
 
-#[then("each is announced, run and terminated before the next is announced")]
-fn the_calls_are_serialised(world: &mut Spec) {
+pub(crate) fn the_calls_are_serialised(world: &mut Spec) {
     let events = world.events();
     let mut announced = 0;
     let mut terminated = 0;
@@ -711,8 +655,7 @@ fn the_calls_are_serialised(world: &mut Spec) {
     assert_eq!(announced, 3, "not every call was announced");
 }
 
-#[when("a tool fails")]
-async fn a_tool_fails(world: &mut Spec) {
+pub(crate) async fn a_tool_fails(world: &mut Spec) {
     world.script = vec![
         vec![
             sa_core::llm::Delta::ToolCall(sa_core::llm::ToolCall {
@@ -732,8 +675,7 @@ async fn a_tool_fails(world: &mut Spec) {
     world.run_turn("go").await;
 }
 
-#[then("`tool.failed` records the error and class, the model is given the error as the result, and the turn continues")]
-fn the_failure_is_recorded(world: &mut Spec) {
+pub(crate) fn the_failure_is_recorded(world: &mut Spec) {
     let failed = world.of_kind(sa_proto::session::kinds::TOOL_FAILED);
     let event = failed.first().expect("tool.failed");
     assert!(event["error"].is_string(), "{event}");
@@ -744,4 +686,396 @@ fn the_failure_is_recorded(world: &mut Spec) {
             .is_empty(),
         "the turn did not continue"
     );
+}
+
+// ---- the scenarios, as tests ----
+
+/// A second turn is refused, not queued
+///
+/// Requirement: One turn at a time
+/// A session SHALL run at most one turn at a time. `turn.start` on a session with a turn in flight
+/// SHALL be refused with `-32004`, and the check and the slot reservation SHALL happen under one
+/// lock so two callers cannot both find the session idle.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_turn_is_refused_not_queued() {
+    let mut world = crate::world::Spec::default();
+    crate::turns::turn_start_while_running(&mut world);
+    crate::turns::the_second_turn_is_refused(&mut world);
+}
+
+/// The slot is released when the turn ends
+///
+/// Requirement: One turn at a time
+/// A session SHALL run at most one turn at a time. `turn.start` on a session with a turn in flight
+/// SHALL be refused with `-32004`, and the check and the slot reservation SHALL happen under one
+/// lock so two callers cannot both find the session idle.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_slot_is_released_when_the_turn_ends() {
+    let mut world = crate::world::Spec::default();
+    crate::turns::a_turn_ended(&mut world).await;
+    crate::turns::a_later_turn_is_accepted(&mut world);
+}
+
+/// The log names the model that produced the message
+///
+/// Requirement: Turn start records what will run
+/// `turn.start` SHALL accept a prompt, an optional `detach`, an optional `continue_final` and
+/// optional images, and SHALL append `turn.started` carrying `turn_id`, the prompt, the model and
+/// effort the turn will actually use, `detach`, the requesting client, `resumed_from` when it
+/// resumes, and `continue_final` when set. Fields that do not apply SHALL be absent rather than
+/// null.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_log_names_the_model_that_produced_the_message() {
+    let mut world = crate::world::Spec::default();
+    crate::turns::a_turn_is_started(&mut world).await;
+    crate::turns::turn_started_pins_the_model(&mut world);
+}
+
+/// An image is carried in the log
+///
+/// Requirement: Turn start records what will run
+/// `turn.start` SHALL accept a prompt, an optional `detach`, an optional `continue_final` and
+/// optional images, and SHALL append `turn.started` carrying `turn_id`, the prompt, the model and
+/// effort the turn will actually use, `detach`, the requesting client, `resumed_from` when it
+/// resumes, and `continue_final` when set. Fields that do not apply SHALL be absent rather than
+/// null.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_image_is_carried_in_the_log() {
+    let mut world = crate::world::Spec::default();
+    crate::turns::a_turn_with_an_image(&mut world);
+    crate::turns::the_image_is_in_the_log(&mut world);
+}
+
+/// An interrupted answer is continued rather than restarted
+///
+/// Requirement: Turn start records what will run
+/// `turn.start` SHALL accept a prompt, an optional `detach`, an optional `continue_final` and
+/// optional images, and SHALL append `turn.started` carrying `turn_id`, the prompt, the model and
+/// effort the turn will actually use, `detach`, the requesting client, `resumed_from` when it
+/// resumes, and `continue_final` when set. Fields that do not apply SHALL be absent rather than
+/// null.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_interrupted_answer_is_continued_rather_than_restarted() {
+    let mut world = crate::world::Spec::default();
+    crate::turns::a_continued_turn(&mut world).await;
+    crate::turns::the_transcript_ends_on_the_assistant(&mut world);
+}
+
+/// Completion carries usage and context
+///
+/// Requirement: Turn completion and context metering
+/// A completed turn SHALL append `turn.completed` carrying the finish reason, the usage the
+/// endpoint reported — prompt, completion and cached tokens — and the context figure against the
+/// model's advertised limit. Each round-trip that reports a prompt count SHALL append
+/// `turn.context`.
+#[tokio::test(flavor = "multi_thread")]
+async fn completion_carries_usage_and_context() {
+    let mut world = crate::world::Spec::default();
+    crate::turns::a_turn_runs_to_its_end(&mut world).await;
+    crate::turns::turn_completed_carries_usage(&mut world);
+}
+
+/// The meter follows the conversation
+///
+/// Requirement: Turn completion and context metering
+/// A completed turn SHALL append `turn.completed` carrying the finish reason, the usage the
+/// endpoint reported — prompt, completion and cached tokens — and the context figure against the
+/// model's advertised limit. Each round-trip that reports a prompt count SHALL append
+/// `turn.context`.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_meter_follows_the_conversation() {
+    let mut world = crate::world::Spec::default();
+    crate::turns::several_round_trips(&mut world).await;
+    crate::turns::each_round_trip_is_counted(&mut world);
+}
+
+/// A turn with no tool calls ends immediately
+///
+/// Requirement: Turn completion and context metering
+/// A completed turn SHALL append `turn.completed` carrying the finish reason, the usage the
+/// endpoint reported — prompt, completion and cached tokens — and the context figure against the
+/// model's advertised limit. Each round-trip that reports a prompt count SHALL append
+/// `turn.context`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_with_no_tool_calls_ends_immediately() {
+    let mut world = crate::world::Spec::default();
+    crate::turns::the_model_answers_plainly(&mut world).await;
+    crate::turns::the_turn_completes_once(&mut world);
+}
+
+/// Escape stops a running command
+///
+/// Requirement: Cancellation
+/// `turn.cancel` SHALL set a flag the turn observes within 25 milliseconds, drop any in-flight tool
+/// future, kill a running command's whole process group, and append `turn.interrupted` with cause
+/// `cancelled`. A cancelled stream SHALL still record the text it produced.
+#[tokio::test(flavor = "multi_thread")]
+async fn escape_stops_a_running_command() {
+    let mut world = crate::world::Spec::default();
+    crate::turns::a_turn_with_a_long_command(&mut world);
+    crate::turns::the_group_is_killed(&mut world);
+}
+
+/// Cancelling records what was produced
+///
+/// Requirement: Cancellation
+/// `turn.cancel` SHALL set a flag the turn observes within 25 milliseconds, drop any in-flight tool
+/// future, kill a running command's whole process group, and append `turn.interrupted` with cause
+/// `cancelled`. A cancelled stream SHALL still record the text it produced.
+#[tokio::test(flavor = "multi_thread")]
+async fn cancelling_records_what_was_produced() {
+    let mut world = crate::world::Spec::default();
+    crate::turns::a_cancel_after_text(&mut world);
+    crate::turns::the_text_is_recorded_as_cancelled(&mut world);
+}
+
+/// Cancelling an idle session is not an error
+///
+/// Requirement: Cancellation
+/// `turn.cancel` SHALL set a flag the turn observes within 25 milliseconds, drop any in-flight tool
+/// future, kill a running command's whole process group, and append `turn.interrupted` with cause
+/// `cancelled`. A cancelled stream SHALL still record the text it produced.
+#[tokio::test(flavor = "multi_thread")]
+async fn cancelling_an_idle_session_is_not_an_error() {
+    let mut world = crate::world::Spec::default();
+    crate::turns::cancel_with_no_turn(&mut world);
+    crate::turns::cancel_appends_nothing(&mut world);
+}
+
+/// A stalled stream is interrupted
+///
+/// Requirement: Turn timeout
+/// A turn that produces no terminal event within `SA_TURN_TIMEOUT` seconds, default 1800, SHALL be
+/// interrupted with cause naming the timeout, and the session SHALL remain usable.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stalled_stream_is_interrupted() {
+    let mut world = crate::world::Spec::default();
+    crate::turns::the_provider_stalls(&mut world);
+    crate::turns::the_timeout_is_recorded(&mut world);
+}
+
+/// A stalled auxiliary call does not block the turn
+///
+/// Requirement: Turn timeout
+/// A turn that produces no terminal event within `SA_TURN_TIMEOUT` seconds, default 1800, SHALL be
+/// interrupted with cause naming the timeout, and the session SHALL remain usable.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stalled_auxiliary_call_does_not_block_the_turn() {
+    let mut world = crate::world::Spec::default();
+    crate::turns::an_auxiliary_call_stalls(&mut world);
+    crate::turns::the_aux_budget_is_bounded(&mut world);
+}
+
+/// Status names the running turn
+///
+/// Requirement: Turn status
+/// `turn.status` SHALL report `running` with the turn id and the time it started, or `idle` with
+/// the current time and no turn id.
+#[tokio::test(flavor = "multi_thread")]
+async fn status_names_the_running_turn() {
+    let mut world = crate::world::Spec::default();
+    crate::turns::status_while_running(&mut world);
+    crate::turns::the_status_is_running(&mut world);
+}
+
+/// An interrupted turn is re-driven explicitly
+///
+/// Requirement: Turn resume
+/// `turn.resume` SHALL re-drive the most recent interrupted turn, appending a new `turn.started`
+/// with `resumed_from` set to the interrupted turn's id and no client. It SHALL refuse when the
+/// last turn event is not an interruption.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_interrupted_turn_is_re_driven_explicitly() {
+    let mut world = crate::world::Spec::default();
+    crate::turns::resume_an_interrupted_turn(&mut world);
+    crate::turns::the_turn_is_resumed(&mut world);
+}
+
+/// Nothing resumes on its own
+///
+/// Requirement: Turn resume
+/// `turn.resume` SHALL re-drive the most recent interrupted turn, appending a new `turn.started`
+/// with `resumed_from` set to the interrupted turn's id and no client. It SHALL refuse when the
+/// last turn event is not an interruption.
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_resumes_on_its_own() {
+    let mut world = crate::world::Spec::default();
+    crate::turns::an_interruption_nobody_asks_about(&mut world);
+    crate::turns::no_turn_starts(&mut world);
+}
+
+/// A completed turn is not resumed
+///
+/// Requirement: Turn resume
+/// `turn.resume` SHALL re-drive the most recent interrupted turn, appending a new `turn.started`
+/// with `resumed_from` set to the interrupted turn's id and no client. It SHALL refuse when the
+/// last turn event is not an interruption.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_completed_turn_is_not_resumed() {
+    let mut world = crate::world::Spec::default();
+    crate::turns::resume_a_finished_turn(&mut world).await;
+    crate::common::it_is_refused_as_invalid(&mut world);
+}
+
+/// A redirect lands between round-trips
+///
+/// Requirement: Steering queue
+/// `turn.steer` SHALL queue a message for delivery between model round-trips, one message per
+/// round-trip, and SHALL answer `disposition: queued`. Delivery SHALL append `turn.steered` so the
+/// transcript records the message where the model saw it. Steering SHALL require a running turn.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_redirect_lands_between_round_trips() {
+    let mut world = crate::world::Spec::default();
+    crate::turns::a_steered_message(&mut world);
+    crate::turns::the_steer_is_recorded(&mut world);
+}
+
+/// One message is delivered at a time
+///
+/// Requirement: Steering queue
+/// `turn.steer` SHALL queue a message for delivery between model round-trips, one message per
+/// round-trip, and SHALL answer `disposition: queued`. Delivery SHALL append `turn.steered` so the
+/// transcript records the message where the model saw it. Steering SHALL require a running turn.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_message_is_delivered_at_a_time() {
+    let mut world = crate::world::Spec::default();
+    crate::turns::two_steers(&mut world);
+    crate::turns::only_the_first_is_delivered(&mut world);
+}
+
+/// Steering an idle session is refused
+///
+/// Requirement: Steering queue
+/// `turn.steer` SHALL queue a message for delivery between model round-trips, one message per
+/// round-trip, and SHALL answer `disposition: queued`. Delivery SHALL append `turn.steered` so the
+/// transcript records the message where the model saw it. Steering SHALL require a running turn.
+#[tokio::test(flavor = "multi_thread")]
+async fn steering_an_idle_session_is_refused() {
+    let mut world = crate::world::Spec::default();
+    crate::turns::steer_with_no_turn(&mut world);
+    crate::common::it_is_refused_as_missing(&mut world);
+}
+
+/// A follow-up becomes the next turn
+///
+/// Requirement: Follow-up queue
+/// `turn.follow_up` SHALL queue a message that starts a new turn after the running one ends, and
+/// SHALL outlive the turn it was typed in: a cancelled or timed-out turn SHALL NOT discard it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_follow_up_becomes_the_next_turn() {
+    let mut world = crate::world::Spec::default();
+    crate::turns::a_follow_up_queued(&mut world);
+    crate::turns::the_follow_up_starts(&mut world);
+}
+
+/// A cancelled turn does not discard the follow-up
+///
+/// Requirement: Follow-up queue
+/// `turn.follow_up` SHALL queue a message that starts a new turn after the running one ends, and
+/// SHALL outlive the turn it was typed in: a cancelled or timed-out turn SHALL NOT discard it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancelled_turn_does_not_discard_the_follow_up() {
+    let mut world = crate::world::Spec::default();
+    crate::turns::a_follow_up_after_a_cancel(&mut world);
+    crate::turns::the_follow_up_starts_anyway(&mut world);
+}
+
+/// A client that attached mid-turn can render the queue
+///
+/// Requirement: Queue visibility
+/// Every change to a queue SHALL append `turn.queued` carrying the complete current steering and
+/// follow-up lists, which is the only way a view learns what is pending.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_that_attached_mid_turn_can_render_the_queue() {
+    let mut world = crate::world::Spec::default();
+    crate::turns::a_message_is_queued(&mut world);
+    crate::turns::the_queue_is_in_the_log(&mut world);
+}
+
+/// A delivery empties the entry on screen
+///
+/// Requirement: Queue visibility
+/// Every change to a queue SHALL append `turn.queued` carrying the complete current steering and
+/// follow-up lists, which is the only way a view learns what is pending.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delivery_empties_the_entry_on_screen() {
+    let mut world = crate::world::Spec::default();
+    crate::turns::a_queued_message_is_delivered(&mut world);
+    crate::turns::the_queue_shrinks(&mut world);
+}
+
+/// Escape takes the queue back
+///
+/// Requirement: Queue removal
+/// `turn.dequeue` SHALL empty both queues and return their text. `turn.queue_drop` SHALL remove one
+/// message by queue name and index. An index past the end SHALL NOT be an error; an unknown queue
+/// name SHALL be refused with `-32602`.
+#[tokio::test(flavor = "multi_thread")]
+async fn escape_takes_the_queue_back() {
+    let mut world = crate::world::Spec::default();
+    crate::turns::dequeue(&mut world);
+    crate::turns::the_queues_are_drained(&mut world);
+}
+
+/// Editing a queued message
+///
+/// Requirement: Queue removal
+/// `turn.dequeue` SHALL empty both queues and return their text. `turn.queue_drop` SHALL remove one
+/// message by queue name and index. An index past the end SHALL NOT be an error; an unknown queue
+/// name SHALL be refused with `-32602`.
+#[tokio::test(flavor = "multi_thread")]
+async fn editing_a_queued_message() {
+    let mut world = crate::world::Spec::default();
+    crate::turns::drop_from_steering(&mut world);
+    crate::turns::the_dropped_text_comes_back(&mut world);
+}
+
+/// A stale index drops nothing
+///
+/// Requirement: Queue removal
+/// `turn.dequeue` SHALL empty both queues and return their text. `turn.queue_drop` SHALL remove one
+/// message by queue name and index. An index past the end SHALL NOT be an error; an unknown queue
+/// name SHALL be refused with `-32602`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stale_index_drops_nothing() {
+    let mut world = crate::world::Spec::default();
+    crate::turns::drop_past_the_end(&mut world);
+    crate::turns::the_queue_is_unchanged(&mut world);
+}
+
+/// An unknown queue is a client bug
+///
+/// Requirement: Queue removal
+/// `turn.dequeue` SHALL empty both queues and return their text. `turn.queue_drop` SHALL remove one
+/// message by queue name and index. An index past the end SHALL NOT be an error; an unknown queue
+/// name SHALL be refused with `-32602`.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unknown_queue_is_a_client_bug() {
+    let mut world = crate::world::Spec::default();
+    crate::turns::drop_from_a_bad_queue(&mut world);
+    crate::common::it_is_refused_as_invalid(&mut world);
+}
+
+/// Calls do not overlap
+///
+/// Requirement: Sequential tool calls
+/// Tool calls within a turn SHALL run sequentially, and each SHALL append `tool.requested` before
+/// it runs and exactly one of `tool.completed` or `tool.failed` afterwards.
+#[tokio::test(flavor = "multi_thread")]
+async fn calls_do_not_overlap() {
+    let mut world = crate::world::Spec::default();
+    crate::turns::three_tool_calls(&mut world).await;
+    crate::turns::the_calls_are_serialised(&mut world);
+}
+
+/// A failing tool does not end the turn
+///
+/// Requirement: Sequential tool calls
+/// Tool calls within a turn SHALL run sequentially, and each SHALL append `tool.requested` before
+/// it runs and exactly one of `tool.completed` or `tool.failed` afterwards.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failing_tool_does_not_end_the_turn() {
+    let mut world = crate::world::Spec::default();
+    crate::turns::a_tool_fails(&mut world).await;
+    crate::turns::the_failure_is_recorded(&mut world);
 }

@@ -16,8 +16,13 @@ command-group.workspace = true
 dom_query.workspace = true
 dom_smoothie.workspace = true
 directories.workspace = true
+flate2.workspace = true
 futures-util.workspace = true
-gix = { version = "0.91", default-features = false, features = ["revision", "sha1"] }
+gix-actor.workspace = true
+gix-discover.workspace = true
+gix-hash.workspace = true
+gix-object.workspace = true
+gix-ref.workspace = true
 htmd.workspace = true
 ignore.workspace = true
 lspf.workspace = true

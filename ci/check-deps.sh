@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# dependency-rule gate. see specs/engineering-constraints.feature.
+# dependency-rule gate. see the engineering_constraints spec in crates/sa-daemon/tests/specs/.
 set -euo pipefail
 
 fail() { echo "check-deps: $*" >&2; exit 1; }

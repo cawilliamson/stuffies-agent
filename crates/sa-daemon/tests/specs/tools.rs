@@ -2,7 +2,6 @@
 
 use std::fmt::Write as _;
 
-use cucumber::{then, when};
 use sa_core::agent::ToolExecutor as _;
 use sa_core::llm::ToolCall;
 use serde_json::json;
@@ -26,16 +25,14 @@ fn named_escape(world: &Spec) -> String {
 
 // ---- the tool set --------------------------------------------------------
 
-#[when("the tool specifications are read")]
-fn the_tool_specifications_are_read(world: &mut Spec) {
+pub(crate) fn the_tool_specifications_are_read(world: &mut Spec) {
     world.ensure_dir();
     let registry = world.registry();
     let names: Vec<String> = registry.specs().into_iter().map(|spec| spec.name).collect();
     world.rendered = Some(names.join("\n"));
 }
 
-#[then("they are the built-in set plus one entry per connected server tool, and the system prompt is generated from the same list")]
-fn they_are_the_built_in_set(world: &mut Spec) {
+pub(crate) fn they_are_the_built_in_set(world: &mut Spec) {
     let listed = world.rendered.clone().expect("a listing step comes first");
     for name in [
         "bash",
@@ -58,8 +55,7 @@ fn they_are_the_built_in_set(world: &mut Spec) {
     );
 }
 
-#[when("the model calls a tool that is not registered")]
-async fn the_model_calls_an_unknown_tool(world: &mut Spec) {
+pub(crate) async fn the_model_calls_an_unknown_tool(world: &mut Spec) {
     world.ensure_dir();
     let registry = world.registry();
     let call = ToolCall {
@@ -70,8 +66,7 @@ async fn the_model_calls_an_unknown_tool(world: &mut Spec) {
     world.outcome = Some(registry.execute(call).await.map(|outcome| outcome.output));
 }
 
-#[then("the call fails and the turn continues")]
-fn the_call_fails(world: &mut Spec) {
+pub(crate) fn the_call_fails(world: &mut Spec) {
     assert!(
         world.refused().contains("unknown tool"),
         "not an unknown tool: {}",
@@ -81,32 +76,27 @@ fn the_call_fails(world: &mut Spec) {
 
 // ---- paths ---------------------------------------------------------------
 
-#[when(regex = r"^a tool is called with `(?<path>[^`]+)`$")]
-async fn a_tool_is_called_with(world: &mut Spec, path: String) {
+pub(crate) async fn a_tool_is_called_with(world: &mut Spec, path: &str) {
     world.ensure_dir();
     world.call_tool("read", json!({"path": path})).await;
 }
 
-#[when("a link inside the workspace resolves outside it")]
-async fn a_link_resolves_outside(world: &mut Spec) {
+pub(crate) async fn a_link_resolves_outside(world: &mut Spec) {
     world.link_out("escape");
     world
         .call_tool("read", json!({"path": "escape/secret"}))
         .await;
 }
 
-#[then("it fails naming the resolved path and the turn continues")]
-fn it_fails_naming_the_resolved_path(world: &mut Spec) {
+pub(crate) fn it_fails_naming_the_resolved_path(world: &mut Spec) {
     named_escape(world);
 }
 
-#[then("it fails as an escape")]
-fn it_fails_as_an_escape(world: &mut Spec) {
+pub(crate) fn it_fails_as_an_escape(world: &mut Spec) {
     named_escape(world);
 }
 
-#[then("the call fails naming the path it actually landed on")]
-fn it_names_where_it_landed(world: &mut Spec) {
+pub(crate) fn it_names_where_it_landed(world: &mut Spec) {
     let named = named_escape(world);
     let outside = world.outside_root().display().to_string();
     assert!(
@@ -117,8 +107,7 @@ fn it_names_where_it_landed(world: &mut Spec) {
 
 // ---- output bounds -------------------------------------------------------
 
-#[when("a tool produces more than 256 KiB")]
-async fn a_tool_produces_too_much(world: &mut Spec) {
+pub(crate) async fn a_tool_produces_too_much(world: &mut Spec) {
     // the cap is applied where the output becomes an event, so the turn is the thing that
     // has one to check.
     world.script = vec![
@@ -135,8 +124,7 @@ async fn a_tool_produces_too_much(world: &mut Spec) {
     world.run_turn("make some output").await;
 }
 
-#[then("the event carries the capped output and `truncated: true`")]
-fn the_event_is_capped(world: &mut Spec) {
+pub(crate) fn the_event_is_capped(world: &mut Spec) {
     let completed = world.of_kind(sa_proto::session::kinds::TOOL_COMPLETED);
     let event = completed.first().expect("a tool.completed event");
     assert_eq!(event["truncated"], json!(true), "{event}");
@@ -148,8 +136,7 @@ fn the_event_is_capped(world: &mut Spec) {
     );
 }
 
-#[when("a command backgrounds a child and the turn is cancelled")]
-async fn a_command_backgrounds_a_child(world: &mut Spec) {
+pub(crate) async fn a_command_backgrounds_a_child(world: &mut Spec) {
     let pid_file = world.ensure_dir().join("child.pid");
     let command = format!("sleep 30 & echo $! > {}; wait", pid_file.display());
     let registry = std::sync::Arc::new(world.registry());
@@ -178,8 +165,7 @@ async fn a_command_backgrounds_a_child(world: &mut Spec) {
     world.rendered = Some(pid.to_string());
 }
 
-#[then("the child is killed with the group")]
-async fn the_child_is_killed(world: &mut Spec) {
+pub(crate) async fn the_child_is_killed(world: &mut Spec) {
     let pid: i32 = world
         .rendered
         .clone()
@@ -195,15 +181,13 @@ async fn the_child_is_killed(world: &mut Spec) {
     panic!("the grandchild outlived the turn: {pid}");
 }
 
-#[when("a command exits non-zero")]
-async fn a_command_exits_non_zero(world: &mut Spec) {
+pub(crate) async fn a_command_exits_non_zero(world: &mut Spec) {
     world
         .call_tool("bash", json!({"command": "echo three; exit 3"}))
         .await;
 }
 
-#[then("the event is `tool.completed` with that exit code")]
-fn the_event_carries_the_exit_code(world: &mut Spec) {
+pub(crate) fn the_event_carries_the_exit_code(world: &mut Spec) {
     let answered = world.answered();
     assert!(
         answered.contains("three") || answered.contains('3'),
@@ -211,8 +195,7 @@ fn the_event_carries_the_exit_code(world: &mut Spec) {
     );
 }
 
-#[when("a command runs past 600 seconds")]
-async fn a_command_runs_too_long(world: &mut Spec) {
+pub(crate) async fn a_command_runs_too_long(world: &mut Spec) {
     world.ensure_dir();
     // the bound is the daemon's; the test asks for a shorter one so it can watch it happen.
     let registry = world
@@ -226,8 +209,7 @@ async fn a_command_runs_too_long(world: &mut Spec) {
     world.outcome = Some(registry.execute(call).await.map(|outcome| outcome.output));
 }
 
-#[then("it is terminated and the failure names the timeout")]
-fn it_is_terminated(world: &mut Spec) {
+pub(crate) fn it_is_terminated(world: &mut Spec) {
     assert!(
         world.refused().contains("timed out"),
         "not a timeout: {}",
@@ -237,8 +219,7 @@ fn it_is_terminated(world: &mut Spec) {
 
 // ---- read ----------------------------------------------------------------
 
-#[when("a file longer than the window is read")]
-async fn a_long_file_is_read(world: &mut Spec) {
+pub(crate) async fn a_long_file_is_read(world: &mut Spec) {
     let body = (1..=2500).fold(String::new(), |mut out, n| {
         let _ = writeln!(out, "line {n}");
         out
@@ -247,8 +228,7 @@ async fn a_long_file_is_read(world: &mut Spec) {
     world.call_tool("read", json!({"path": "long.txt"})).await;
 }
 
-#[then("the last line names the range, the total and the next offset")]
-fn the_window_is_named(world: &mut Spec) {
+pub(crate) fn the_window_is_named(world: &mut Spec) {
     let answered = world.answered().to_owned();
     let last = answered.lines().last().unwrap_or_default();
     assert!(last.contains("2500"), "the total is not named: {last}");
@@ -259,16 +239,14 @@ fn the_window_is_named(world: &mut Spec) {
     );
 }
 
-#[when("the offset is beyond the last line")]
-async fn the_offset_is_beyond_the_end(world: &mut Spec) {
+pub(crate) async fn the_offset_is_beyond_the_end(world: &mut Spec) {
     world.write_file("short.txt", "one\ntwo\n");
     world
         .call_tool("read", json!({"path": "short.txt", "offset": 99}))
         .await;
 }
 
-#[then("the result says there are no lines there and gives the file's length")]
-fn it_says_there_are_no_lines(world: &mut Spec) {
+pub(crate) fn it_says_there_are_no_lines(world: &mut Spec) {
     let answered = world.answered();
     assert!(answered.contains("no lines"), "{answered}");
     assert!(
@@ -277,8 +255,7 @@ fn it_says_there_are_no_lines(world: &mut Spec) {
     );
 }
 
-#[when("the next line would exceed the byte budget")]
-async fn the_next_line_would_exceed_the_budget(world: &mut Spec) {
+pub(crate) async fn the_next_line_would_exceed_the_budget(world: &mut Spec) {
     // one line just under the window, then one that would cross it: the window must stop
     // before the second rather than return half of it.
     let mut body = String::new();
@@ -291,8 +268,7 @@ async fn the_next_line_would_exceed_the_budget(world: &mut Spec) {
     world.call_tool("read", json!({"path": "wide.txt"})).await;
 }
 
-#[then("the window ends before it rather than returning half of it")]
-fn the_window_ends_before_it(world: &mut Spec) {
+pub(crate) fn the_window_ends_before_it(world: &mut Spec) {
     let answered = world.answered();
     assert!(
         !answered.contains(&"b".repeat(100)),
@@ -304,16 +280,14 @@ fn the_window_ends_before_it(world: &mut Spec) {
     );
 }
 
-#[when("`read` is called on a `png`")]
-async fn read_is_called_on_a_png(world: &mut Spec) {
+pub(crate) async fn read_is_called_on_a_png(world: &mut Spec) {
     let png: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
     let root = world.ensure_dir();
     std::fs::write(root.join("shot.png"), png).expect("write");
     world.call_tool("read", json!({"path": "shot.png"})).await;
 }
 
-#[then("the result carries the image and the model can describe it")]
-fn the_result_carries_the_image(world: &mut Spec) {
+pub(crate) fn the_result_carries_the_image(world: &mut Spec) {
     let answered = world.answered();
     assert!(answered.starts_with("image:"), "{answered}");
     assert!(
@@ -322,15 +296,13 @@ fn the_result_carries_the_image(world: &mut Spec) {
     );
 }
 
-#[when("`read` is called on a file that is not text and not an image")]
-async fn read_is_called_on_a_binary(world: &mut Spec) {
+pub(crate) async fn read_is_called_on_a_binary(world: &mut Spec) {
     let root = world.ensure_dir();
     std::fs::write(root.join("blob.bin"), [0xff, 0xfe, 0x00, 0x01]).expect("write");
     world.call_tool("read", json!({"path": "blob.bin"})).await;
 }
 
-#[then("the error says it is neither, rather than reporting a utf-8 failure")]
-fn the_error_says_neither(world: &mut Spec) {
+pub(crate) fn the_error_says_neither(world: &mut Spec) {
     let error = world.refused();
     assert!(error.contains("neither text nor an image"), "{error}");
     assert!(!error.contains("utf-8"), "a utf-8 error leaked: {error}");
@@ -338,32 +310,28 @@ fn the_error_says_neither(world: &mut Spec) {
 
 // ---- write and edit ------------------------------------------------------
 
-#[when("`write` replaces an existing file")]
-async fn write_replaces_a_file(world: &mut Spec) {
+pub(crate) async fn write_replaces_a_file(world: &mut Spec) {
     world.write_file("note.txt", "before\n");
     world
         .call_tool("write", json!({"path": "note.txt", "content": "after\n"}))
         .await;
 }
 
-#[then("the result carries a unified diff of the before and after text")]
-fn the_result_carries_a_diff(world: &mut Spec) {
+pub(crate) fn the_result_carries_a_diff(world: &mut Spec) {
     let answered = world.answered();
     assert!(answered.contains("before"), "{answered}");
     assert!(answered.contains("after"), "{answered}");
     assert!(answered.contains("@@"), "no diff hunk: {answered}");
 }
 
-#[when("`write` creates a file that did not exist")]
-async fn write_creates_a_file(world: &mut Spec) {
+pub(crate) async fn write_creates_a_file(world: &mut Spec) {
     world.ensure_dir();
     world
         .call_tool("write", json!({"path": "fresh.txt", "content": "hello\n"}))
         .await;
 }
 
-#[then("the result reports the byte count and no diff")]
-fn the_result_reports_bytes(world: &mut Spec) {
+pub(crate) fn the_result_reports_bytes(world: &mut Spec) {
     let answered = world.answered();
     assert!(answered.contains("bytes"), "{answered}");
     assert!(
@@ -372,8 +340,7 @@ fn the_result_reports_bytes(world: &mut Spec) {
     );
 }
 
-#[when("a file is edited")]
-async fn a_file_is_edited(world: &mut Spec) {
+pub(crate) async fn a_file_is_edited(world: &mut Spec) {
     world.write_file("edit.txt", "one\ntwo\nthree\n");
     world.call_tool("read", json!({"path": "edit.txt"})).await;
     let read = world.answered().to_owned();
@@ -391,8 +358,7 @@ async fn a_file_is_edited(world: &mut Spec) {
         .await;
 }
 
-#[then("the result carries the diff and the hashes as written")]
-fn the_result_carries_diff_and_hashes(world: &mut Spec) {
+pub(crate) fn the_result_carries_diff_and_hashes(world: &mut Spec) {
     let answered = world.answered();
     assert!(answered.contains("TWO"), "the diff is missing: {answered}");
     assert!(answered.contains("@@"), "no diff hunk: {answered}");
@@ -400,8 +366,7 @@ fn the_result_carries_diff_and_hashes(world: &mut Spec) {
 
 // ---- search --------------------------------------------------------------
 
-#[when("`grep` searches a project whose `.gitignore` excludes a build directory")]
-async fn grep_respects_ignore(world: &mut Spec) {
+pub(crate) async fn grep_respects_ignore(world: &mut Spec) {
     let root = world.ensure_dir();
     let _ = std::process::Command::new("git")
         .args(["init", "-q"])
@@ -413,35 +378,30 @@ async fn grep_respects_ignore(world: &mut Spec) {
     world.call_tool("grep", json!({"pattern": "NEEDLE"})).await;
 }
 
-#[then("no match from that directory is returned")]
-fn no_match_from_ignored(world: &mut Spec) {
+pub(crate) fn no_match_from_ignored(world: &mut Spec) {
     let answered = world.answered();
     assert!(!answered.contains("NEEDLE"), "{answered}");
 }
 
-#[when("`grep` searches a project with `.github/workflows/ci.yml`")]
-async fn grep_finds_a_hidden_file(world: &mut Spec) {
+pub(crate) async fn grep_finds_a_hidden_file(world: &mut Spec) {
     world.write_file(".github/workflows/ci.yml", "name: ci\n");
     world
         .call_tool("grep", json!({"pattern": "name: ci"}))
         .await;
 }
 
-#[then("a match in that file is returned")]
-fn a_match_in_the_hidden_file(world: &mut Spec) {
+pub(crate) fn a_match_in_the_hidden_file(world: &mut Spec) {
     let answered = world.answered();
     assert!(answered.contains("ci.yml"), "{answered}");
 }
 
-#[when("`find` walks a repository")]
-async fn find_walks_a_repository(world: &mut Spec) {
+pub(crate) async fn find_walks_a_repository(world: &mut Spec) {
     world.write_file(".git/config", "[core]\n");
     world.write_file("src/lib.rs", "fn a() {}\n");
     world.call_tool("find", json!({"pattern": ".rs"})).await;
 }
 
-#[then("nothing under `.git` is returned")]
-fn nothing_under_git(world: &mut Spec) {
+pub(crate) fn nothing_under_git(world: &mut Spec) {
     let answered = world.answered();
     assert!(!answered.contains(".git/"), "{answered}");
     assert!(answered.contains(".rs"), "{answered}");
@@ -449,8 +409,7 @@ fn nothing_under_git(world: &mut Spec) {
 
 // ---- todo ----------------------------------------------------------------
 
-#[when("`todo` is called twice with different lists")]
-async fn todo_called_twice(world: &mut Spec) {
+pub(crate) async fn todo_called_twice(world: &mut Spec) {
     world
         .call_tool(
             "todo",
@@ -465,15 +424,13 @@ async fn todo_called_twice(world: &mut Spec) {
         .await;
 }
 
-#[then("the second result reflects only the second list, and nothing is persisted")]
-fn the_second_list_only(world: &mut Spec) {
+pub(crate) fn the_second_list_only(world: &mut Spec) {
     let answered = world.answered();
     assert!(answered.contains("second"), "{answered}");
     assert!(!answered.contains("first"), "{answered}");
 }
 
-#[when("an item carries a status other than the three known values")]
-async fn an_unknown_status(world: &mut Spec) {
+pub(crate) async fn an_unknown_status(world: &mut Spec) {
     world
         .call_tool(
             "todo",
@@ -482,8 +439,7 @@ async fn an_unknown_status(world: &mut Spec) {
         .await;
 }
 
-#[then("the call fails naming the value and the accepted set")]
-fn it_names_the_accepted_set(world: &mut Spec) {
+pub(crate) fn it_names_the_accepted_set(world: &mut Spec) {
     let error = world.refused();
     assert!(error.contains("bogus"), "{error}");
     assert!(
@@ -492,16 +448,14 @@ fn it_names_the_accepted_set(world: &mut Spec) {
     );
 }
 
-#[when("51 items are sent")]
-async fn fifty_one_items(world: &mut Spec) {
+pub(crate) async fn fifty_one_items(world: &mut Spec) {
     let items: Vec<serde_json::Value> = (0..51)
         .map(|n| json!({"content": format!("item {n}"), "status": "pending"}))
         .collect();
     world.call_tool("todo", json!({"items": items})).await;
 }
 
-#[then("the call fails naming the maximum")]
-fn it_names_the_maximum(world: &mut Spec) {
+pub(crate) fn it_names_the_maximum(world: &mut Spec) {
     let error = world.refused();
     assert!(error.contains("at most"), "{error}");
     assert!(error.contains("50"), "the maximum is not named: {error}");
@@ -509,16 +463,14 @@ fn it_names_the_maximum(world: &mut Spec) {
 
 // ---- web -----------------------------------------------------------------
 
-#[when("`web_fetch` is called with `file:///etc/passwd`")]
-async fn web_fetch_a_file_url(world: &mut Spec) {
+pub(crate) async fn web_fetch_a_file_url(world: &mut Spec) {
     world.ensure_dir();
     world
         .call_tool("web_fetch", json!({"url": "file:///etc/passwd"}))
         .await;
 }
 
-#[then("it fails as an argument error and nothing is fetched")]
-fn it_fails_as_an_argument(world: &mut Spec) {
+pub(crate) fn it_fails_as_an_argument(world: &mut Spec) {
     let error = world.refused();
     assert!(
         error.contains("scheme") || error.contains("http"),
@@ -526,15 +478,13 @@ fn it_fails_as_an_argument(world: &mut Spec) {
     );
 }
 
-#[when("a page exceeds 4 MiB")]
-async fn a_page_exceeds_the_cap(world: &mut Spec) {
+pub(crate) async fn a_page_exceeds_the_cap(world: &mut Spec) {
     // a local page of five mebibytes, so the cut is the thing under test rather than a site.
     let url = crate::world::serve(vec![b'x'; 5 * 1024 * 1024]).await;
     world.call_tool("web_fetch", json!({"url": url})).await;
 }
 
-#[then("the body is truncated and the result says so")]
-fn the_body_is_truncated(world: &mut Spec) {
+pub(crate) fn the_body_is_truncated(world: &mut Spec) {
     let answered = world.answered();
     assert!(answered.contains("[truncated]"), "the cut is not marked");
     assert!(
@@ -544,9 +494,8 @@ fn the_body_is_truncated(world: &mut Spec) {
     );
 }
 
-#[when("a search finds nothing")]
 #[allow(clippy::disallowed_methods)]
-async fn a_search_finds_nothing(world: &mut Spec) {
+pub(crate) async fn a_search_finds_nothing(world: &mut Spec) {
     // the endpoint is a local page with no hits in it, so the empty answer is the daemon's
     // rather than a site's.
     let url = crate::world::serve(b"<html><body><p>nothing here</p></body></html>".to_vec()).await;
@@ -557,24 +506,21 @@ async fn a_search_finds_nothing(world: &mut Spec) {
         .await;
 }
 
-#[then("the result says that, rather than failing")]
-fn the_empty_search_says_so(world: &mut Spec) {
+pub(crate) fn the_empty_search_says_so(world: &mut Spec) {
     let answered = world.answered();
     assert!(answered.contains("no results"), "{answered}");
 }
 
 // ---- goal ----------------------------------------------------------------
 
-#[when("the model calls `goal_done`")]
-async fn the_model_calls_goal_done(world: &mut Spec) {
+pub(crate) async fn the_model_calls_goal_done(world: &mut Spec) {
     world.ensure_session();
     world
         .call_tool("goal_done", json!({"summary": "shipped it"}))
         .await;
 }
 
-#[then("`goal.done` is in the log and the loop reads it from there")]
-fn goal_done_is_in_the_log(world: &mut Spec) {
+pub(crate) fn goal_done_is_in_the_log(world: &mut Spec) {
     let answered = world.answered();
     assert!(answered.contains("shipped it"), "{answered}");
     // the tool records the event; the loop reads it from the log rather than a side channel.
@@ -594,4 +540,372 @@ fn done() -> sa_core::llm::Delta {
 
 fn alive(pid: i32) -> bool {
     std::path::Path::new(&format!("/proc/{pid}")).exists()
+}
+
+// ---- the scenarios, as tests ----
+
+/// The tool list matches the callable set
+///
+/// Requirement: Built-in tool set
+/// The daemon SHALL offer exactly these built-in tools: `bash`, `edit`, `find`, `goal_done`,
+/// `grep`, `lsp`, `read`, `todo`, `web_fetch`, `web_search` and `write`. A connected MCP server's
+/// tools SHALL be offered alongside them under a `mcp__` prefix.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_tool_list_matches_the_callable_set() {
+    let mut world = crate::world::Spec::default();
+    crate::tools::the_tool_specifications_are_read(&mut world);
+    crate::tools::they_are_the_built_in_set(&mut world);
+}
+
+/// An unknown tool is a failure, not a crash
+///
+/// Requirement: Built-in tool set
+/// The daemon SHALL offer exactly these built-in tools: `bash`, `edit`, `find`, `goal_done`,
+/// `grep`, `lsp`, `read`, `todo`, `web_fetch`, `web_search` and `write`. A connected MCP server's
+/// tools SHALL be offered alongside them under a `mcp__` prefix.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unknown_tool_is_a_failure_not_a_crash() {
+    let mut world = crate::world::Spec::default();
+    crate::tools::the_model_calls_an_unknown_tool(&mut world).await;
+    crate::tools::the_call_fails(&mut world);
+}
+
+/// A parent-directory path is refused
+///
+/// Requirement: Paths stay inside the workspace
+/// Every path argument SHALL be resolved against the session's working directory, lexically
+/// normalised, and refused when it does not resolve inside the workspace. Symlinks SHALL be
+/// resolved before the check. An escape SHALL be a tool failure, not a clamp.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_parent_directory_path_is_refused() {
+    let mut world = crate::world::Spec::default();
+    crate::tools::a_tool_is_called_with(&mut world, "../outside").await;
+    crate::tools::it_fails_naming_the_resolved_path(&mut world);
+}
+
+/// An absolute path outside is refused
+///
+/// Requirement: Paths stay inside the workspace
+/// Every path argument SHALL be resolved against the session's working directory, lexically
+/// normalised, and refused when it does not resolve inside the workspace. Symlinks SHALL be
+/// resolved before the check. An escape SHALL be a tool failure, not a clamp.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_absolute_path_outside_is_refused() {
+    let mut world = crate::world::Spec::default();
+    crate::tools::a_tool_is_called_with(&mut world, "/etc/passwd").await;
+    crate::tools::it_fails_as_an_escape(&mut world);
+}
+
+/// A symlink pointing out is refused
+///
+/// Requirement: Paths stay inside the workspace
+/// Every path argument SHALL be resolved against the session's working directory, lexically
+/// normalised, and refused when it does not resolve inside the workspace. Symlinks SHALL be
+/// resolved before the check. An escape SHALL be a tool failure, not a clamp.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_symlink_pointing_out_is_refused() {
+    let mut world = crate::world::Spec::default();
+    crate::tools::a_link_resolves_outside(&mut world).await;
+    crate::tools::it_names_where_it_landed(&mut world);
+}
+
+/// A large output is marked
+///
+/// Requirement: Output is bounded and truncation is recorded
+/// Tool output SHALL be capped at 256 KiB. When the cap is applied, the `tool.completed` event
+/// SHALL set `truncated: true` so a client knows it saw a partial result.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_large_output_is_marked() {
+    let mut world = crate::world::Spec::default();
+    crate::tools::a_tool_produces_too_much(&mut world).await;
+    crate::tools::the_event_is_capped(&mut world);
+}
+
+/// A backgrounded child dies with the turn
+///
+/// Requirement: Bash runs in a killable group
+/// `bash` SHALL run `sh -c <command>` in the workspace with the daemon's environment inherited,
+/// stdin closed, and a 600 second timeout. It SHALL run in its own process group so a cancelled
+/// turn kills the whole tree, including children the command backgrounded. Output SHALL be reported
+/// as it arrives. A non-zero exit SHALL be `tool.completed` carrying the exit code; `tool.failed`
+/// SHALL mean the tool itself could not run.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_backgrounded_child_dies_with_the_turn() {
+    let mut world = crate::world::Spec::default();
+    crate::tools::a_command_backgrounds_a_child(&mut world).await;
+    crate::tools::the_child_is_killed(&mut world).await;
+}
+
+/// A failing command is not a tool failure
+///
+/// Requirement: Bash runs in a killable group
+/// `bash` SHALL run `sh -c <command>` in the workspace with the daemon's environment inherited,
+/// stdin closed, and a 600 second timeout. It SHALL run in its own process group so a cancelled
+/// turn kills the whole tree, including children the command backgrounded. Output SHALL be reported
+/// as it arrives. A non-zero exit SHALL be `tool.completed` carrying the exit code; `tool.failed`
+/// SHALL mean the tool itself could not run.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failing_command_is_not_a_tool_failure() {
+    let mut world = crate::world::Spec::default();
+    crate::tools::a_command_exits_non_zero(&mut world).await;
+    crate::tools::the_event_carries_the_exit_code(&mut world);
+}
+
+/// A hanging command is timed out
+///
+/// Requirement: Bash runs in a killable group
+/// `bash` SHALL run `sh -c <command>` in the workspace with the daemon's environment inherited,
+/// stdin closed, and a 600 second timeout. It SHALL run in its own process group so a cancelled
+/// turn kills the whole tree, including children the command backgrounded. Output SHALL be reported
+/// as it arrives. A non-zero exit SHALL be `tool.completed` carrying the exit code; `tool.failed`
+/// SHALL mean the tool itself could not run.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hanging_command_is_timed_out() {
+    let mut world = crate::world::Spec::default();
+    crate::tools::a_command_runs_too_long(&mut world).await;
+    crate::tools::it_is_terminated(&mut world);
+}
+
+/// A truncated read is visible
+///
+/// Requirement: Read returns one window
+/// `read` SHALL return at most 2000 lines by default, accept a `limit` up to 5000, and cap the
+/// window at 50 KiB without splitting a line. A window that is not the whole file SHALL end with a
+/// footer naming the range, the total and the offset to continue from. A read past the end SHALL
+/// say so and name the file's length.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_truncated_read_is_visible() {
+    let mut world = crate::world::Spec::default();
+    crate::tools::a_long_file_is_read(&mut world).await;
+    crate::tools::the_window_is_named(&mut world);
+}
+
+/// A read past the end says so
+///
+/// Requirement: Read returns one window
+/// `read` SHALL return at most 2000 lines by default, accept a `limit` up to 5000, and cap the
+/// window at 50 KiB without splitting a line. A window that is not the whole file SHALL end with a
+/// footer naming the range, the total and the offset to continue from. A read past the end SHALL
+/// say so and name the file's length.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_past_the_end_says_so() {
+    let mut world = crate::world::Spec::default();
+    crate::tools::the_offset_is_beyond_the_end(&mut world).await;
+    crate::tools::it_says_there_are_no_lines(&mut world);
+}
+
+/// A line is never split
+///
+/// Requirement: Read returns one window
+/// `read` SHALL return at most 2000 lines by default, accept a `limit` up to 5000, and cap the
+/// window at 50 KiB without splitting a line. A window that is not the whole file SHALL end with a
+/// footer naming the range, the total and the offset to continue from. A read past the end SHALL
+/// say so and name the file's length.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_line_is_never_split() {
+    let mut world = crate::world::Spec::default();
+    crate::tools::the_next_line_would_exceed_the_budget(&mut world).await;
+    crate::tools::the_window_ends_before_it(&mut world);
+}
+
+/// A screenshot is looked at
+///
+/// Requirement: An image is read as a picture
+/// A file whose bytes are `png`, `jpeg`, `gif` or `webp` SHALL NOT be decoded as text. `read` SHALL
+/// return it as an image content part beside a line naming the file, its type and its size, so the
+/// model sees the picture rather than an error. The type SHALL be taken from the bytes, not from
+/// the file name.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_screenshot_is_looked_at() {
+    let mut world = crate::world::Spec::default();
+    crate::tools::read_is_called_on_a_png(&mut world).await;
+    crate::tools::the_result_carries_the_image(&mut world);
+}
+
+/// A binary that is neither
+///
+/// Requirement: An image is read as a picture
+/// A file whose bytes are `png`, `jpeg`, `gif` or `webp` SHALL NOT be decoded as text. `read` SHALL
+/// return it as an image content part beside a line naming the file, its type and its size, so the
+/// model sees the picture rather than an error. The type SHALL be taken from the bytes, not from
+/// the file name.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_binary_that_is_neither() {
+    let mut world = crate::world::Spec::default();
+    crate::tools::read_is_called_on_a_binary(&mut world).await;
+    crate::tools::the_error_says_neither(&mut world);
+}
+
+/// Replacing a file shows the change
+///
+/// Requirement: Write reports its change
+/// `write` SHALL create parent directories as needed and write the file. When the file already
+/// existed, the result SHALL include a unified diff of what changed, with three lines of context,
+/// and the findings of the language server for that file.
+#[tokio::test(flavor = "multi_thread")]
+async fn replacing_a_file_shows_the_change() {
+    let mut world = crate::world::Spec::default();
+    crate::tools::write_replaces_a_file(&mut world).await;
+    crate::tools::the_result_carries_a_diff(&mut world);
+}
+
+/// A new file has nothing to diff
+///
+/// Requirement: Write reports its change
+/// `write` SHALL create parent directories as needed and write the file. When the file already
+/// existed, the result SHALL include a unified diff of what changed, with three lines of context,
+/// and the findings of the language server for that file.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_file_has_nothing_to_diff() {
+    let mut world = crate::world::Spec::default();
+    crate::tools::write_creates_a_file(&mut world).await;
+    crate::tools::the_result_reports_bytes(&mut world);
+}
+
+/// An edit is reviewable in place
+///
+/// Requirement: Edit reports its change and fresh hashes
+/// `edit` SHALL report the change as a unified diff with three lines of context and SHALL return
+/// the hashes of the lines it wrote, so the next edit needs no read. Findings for the changed file
+/// SHALL follow.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_edit_is_reviewable_in_place() {
+    let mut world = crate::world::Spec::default();
+    crate::tools::a_file_is_edited(&mut world).await;
+    crate::tools::the_result_carries_diff_and_hashes(&mut world);
+}
+
+/// Build output is not searched
+///
+/// Requirement: Find and grep honour the project's ignore files
+/// `find` and `grep` SHALL walk what the project's own ignore files include, SHALL search dotfiles,
+/// SHALL never descend into `.git`, and SHALL bound the walk at 5000 entries and the result at 500
+/// matches.
+#[tokio::test(flavor = "multi_thread")]
+async fn build_output_is_not_searched() {
+    let mut world = crate::world::Spec::default();
+    crate::tools::grep_respects_ignore(&mut world).await;
+    crate::tools::no_match_from_ignored(&mut world);
+}
+
+/// A dotfile is still source
+///
+/// Requirement: Find and grep honour the project's ignore files
+/// `find` and `grep` SHALL walk what the project's own ignore files include, SHALL search dotfiles,
+/// SHALL never descend into `.git`, and SHALL bound the walk at 5000 entries and the result at 500
+/// matches.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dotfile_is_still_source() {
+    let mut world = crate::world::Spec::default();
+    crate::tools::grep_finds_a_hidden_file(&mut world).await;
+    crate::tools::a_match_in_the_hidden_file(&mut world);
+}
+
+/// The git directory is skipped
+///
+/// Requirement: Find and grep honour the project's ignore files
+/// `find` and `grep` SHALL walk what the project's own ignore files include, SHALL search dotfiles,
+/// SHALL never descend into `.git`, and SHALL bound the walk at 5000 entries and the result at 500
+/// matches.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_git_directory_is_skipped() {
+    let mut world = crate::world::Spec::default();
+    crate::tools::find_walks_a_repository(&mut world).await;
+    crate::tools::nothing_under_git(&mut world);
+}
+
+/// The plan is not stored
+///
+/// Requirement: Todo is transcript-only
+/// `todo` SHALL render the whole list it is given as a checklist and store nothing. `status` SHALL
+/// be one of `completed`, `in_progress` or `pending`; anything else, an item without content, or
+/// more than 50 items SHALL be an argument error.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_plan_is_not_stored() {
+    let mut world = crate::world::Spec::default();
+    crate::tools::todo_called_twice(&mut world).await;
+    crate::tools::the_second_list_only(&mut world);
+}
+
+/// An invalid status is refused
+///
+/// Requirement: Todo is transcript-only
+/// `todo` SHALL render the whole list it is given as a checklist and store nothing. `status` SHALL
+/// be one of `completed`, `in_progress` or `pending`; anything else, an item without content, or
+/// more than 50 items SHALL be an argument error.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_invalid_status_is_refused() {
+    let mut world = crate::world::Spec::default();
+    crate::tools::an_unknown_status(&mut world).await;
+    crate::tools::it_names_the_accepted_set(&mut world);
+}
+
+/// The list is bounded
+///
+/// Requirement: Todo is transcript-only
+/// `todo` SHALL render the whole list it is given as a checklist and store nothing. `status` SHALL
+/// be one of `completed`, `in_progress` or `pending`; anything else, an item without content, or
+/// more than 50 items SHALL be an argument error.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_list_is_bounded() {
+    let mut world = crate::world::Spec::default();
+    crate::tools::fifty_one_items(&mut world).await;
+    crate::tools::it_names_the_maximum(&mut world);
+}
+
+/// A non-http scheme is an argument error
+///
+/// Requirement: Web tools are the only egress
+/// `web_fetch` and `web_search` SHALL be the only tools that leave the machine. They SHALL speak
+/// through a browser-emulated client so a connection-fingerprinting site sees a browser.
+/// `web_fetch` SHALL fetch only `http` and `https`, cap the body at 4 MiB and mark it when cut, and
+/// SHALL report the status it was served. `web_search` SHALL return a numbered list of title, url
+/// and snippet, five by default and twenty at most.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_non_http_scheme_is_an_argument_error() {
+    let mut world = crate::world::Spec::default();
+    crate::tools::web_fetch_a_file_url(&mut world).await;
+    crate::tools::it_fails_as_an_argument(&mut world);
+}
+
+/// A large page is cut and marked
+///
+/// Requirement: Web tools are the only egress
+/// `web_fetch` and `web_search` SHALL be the only tools that leave the machine. They SHALL speak
+/// through a browser-emulated client so a connection-fingerprinting site sees a browser.
+/// `web_fetch` SHALL fetch only `http` and `https`, cap the body at 4 MiB and mark it when cut, and
+/// SHALL report the status it was served. `web_search` SHALL return a numbered list of title, url
+/// and snippet, five by default and twenty at most.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_large_page_is_cut_and_marked() {
+    let mut world = crate::world::Spec::default();
+    crate::tools::a_page_exceeds_the_cap(&mut world).await;
+    crate::tools::the_body_is_truncated(&mut world);
+}
+
+/// An empty search says so
+///
+/// Requirement: Web tools are the only egress
+/// `web_fetch` and `web_search` SHALL be the only tools that leave the machine. They SHALL speak
+/// through a browser-emulated client so a connection-fingerprinting site sees a browser.
+/// `web_fetch` SHALL fetch only `http` and `https`, cap the body at 4 MiB and mark it when cut, and
+/// SHALL report the status it was served. `web_search` SHALL return a numbered list of title, url
+/// and snippet, five by default and twenty at most.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_empty_search_says_so() {
+    let mut world = crate::world::Spec::default();
+    crate::tools::a_search_finds_nothing(&mut world).await;
+    crate::tools::the_empty_search_says_so(&mut world);
+}
+
+/// The tool records the event the loop reads
+///
+/// Requirement: Goal completion is a tool
+/// `goal_done {summary}` SHALL append `goal.done` with the summary and return. An empty summary
+/// SHALL be an argument error.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_tool_records_the_event_the_loop_reads() {
+    let mut world = crate::world::Spec::default();
+    crate::tools::the_model_calls_goal_done(&mut world).await;
+    crate::tools::goal_done_is_in_the_log(&mut world);
 }

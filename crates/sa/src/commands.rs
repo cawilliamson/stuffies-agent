@@ -577,8 +577,29 @@ fn describe_goal(status: &Value) -> String {
 
 fn help() {
     println!(
-        "\x1b[2mcommands: /cancel /checkpoints /cost /exit /goal /help /model <id> /new \
-         /reasoning /rewind <id> /sessions\n\
+        "\x1b[2m\
+         turn\n  \
+         /cancel — interrupt the turn that is running\n  \
+         /exit — quit\n\
+         \n\
+         session\n  \
+         /cost — tokens spent on this session\n  \
+         /new — start a fresh session\n  \
+         /sessions — list the sessions in this workspace\n\
+         \n\
+         goal\n  \
+         /goal <text> — set a goal and let the loop work it\n  \
+         /goal status | stop — show it, or stop it\n\
+         \n\
+         model\n  \
+         /model <id> — switch the model for this session\n  \
+         /reasoning [on|off] — show or hide reasoning output\n\
+         \n\
+         workspace\n  \
+         /checkpoints — list this workspace's checkpoints, newest first\n  \
+         /rewind <id> — restore the workspace to a checkpoint\n\
+         \n\
+         /help — this list\n\
          ctrl-c cancels the running turn; at an idle prompt it exits.\x1b[0m"
     );
 }

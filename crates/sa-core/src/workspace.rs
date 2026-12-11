@@ -4,7 +4,23 @@ use std::fmt::Write as _;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
+use gix_hash::{Kind as HashKind, ObjectId};
+use gix_object::tree::{Entry, EntryKind, EntryMode};
+use gix_object::{Commit, Kind, TreeRefIter};
+use gix_ref::file::ReferenceExt as _;
+use gix_ref::file::Store as RefStore;
+use gix_ref::transaction::{PreviousValue, RefEdit};
+use gix_ref::{store::WriteReflog, Target};
 use serde_json::{json, Value};
+
+use crate::odb::Loose;
+
+/// the store never leaves the machine it was written on, so the hash kind is fixed.
+const HASH: HashKind = HashKind::Sha1;
+
+/// how long a reference edit waits for another process's lock. a checkpoint is written once
+/// per turn, so the only contender is a second session in the same repository.
+const REF_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// the config root. everything sa reads about a workspace lives here, never in the
 /// workspace itself (see spec 6.1).
@@ -381,14 +397,37 @@ pub struct WorkspaceLock {
     _lock: nix::fcntl::Flock<File>,
 }
 
-/// the git common directory, which is shared by every worktree of one repository. asked of
-/// git rather than worked out here: a worktree's layout is git's to define.
-pub fn git_common_dir(workspace: &Path) -> Result<PathBuf, WorkspaceError> {
-    let repo = gix::discover(workspace)
+/// the git directory of the repository `workspace` belongs to.
+///
+/// asked of gix rather than worked out here: a `.git` directory, a `.git` file and a linked
+/// worktree are three different layouts, and which one a directory is, is git's to say.
+fn repository(workspace: &Path) -> Result<PathBuf, WorkspaceError> {
+    let (path, _trust) = gix_discover::upwards(workspace)
         .map_err(|_| WorkspaceError::NotARepository(workspace.display().to_string()))?;
-    // a worktree reports the main repository's directory, so every worktree of one
-    // repository resolves to the same lock and the same store.
-    Ok(repo.common_dir().to_path_buf())
+    let (git_dir, _worktree) = path.into_repository_and_work_tree_directories();
+    Ok(git_dir)
+}
+
+/// the git common directory, which is shared by every worktree of one repository.
+pub fn git_common_dir(workspace: &Path) -> Result<PathBuf, WorkspaceError> {
+    let git_dir = repository(workspace)?;
+    // a linked worktree keeps its own directory under the main repository's and names the
+    // main one in `commondir`, so reading it is what makes every worktree of one repository
+    // resolve to the same lock and the same store.
+    Ok(
+        gix_discover::path::from_plain_file_relative_to_file(&git_dir.join("commondir"))
+            .and_then(Result::ok)
+            .unwrap_or(git_dir),
+    )
+}
+
+/// the reference store of a bare directory we own.
+fn refs(store: &Path) -> RefStore {
+    let mut refs = RefStore::at(store.to_path_buf(), HASH);
+    // nothing reads a reflog here: the checkpoint refs are the record, and a reflog beside
+    // them would be a second copy of the same fact.
+    refs.write_reflog = WriteReflog::Disable;
+    refs
 }
 
 /// takes the workspace lock, creating the lock directory if needed.
@@ -464,58 +503,53 @@ fn git_error(err: impl std::fmt::Display) -> WorkspaceError {
 
 /// the store, created as a bare repository on first use. the object format is git's, so what
 /// the store holds is exactly what git reads back.
-fn ensure_store(store: &Path) -> Result<gix::Repository, WorkspaceError> {
-    if store.join("HEAD").exists() {
-        return gix::open(store).map_err(git_error);
+fn ensure_store(store: &Path) -> Result<Loose, WorkspaceError> {
+    if Loose::is_initialised(store) {
+        return Ok(Loose::at(store));
     }
-    std::fs::create_dir_all(store)?;
-    gix::init_bare(store).map_err(git_error)
+    Loose::create(store)
 }
 
 /// where HEAD was, when there is one. recorded for the reader, not for the commit: the
 /// checkpoint has no parent, so a workspace with no history can still be checkpointed.
 fn head_commit(workspace: &Path) -> Option<String> {
-    let repo = gix::discover(workspace).ok()?;
-    repo.head_id().ok().map(|id| id.to_string())
+    let refs = refs(&repository(workspace).ok()?);
+    let head = refs.find("HEAD").ok()?;
+    let id = match head.target {
+        Target::Object(id) => id,
+        // an unborn branch has a name and no commit yet, which is not a base to record.
+        Target::Symbolic(_) => head
+            .follow(&refs)?
+            .ok()?
+            .target
+            .try_id()
+            .map(ToOwned::to_owned)?,
+    };
+    Some(id.to_string())
 }
 
 /// the mode a worktree file is recorded with. bytes are stored as they are, and the
 /// executable bit is recorded, because that is what a checkpoint is for.
-fn file_mode(meta: &std::fs::Metadata) -> gix::objs::tree::EntryMode {
+fn file_mode(meta: &std::fs::Metadata) -> EntryMode {
     use std::os::unix::fs::PermissionsExt as _;
 
     if meta.file_type().is_symlink() {
-        return gix::objs::tree::EntryKind::Link.into();
+        return EntryKind::Link.into();
     }
     if meta.permissions().mode() & 0o111 != 0 {
-        return gix::objs::tree::EntryKind::BlobExecutable.into();
+        return EntryKind::BlobExecutable.into();
     }
-    gix::objs::tree::EntryKind::Blob.into()
-}
-
-/// git orders a tree's entries by name, with a directory sorting as if its name ended in `/`.
-/// anything else and `git fsck` calls the tree unsorted.
-fn tree_order(entries: &mut [gix::objs::tree::Entry]) {
-    entries.sort_by(|a, b| {
-        let key = |entry: &gix::objs::tree::Entry| {
-            let mut name = entry.filename.to_vec();
-            if entry.mode.kind() == gix::objs::tree::EntryKind::Tree {
-                name.push(b'/');
-            }
-            name
-        };
-        key(a).cmp(&key(b))
-    });
+    EntryKind::Blob.into()
 }
 
 /// one tree, and every tree under it, from the paths a snapshot collected.
 fn build_tree(
-    repo: &gix::Repository,
+    store: &Loose,
     prefix: &[String],
-    files: &[(Vec<String>, gix::objs::tree::EntryMode, gix::ObjectId)],
+    files: &[(Vec<String>, EntryMode, ObjectId)],
     dirs: &mut std::collections::BTreeSet<Vec<String>>,
-) -> Result<Option<gix::ObjectId>, WorkspaceError> {
-    let mut entries: Vec<gix::objs::tree::Entry> = Vec::new();
+) -> Result<Option<ObjectId>, WorkspaceError> {
+    let mut entries: Vec<Entry> = Vec::new();
     let mut children: Vec<String> = Vec::new();
 
     for (components, mode, id) in files {
@@ -524,7 +558,7 @@ fn build_tree(
         }
         let rest = &components[prefix.len()..];
         if rest.len() == 1 {
-            entries.push(gix::objs::tree::Entry {
+            entries.push(Entry {
                 mode: *mode,
                 filename: rest[0].as_str().into(),
                 oid: *id,
@@ -538,9 +572,9 @@ fn build_tree(
         let mut next = prefix.to_vec();
         next.push(child.clone());
         dirs.insert(next.clone());
-        if let Some(id) = build_tree(repo, &next, files, dirs)? {
-            entries.push(gix::objs::tree::Entry {
-                mode: gix::objs::tree::EntryKind::Tree.into(),
+        if let Some(id) = build_tree(store, &next, files, dirs)? {
+            entries.push(Entry {
+                mode: EntryKind::Tree.into(),
                 filename: child.as_str().into(),
                 oid: id,
             });
@@ -550,9 +584,12 @@ fn build_tree(
     if entries.is_empty() {
         return Ok(None);
     }
-    tree_order(&mut entries);
-    let tree = gix::objs::Tree { entries };
-    Ok(Some(repo.write_object(&tree).map_err(git_error)?.detach()))
+    // git orders a tree's entries by name, with a directory sorting as if its name ended in
+    // `/`. anything else and `git fsck` calls the tree unsorted. `Entry`'s ordering is that
+    // rule, so the sort is the dependency's rather than a comparator kept here.
+    entries.sort();
+    let tree = gix_object::Tree { entries };
+    Ok(Some(store.write(&tree)?))
 }
 
 /// writes the worktree into the store as a tree, and returns its id.
@@ -560,7 +597,7 @@ fn build_tree(
 /// what is checkpointed is what the developer considers their source: the walk honours
 /// `.gitignore` and the user's global excludes, and `.git` itself is never part of it. the
 /// directory does not need to be a repository for this to work.
-fn snapshot(repo: &gix::Repository, workspace: &Path) -> Result<gix::ObjectId, WorkspaceError> {
+fn snapshot(store: &Loose, workspace: &Path) -> Result<ObjectId, WorkspaceError> {
     let walk = ignore::WalkBuilder::new(workspace)
         // a dotfile is source, not noise: `.github/workflows` is checkpointed.
         .hidden(false)
@@ -597,14 +634,14 @@ fn snapshot(repo: &gix::Repository, workspace: &Path) -> Result<gix::ObjectId, W
         } else {
             std::fs::read(path)?
         };
-        let id = repo.write_blob(&bytes).map_err(git_error)?.detach();
+        let id = store.write_blob(&bytes)?;
         files.push((components, mode, id));
     }
 
     let mut dirs = std::collections::BTreeSet::new();
-    let root = build_tree(repo, &[], &files, &mut dirs)?.unwrap_or_else(|| {
+    let root = build_tree(store, &[], &files, &mut dirs)?.unwrap_or_else(|| {
         // an empty worktree is still a tree.
-        gix::ObjectId::empty_tree(repo.object_hash())
+        ObjectId::empty_tree(HASH)
     });
     Ok(root)
 }
@@ -622,16 +659,16 @@ pub fn checkpoint(
     seq: u64,
 ) -> Result<Checkpoint, WorkspaceError> {
     let base_commit = head_commit(workspace);
-    let store = checkpoint_store(workspace, root);
-    let repo = ensure_store(&store)?;
-    let tree = snapshot(&repo, workspace)?;
+    let store_dir = checkpoint_store(workspace, root);
+    let store = ensure_store(&store_dir)?;
+    let tree = snapshot(&store, workspace)?;
 
-    let signature = gix::actor::Signature {
+    let signature = gix_actor::Signature {
         name: SA_NAME.into(),
         email: SA_EMAIL.into(),
-        time: gix::date::Time::now_local_or_utc(),
+        time: gix_object::date::Time::now_local_or_utc(),
     };
-    let commit = gix::objs::Commit {
+    let commit = Commit {
         tree,
         parents: Vec::new().into(),
         author: signature.clone(),
@@ -640,24 +677,43 @@ pub fn checkpoint(
         message: format!("sa checkpoint {session_id} {seq}\n").into(),
         extra_headers: Vec::new(),
     };
-    let id = repo.write_object(&commit).map_err(git_error)?.detach();
+    let id = store.write(&commit)?;
 
     let reference = format!("refs/sa/checkpoints/{session_id}/{seq}");
-    repo.reference(
-        reference.as_str(),
-        id,
-        gix::refs::transaction::PreviousValue::Any,
-        "sa checkpoint",
-    )
-    .map_err(git_error)?;
+    refs(&store_dir)
+        .transaction()
+        .prepare(
+            [RefEdit::update(
+                reference.as_str().try_into().map_err(git_error)?,
+                id,
+                PreviousValue::Any,
+                "sa checkpoint",
+            )],
+            REF_LOCK_TIMEOUT.into(),
+            REF_LOCK_TIMEOUT.into(),
+        )
+        .map_err(git_error)?
+        .commit(None::<gix_actor::SignatureRef<'_>>)
+        .map_err(git_error)?;
 
     Ok(Checkpoint {
         commit: id.to_string(),
         reference,
         base_commit,
         tree: tree.to_string(),
-        store,
+        store: store_dir,
     })
+}
+
+/// the moment a commit was made, in unix seconds.
+fn commit_seconds(objects: &Loose, id: ObjectId) -> Option<u64> {
+    let (kind, body) = objects.read(id).ok()??;
+    if kind != Kind::Commit {
+        return None;
+    }
+    let commit = gix_object::CommitRef::from_bytes(&body, HASH).ok()?;
+    let who = commit.committer().ok()?;
+    u64::try_from(who.time().ok()?.seconds).ok()
 }
 
 /// every checkpoint ref in a store under `prefix`, as its name, the commit it names and when
@@ -669,29 +725,24 @@ fn checkpoint_refs(
     if !store.join("HEAD").exists() {
         return Ok(Vec::new());
     }
-    let repo = gix::open(store).map_err(git_error)?;
+    let objects = Loose::at(store);
+    let refs = refs(store);
     let mut out = Vec::new();
-    for reference in repo
-        .references()
-        .map_err(git_error)?
-        .prefixed(prefix)
-        .map_err(git_error)?
-    {
+    for reference in refs.iter().map_err(git_error)?.all().map_err(git_error)? {
         let reference = reference.map_err(git_error)?;
-        let target = reference.target();
-        let Some(id) = target.try_id() else {
+        let name = reference.name.as_bstr().to_string();
+        // a store holds only our checkpoints, so the prefix is a filter over a handful of
+        // entries rather than a traversal of the reference hierarchy.
+        if !name.starts_with(prefix) {
+            continue;
+        }
+        let Some(id) = reference.target.try_id() else {
             continue;
         };
-        let at = repo
-            .find_commit(id.to_owned())
-            .ok()
-            .and_then(|commit| commit.committer().ok().map(|who| who.seconds()))
-            .unwrap_or_default()
-            .max(0);
         out.push((
-            reference.name().as_bstr().to_string(),
-            id.to_owned().to_string(),
-            u64::try_from(at).unwrap_or_default(),
+            name,
+            id.to_string(),
+            commit_seconds(&objects, id.to_owned()).unwrap_or_default(),
         ));
     }
     Ok(out)
@@ -704,40 +755,39 @@ fn seq_of(reference: &str) -> Option<u64> {
 
 /// deletes a checkpoint ref.
 fn delete_ref(store: &Path, name: &str) -> Result<(), WorkspaceError> {
-    let repo = gix::open(store).map_err(git_error)?;
-    let full: gix::refs::FullName = name.try_into().map_err(git_error)?;
-    repo.edit_reference(gix::refs::transaction::RefEdit::new(
-        full,
-        gix::refs::transaction::Change::Delete {
-            expected: gix::refs::transaction::PreviousValue::Any,
-            log: gix::refs::transaction::RefLog::AndReference,
-        },
-    ))
-    .map_err(git_error)?;
+    refs(store)
+        .transaction()
+        .prepare(
+            [RefEdit::delete(
+                name.try_into().map_err(git_error)?,
+                PreviousValue::Any,
+            )],
+            REF_LOCK_TIMEOUT.into(),
+            REF_LOCK_TIMEOUT.into(),
+        )
+        .map_err(git_error)?
+        .commit(None::<gix_actor::SignatureRef<'_>>)
+        .map_err(git_error)?;
     Ok(())
 }
 
 /// marks an object and everything it reaches.
-fn mark_reachable(
-    repo: &gix::Repository,
-    id: gix::ObjectId,
-    seen: &mut std::collections::HashSet<gix::ObjectId>,
-) {
+fn mark_reachable(objects: &Loose, id: ObjectId, seen: &mut std::collections::HashSet<ObjectId>) {
     if !seen.insert(id) {
         return;
     }
-    let Ok(object) = repo.find_object(id) else {
+    let Ok(Some((kind, body))) = objects.read(id) else {
         return;
     };
-    match object.kind {
-        gix::object::Kind::Commit => {
-            if let Ok(tree) = object.into_commit().tree_id().map(gix::Id::detach) {
-                mark_reachable(repo, tree, seen);
+    match kind {
+        Kind::Commit => {
+            if let Ok(commit) = gix_object::CommitRef::from_bytes(&body, HASH) {
+                mark_reachable(objects, commit.tree(), seen);
             }
         }
-        gix::object::Kind::Tree => {
-            for entry in object.into_tree().iter().flatten() {
-                mark_reachable(repo, entry.oid().to_owned(), seen);
+        Kind::Tree => {
+            for entry in TreeRefIter::from_bytes(&body, HASH).flatten() {
+                mark_reachable(objects, entry.oid.to_owned(), seen);
             }
         }
         _ => {}
@@ -748,26 +798,25 @@ fn mark_reachable(
 ///
 /// the store is ours and is never packed, so an object is a loose file under `objects/`, and
 /// one no ref reaches is a file nothing can name again. this is the store's own bookkeeping,
-/// not a git feature we are reproducing: gix does not collect, and the store only ever holds
-/// what we wrote into it.
+/// not a git feature being reproduced: nothing collects, and the store only ever holds what we
+/// wrote into it.
 fn collect(store: &Path) -> Result<(), WorkspaceError> {
-    let repo = gix::open(store).map_err(git_error)?;
+    let objects = Loose::at(store);
     let mut reachable = std::collections::HashSet::new();
-    for reference in repo
-        .references()
+    for reference in refs(store)
+        .iter()
         .map_err(git_error)?
         .all()
         .map_err(git_error)?
     {
         let reference = reference.map_err(git_error)?;
-        let target = reference.target();
-        if let Some(id) = target.try_id() {
-            mark_reachable(&repo, id.to_owned(), &mut reachable);
+        if let Some(id) = reference.target.try_id() {
+            mark_reachable(&objects, id.to_owned(), &mut reachable);
         }
     }
 
-    let objects = store.join("objects");
-    let Ok(dirs) = std::fs::read_dir(&objects) else {
+    let objects_dir = store.join("objects");
+    let Ok(dirs) = std::fs::read_dir(&objects_dir) else {
         return Ok(());
     };
     for dir in dirs.flatten() {
@@ -786,8 +835,7 @@ fn collect(store: &Path) -> Result<(), WorkspaceError> {
             let Some(rest) = file.file_name().to_str().map(str::to_owned) else {
                 continue;
             };
-            let keep = format!("{prefix}{rest}")
-                .parse::<gix::ObjectId>()
+            let keep = ObjectId::from_hex(format!("{prefix}{rest}").as_bytes())
                 .is_ok_and(|id| reachable.contains(&id));
             if keep {
                 left += 1;
@@ -907,29 +955,36 @@ pub fn list_checkpoints(
     Ok(out)
 }
 
-/// writes one tree, and everything under it, over the working tree.
+/// restores one tree, and every tree under it, over the working tree.
 fn restore_tree(
-    repo: &gix::Repository,
-    tree: &gix::Tree<'_>,
+    objects: &Loose,
+    id: ObjectId,
     dir: &Path,
     files: &mut usize,
 ) -> Result<(), WorkspaceError> {
-    use gix::objs::tree::EntryKind;
+    let (kind, body) = objects
+        .read(id)?
+        .ok_or_else(|| WorkspaceError::Git(format!("missing tree {id}")))?;
+    if kind != Kind::Tree {
+        return Err(WorkspaceError::Git(format!("{id} is not a tree")));
+    }
 
-    for entry in tree.iter().flatten() {
-        let path = dir.join(entry.filename().to_string());
-        match entry.mode().kind() {
+    for entry in TreeRefIter::from_bytes(&body, HASH) {
+        let entry = entry.map_err(git_error)?;
+        let path = dir.join(entry.filename.to_string());
+        match entry.mode.kind() {
             EntryKind::Tree => {
-                let sub = repo.find_tree(entry.oid()).map_err(git_error)?;
-                restore_tree(repo, &sub, &path, files)?;
+                restore_tree(objects, entry.oid.to_owned(), &path, files)?;
             }
             EntryKind::Blob | EntryKind::BlobExecutable => {
                 if let Some(parent) = path.parent() {
                     std::fs::create_dir_all(parent)?;
                 }
-                let blob = repo.find_blob(entry.oid()).map_err(git_error)?;
-                std::fs::write(&path, blob.data.as_slice())?;
-                if matches!(entry.mode().kind(), EntryKind::BlobExecutable) {
+                let Some((_, blob)) = objects.read(entry.oid.to_owned())? else {
+                    return Err(WorkspaceError::Git(format!("missing blob {}", entry.oid)));
+                };
+                std::fs::write(&path, blob)?;
+                if matches!(entry.mode.kind(), EntryKind::BlobExecutable) {
                     use std::os::unix::fs::PermissionsExt as _;
                     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
                 }
@@ -939,8 +994,10 @@ fn restore_tree(
                 if let Some(parent) = path.parent() {
                     std::fs::create_dir_all(parent)?;
                 }
-                let blob = repo.find_blob(entry.oid()).map_err(git_error)?;
-                let target = std::str::from_utf8(blob.data.as_slice())
+                let Some((_, blob)) = objects.read(entry.oid.to_owned())? else {
+                    return Err(WorkspaceError::Git(format!("missing blob {}", entry.oid)));
+                };
+                let target = std::str::from_utf8(&blob)
                     .map_err(|err| WorkspaceError::Git(err.to_string()))?;
                 let _ = std::fs::remove_file(&path);
                 std::os::unix::fs::symlink(target, &path)?;
@@ -971,13 +1028,17 @@ pub fn rewind(workspace: &Path, root: &Path, id: &str) -> Result<usize, Workspac
         [one] => *one,
         _ => return Err(WorkspaceError::AmbiguousCheckpoint(id.to_owned())),
     };
-    let repo = gix::open(&store).map_err(git_error)?;
-    let commit = repo
-        .find_commit(entry.id.parse::<gix::ObjectId>().map_err(git_error)?)
-        .map_err(git_error)?;
-    let tree = commit.tree().map_err(git_error)?;
+    let objects = Loose::at(&store);
+    let id = entry.id.parse::<ObjectId>().map_err(git_error)?;
+    let (kind, body) = objects
+        .read(id)?
+        .ok_or_else(|| WorkspaceError::NoSuchCheckpoint(entry.id.clone()))?;
+    if kind != Kind::Commit {
+        return Err(WorkspaceError::Git(format!("{id} is not a commit")));
+    }
+    let commit = gix_object::CommitRef::from_bytes(&body, HASH).map_err(git_error)?;
     let mut files = 0;
-    restore_tree(&repo, &tree, workspace, &mut files)?;
+    restore_tree(&objects, commit.tree(), workspace, &mut files)?;
     Ok(files)
 }
 

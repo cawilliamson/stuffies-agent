@@ -4,6 +4,9 @@ use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, ModifierKeyCode, MouseButton, MouseEvent,
     MouseEventKind,
 };
+use gix_hash::Kind as HashKind;
+use gix_ref::file::ReferenceExt as _;
+use gix_ref::Target;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use serde_json::Value;
@@ -256,7 +259,6 @@ fn with_thousands(value: u64) -> String {
     out
 }
 
-/// every command the composer understands, with what it does.
 /// the short form of a checkpoint id: enough to type unambiguously, short enough to read in
 /// a transcript.
 #[must_use]
@@ -280,20 +282,31 @@ pub fn when(at: u64) -> String {
     }
 }
 
+/// every command the composer understands, grouped by what it acts on, with what it does.
 pub const HELP_COMMANDS: &str = "\
-/cancel — interrupt the turn that is running
-/checkpoints — list this workspace's checkpoints, newest first
-/cwd <dir> (alias /cd) — change the working directory; tab completes directories
-/effort [level] — show or set the reasoning effort; tab completes the levels
-/exit — quit
-/help — this list
-/lsp — list the language servers, whether each is installed, and whether it is running
-/mcp — list the mcp servers and their tools
-/model <name> — switch the model for this tab
-/new — open a tab
-/pwd — print the working directory
-/resume — reopen a session that was closed
-/rewind <id> — restore the workspace to a checkpoint";
+turn
+  /cancel — interrupt the turn that is running
+  /exit — quit
+
+session
+  /new — open a tab
+  /resume — reopen a session that was closed
+
+model
+  /effort [level] — show or set the reasoning effort; tab completes the levels
+  /model <name> — switch the model for this tab
+
+workspace
+  /checkpoints — list this workspace's checkpoints, newest first
+  /cwd <dir> (alias /cd) — change the working directory; tab completes directories
+  /pwd — print the working directory
+  /rewind <id> — restore the workspace to a checkpoint
+
+servers
+  /lsp — list the language servers, whether each is installed, and whether it is running
+  /mcp — list the mcp servers and their tools
+
+/help — this list";
 
 /// a gap between text deltas longer than this is a stall, not generation: the clock stops
 /// for it, so thinking and tool time never dilute the figure.
@@ -682,18 +695,19 @@ impl Tab {
         self.touch();
     }
 
-    /// expands or collapses the most recent tool output, so every line of a long command
-    /// is one key away rather than lost to the tail.
+    /// expands every folded tool output in the transcript, and folds them all again once
+    /// nothing is folded, so the whole session's output is one key away rather than the
+    /// newest entry only.
     pub fn toggle_expand(&mut self) {
-        let Some(entry) = self
+        let folded = self
             .transcript
-            .iter_mut()
-            .rev()
-            .find(|entry| entry.role == Role::ToolOutput)
-        else {
-            return;
-        };
-        entry.expanded = !entry.expanded;
+            .iter()
+            .any(|entry| entry.role == Role::ToolOutput && !entry.expanded);
+        for entry in &mut self.transcript {
+            if entry.role == Role::ToolOutput {
+                entry.expanded = folded;
+            }
+        }
         self.content_rev = self.content_rev.wrapping_add(1);
         self.cache = None;
         self.touch();
@@ -1656,17 +1670,25 @@ pub fn git_head(cwd: &str) -> Option<String> {
     }
     // the repository is read in this process: a client that shells out to git draws nothing
     // on a machine without it, and the bar is not worth a subprocess per frame.
-    let repo = gix::discover(cwd).ok()?;
-    let branch = repo
-        .head_name()
-        .ok()
-        .flatten()
-        .map(|name| name.shorten().to_string());
-    let commit = repo
-        .head_id()
-        .ok()
-        .and_then(|id| id.shorten().ok())
-        .map(|prefix| prefix.to_string());
+    let (path, _trust) = gix_discover::upwards(std::path::Path::new(cwd)).ok()?;
+    let (git_dir, _worktree) = path.into_repository_and_work_tree_directories();
+    let refs = gix_ref::file::Store::at(git_dir, HashKind::Sha1);
+    let head = refs.find("HEAD").ok()?;
+    let branch = match &head.target {
+        Target::Symbolic(name) => Some(name.shorten().to_string()),
+        Target::Object(_) => None,
+    };
+    let commit = match &head.target {
+        Target::Object(id) => Some(*id),
+        // an unborn branch has a name and no commit yet, so the segment shows the name alone.
+        Target::Symbolic(_) => head
+            .follow(&refs)
+            .and_then(Result::ok)
+            .and_then(|found| found.target.try_id().map(ToOwned::to_owned)),
+    };
+    // seven characters, which is what `git rev-parse --short=7` prints and what the bar has
+    // room for. the id is a sha-1, so it is always longer than that.
+    let commit = commit.and_then(|id| id.to_string().get(..7).map(str::to_owned));
     match (branch, commit) {
         (Some(branch), Some(commit)) => Some(format!("{branch}:{commit}")),
         (Some(branch), None) => Some(branch),
@@ -2320,7 +2342,7 @@ impl App {
                     Action::None
                 }
                 KeyCode::Char('w' | 'W') => self.request_close(),
-                // every line of the tool output, or only its tail.
+                // every line of every tool output, or only their tails.
                 KeyCode::Char('x') => {
                     self.tab_mut().toggle_expand();
                     Action::None
@@ -2834,26 +2856,20 @@ fn entry_label(entry: &Entry, model: &str, width: usize) -> String {
 /// the target is only named when it fits whole. a title cut short teaches nothing the
 /// invocation below does not already say, and an ellipsis in a heading is just noise.
 ///
-/// `bash` is the exception: a command is a line, not a word, so the heading carries the tool
-/// and how it went while the command itself stays in the body above the output.
+/// `bash` and `edit` are the exceptions. a command is a line, not a word, so `bash` keeps the
+/// tool and how it went in the heading while the command itself stays in the body above the
+/// output. an `edit` already prints its path as the invocation above the diff, so naming it in
+/// the heading as well only says it twice.
 fn tool_title(tool: &str, call: &str, exit_code: Option<i32>, width: usize) -> String {
     let suffix = exit_code.map_or_else(String::new, |code| format!(" (exit {code})"));
     // `top` spends five columns on the frame: `╭─ `, the space after the label, and `╮`.
     let room = width.saturating_sub(tool.chars().count() + suffix.chars().count() + 6);
     let first = call.lines().next().unwrap_or_default().trim();
-    if tool != "bash" && first.chars().count() <= room && !first.is_empty() {
+    let bare = matches!(tool, "bash" | "edit");
+    if !bare && first.chars().count() <= room && !first.is_empty() {
         format!("{tool} {first}{suffix}")
     } else {
         format!("{tool}{suffix}")
-    }
-}
-
-/// the body text for an entry, with a shell prompt in front of a command.
-fn entry_body(entry: &Entry) -> String {
-    if entry.role == Role::Tool && entry.tool.as_deref() == Some("bash") {
-        format!("$ {}", entry.text)
-    } else {
-        entry.text.clone()
     }
 }
 
@@ -2871,17 +2887,9 @@ fn framed(entry: &Entry, width: usize, model: &str) -> Vec<Line<'static>> {
     if entry.role == Role::System {
         // a notice is ours, so it may carry colour: a listing where one row is green and
         // the next is red is still one message, and must be.
-        body_ansi(&mut out, &entry_body(entry), width, ink, edge);
+        body_ansi(&mut out, &entry.text, width, ink, edge);
     } else {
-        body(
-            &mut out,
-            &entry_body(entry),
-            width,
-            ink,
-            markdown,
-            edge,
-            italic,
-        );
+        body(&mut out, &entry.text, width, ink, markdown, edge, italic);
     }
     for thumb in &entry.images {
         body_image(&mut out, thumb, width, edge);
@@ -2913,11 +2921,7 @@ fn framed_tool(
 
     // the invocation in full, always: it is what was run, and a command that wraps or does
     // not fit a heading is still shown above its output.
-    let invocation = if tool == "bash" {
-        format!("$ {call}")
-    } else {
-        call.to_owned()
-    };
+    let invocation = call.to_owned();
     body(&mut out, &invocation, width, ink, false, edge, false);
     divider(&mut out, width, edge);
 

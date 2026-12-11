@@ -30,7 +30,17 @@ directories = "6"
 dom_query = "0.29"
 dom_smoothie = "0.19"
 edtui = "0.11"
+flate2 = "1"
 futures-util = { version = "0.3", features = ["sink", "std"] }
+# the checkpoint store is a bare git directory we write ourselves: gix-object encodes and
+# decodes the object format, gix-hash names the objects and gix-ref owns the references.
+# the `gix` facade is not used: it carries the protocol, transport, revision, diff and index
+# machinery for a store that is only ever loose objects we wrote.
+gix-actor = "0.45"
+gix-discover = "0.58"
+gix-hash = { version = "0.29", features = ["sha1"] }
+gix-object = { version = "0.67", default-features = false, features = ["sha1"] }
+gix-ref = { version = "0.70", default-features = false, features = ["sha1"] }
 htmd = "0.6"
 # ripgrep's walker: what a project's own ignore files exclude is not searched, so a
 # coding agent sees the files the developer sees rather than the build output.

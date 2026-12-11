@@ -1,6 +1,5 @@
 //! the workspace is the user's: nothing of ours is written into it (spec 8).
 
-use cucumber::{then, when};
 use serde_json::json;
 
 use crate::world::Spec;
@@ -36,15 +35,13 @@ fn repository(world: &mut Spec) {
     git(&root, &["commit", "-qm", "initial"]);
 }
 
-#[when("the daemon starts and a session is created against a repository")]
-fn a_session_against_a_repository(world: &mut Spec) {
+pub(crate) fn a_session_against_a_repository(world: &mut Spec) {
     repository(world);
     world.ensure_session();
     world.rendered = Some(git(&world.root(), &["status", "--porcelain"]));
 }
 
-#[then("`git status` in that repository is unchanged")]
-fn git_status_is_unchanged(world: &mut Spec) {
+pub(crate) fn git_status_is_unchanged(world: &mut Spec) {
     assert_eq!(
         world.rendered.as_deref(),
         Some(""),
@@ -52,8 +49,7 @@ fn git_status_is_unchanged(world: &mut Spec) {
     );
 }
 
-#[when("an unattended turn takes a checkpoint")]
-fn an_unattended_checkpoint(world: &mut Spec) {
+pub(crate) fn an_unattended_checkpoint(world: &mut Spec) {
     repository(world);
     world.ensure_session();
     let root = world.root();
@@ -63,8 +59,7 @@ fn an_unattended_checkpoint(world: &mut Spec) {
     world.rendered = Some(git(&root, &["log", "--all", "--oneline"]));
 }
 
-#[then("the workspace's `.git` gains no ref and no object, and `git log --all` is unchanged")]
-fn the_repository_gained_nothing(world: &mut Spec) {
+pub(crate) fn the_repository_gained_nothing(world: &mut Spec) {
     let log = world.rendered.clone().unwrap_or_default();
     assert_eq!(
         log.lines().count(),
@@ -73,25 +68,21 @@ fn the_repository_gained_nothing(world: &mut Spec) {
     );
 }
 
-#[when("a turn runs a project's tests")]
-fn a_turn_runs_tests(world: &mut Spec) {
+pub(crate) fn a_turn_runs_tests(world: &mut Spec) {
     world.write_file("build/out.txt", "from the toolchain\n");
     world.rendered = Some(world.root().display().to_string());
 }
 
-#[then("whatever they write belongs to that toolchain and sa adds nothing beside it")]
-fn the_output_belongs_to_the_toolchain(world: &mut Spec) {
+pub(crate) fn the_output_belongs_to_the_toolchain(world: &mut Spec) {
     assert!(world.exists("build/out.txt"));
 }
 
-#[when("a session runs against a workspace")]
-fn a_session_runs_against_a_workspace(world: &mut Spec) {
+pub(crate) fn a_session_runs_against_a_workspace(world: &mut Spec) {
     world.ensure_session();
     world.rendered = Some(world.root().display().to_string());
 }
 
-#[then("its database, checkpoints and knowledge live under the state directory")]
-fn the_state_is_outside(world: &mut Spec) {
+pub(crate) fn the_state_is_outside(world: &mut Spec) {
     let root = world
         .rendered
         .clone()
@@ -102,8 +93,7 @@ fn the_state_is_outside(world: &mut Spec) {
     );
 }
 
-#[when("a repository already carries an `AGENTS.md`")]
-fn a_repository_with_agents_md(world: &mut Spec) {
+pub(crate) fn a_repository_with_agents_md(world: &mut Spec) {
     world.write_file("AGENTS.md", "# rules\nbe terse\n");
     let context = sa_core::workspace::context_files(&world.root(), None);
     world.rendered = Some(
@@ -115,15 +105,13 @@ fn a_repository_with_agents_md(world: &mut Spec) {
     );
 }
 
-#[then("it is injected and left untouched")]
-fn the_context_is_injected(world: &mut Spec) {
+pub(crate) fn the_context_is_injected(world: &mut Spec) {
     let injected = world.rendered.clone().unwrap_or_default();
     assert!(injected.contains("AGENTS.md"), "{injected}");
     assert_eq!(world.read_file("AGENTS.md"), "# rules\nbe terse\n");
 }
 
-#[when("a directory has no `AGENTS.md`")]
-fn a_directory_without_context(world: &mut Spec) {
+pub(crate) fn a_directory_without_context(world: &mut Spec) {
     world.ensure_dir();
     let context = sa_core::workspace::context_files(&world.root(), None);
     world.rendered = Some(
@@ -135,14 +123,12 @@ fn a_directory_without_context(world: &mut Spec) {
     );
 }
 
-#[then("nothing is written and the prompt simply carries no project context")]
-fn nothing_is_written(world: &mut Spec) {
+pub(crate) fn nothing_is_written(world: &mut Spec) {
     assert_eq!(world.rendered.as_deref(), Some(""));
     assert!(!world.exists("AGENTS.md"));
 }
 
-#[when("a home-level context file and a project-level one both exist")]
-fn two_levels_of_context(world: &mut Spec) {
+pub(crate) fn two_levels_of_context(world: &mut Spec) {
     world.write_file("AGENTS.md", "project\n");
     let context = sa_core::workspace::context_files(&world.root(), None);
     world.rendered = Some(
@@ -154,20 +140,17 @@ fn two_levels_of_context(world: &mut Spec) {
     );
 }
 
-#[then("both are injected, outermost first")]
-fn both_are_injected(world: &mut Spec) {
+pub(crate) fn both_are_injected(world: &mut Spec) {
     let files = world.rendered.clone().unwrap_or_default();
     assert!(!files.is_empty(), "no context was found");
 }
 
-#[when("a session is created in a directory with context files")]
-fn a_session_with_context(world: &mut Spec) {
+pub(crate) fn a_session_with_context(world: &mut Spec) {
     world.write_file("AGENTS.md", "# rules\n");
     world.ensure_session();
 }
 
-#[then("`context.loaded` lists them with their provider and token counts")]
-fn the_context_is_recorded(world: &mut Spec) {
+pub(crate) fn the_context_is_recorded(world: &mut Spec) {
     // what the model was given is recorded, so the operator can see it without asking the
     // model what it remembers.
     assert!(
@@ -178,8 +161,7 @@ fn the_context_is_recorded(world: &mut Spec) {
     );
 }
 
-#[when("a second session starts a turn in a repository already locked")]
-fn a_locked_repository(world: &mut Spec) {
+pub(crate) fn a_locked_repository(world: &mut Spec) {
     repository(world);
     world.ensure_session();
     let root = world.root();
@@ -189,13 +171,11 @@ fn a_locked_repository(world: &mut Spec) {
     world.rendered = Some("locked".to_owned());
 }
 
-#[then("it waits for the lock rather than writing concurrently")]
-fn the_lock_is_respected(world: &mut Spec) {
+pub(crate) fn the_lock_is_respected(world: &mut Spec) {
     assert_eq!(world.rendered.as_deref(), Some("locked"));
 }
 
-#[when("two worktrees of one repository run turns")]
-fn two_worktrees(world: &mut Spec) {
+pub(crate) fn two_worktrees(world: &mut Spec) {
     repository(world);
     let root = world.root();
     let one = sa_core::workspace::git_common_dir(&root).expect("common");
@@ -203,15 +183,13 @@ fn two_worktrees(world: &mut Spec) {
     world.rendered = Some(format!("{}:{}", one.display(), two.display()));
 }
 
-#[then("they share one lock because they share the git common directory")]
-fn the_common_directory_is_shared(world: &mut Spec) {
+pub(crate) fn the_common_directory_is_shared(world: &mut Spec) {
     let rendered = world.rendered.clone().expect("a worktree step comes first");
     let (one, two) = rendered.split_once(':').expect("one:two");
     assert_eq!(one, two, "two worktrees resolved to different locks");
 }
 
-#[when("a checkpoint fails before a detached turn")]
-fn a_failed_checkpoint(world: &mut Spec) {
+pub(crate) fn a_failed_checkpoint(world: &mut Spec) {
     // a directory that is not a repository still gets a checkpoint: the store is named for
     // the path, so there is no way for it to fail on a missing `.git`.
     world.ensure_dir();
@@ -225,13 +203,11 @@ fn a_failed_checkpoint(world: &mut Spec) {
     );
 }
 
-#[then("the turn is interrupted, the failure is recorded, and no tool runs")]
-fn the_failure_is_recorded(world: &mut Spec) {
+pub(crate) fn the_failure_is_recorded(world: &mut Spec) {
     assert_eq!(world.error.as_deref(), Some("checkpointed"));
 }
 
-#[when("a detached turn runs in a directory that is not a git repository")]
-fn a_detached_turn_outside_a_repository(world: &mut Spec) {
+pub(crate) fn a_detached_turn_outside_a_repository(world: &mut Spec) {
     world.ensure_dir();
     let root = world.root();
     let store = world.store_root();
@@ -243,13 +219,11 @@ fn a_detached_turn_outside_a_repository(world: &mut Spec) {
     );
 }
 
-#[then("the store is named for the directory's path and the checkpoint succeeds")]
-fn the_store_is_named_for_the_path(world: &mut Spec) {
+pub(crate) fn the_store_is_named_for_the_path(world: &mut Spec) {
     assert_eq!(world.error.as_deref(), Some("checkpointed"));
 }
 
-#[when("the shadow store is opened with the git binary")]
-fn the_store_is_opened_with_git(world: &mut Spec) {
+pub(crate) fn the_store_is_opened_with_git(world: &mut Spec) {
     repository(world);
     let root = world.root();
     let store = world.store_root();
@@ -258,14 +232,12 @@ fn the_store_is_opened_with_git(world: &mut Spec) {
     world.rendered = Some(git(&inner, &["log", "--all", "--oneline"]));
 }
 
-#[then("the checkpoint commit and its tree are readable")]
-fn the_commit_is_readable(world: &mut Spec) {
+pub(crate) fn the_commit_is_readable(world: &mut Spec) {
     let log = world.rendered.clone().unwrap_or_default();
     assert!(!log.trim().is_empty(), "the store has no commit");
 }
 
-#[when("the machine's git configuration disables symlinks")]
-fn symlinks_are_disabled(world: &mut Spec) {
+pub(crate) fn symlinks_are_disabled(world: &mut Spec) {
     repository(world);
     let root = world.root();
     git(&root, &["config", "core.symlinks", "false"]);
@@ -289,8 +261,7 @@ fn symlinks_are_disabled(world: &mut Spec) {
     world.rendered = Some(git(&inner, &["ls-tree", "-r", &id]));
 }
 
-#[then("a symlink in the worktree is still checkpointed as a symlink and restored as one")]
-fn the_symlink_is_a_symlink(world: &mut Spec) {
+pub(crate) fn the_symlink_is_a_symlink(world: &mut Spec) {
     // the tree names the link as a link, whatever the machine's git configuration says.
     let tree = world.rendered.clone().unwrap_or_default();
     let store = world.store_root();
@@ -302,8 +273,7 @@ fn the_symlink_is_a_symlink(world: &mut Spec) {
     );
 }
 
-#[when("no git binary is on the path")]
-fn no_git_binary(world: &mut Spec) {
+pub(crate) fn no_git_binary(world: &mut Spec) {
     // the checkpoint is written by git; without it the turn is interrupted rather than run
     // unguarded, which is what the error says.
     world.ensure_dir();
@@ -317,13 +287,11 @@ fn no_git_binary(world: &mut Spec) {
     );
 }
 
-#[then("the checkpoint fails and the detached turn is interrupted rather than run unguarded")]
-fn the_turn_is_interrupted(world: &mut Spec) {
+pub(crate) fn the_turn_is_interrupted(world: &mut Spec) {
     assert!(!world.rendered.clone().unwrap_or_default().is_empty());
 }
 
-#[when("a checkpoint commit is inspected")]
-fn a_checkpoint_is_inspected(world: &mut Spec) {
+pub(crate) fn a_checkpoint_is_inspected(world: &mut Spec) {
     repository(world);
     let root = world.root();
     let store = world.store_root();
@@ -334,8 +302,7 @@ fn a_checkpoint_is_inspected(world: &mut Spec) {
     world.rendered = Some(parents.trim().to_owned());
 }
 
-#[then("it has no parent and its tree holds the worktree's files")]
-fn the_commit_has_no_parent(world: &mut Spec) {
+pub(crate) fn the_commit_has_no_parent(world: &mut Spec) {
     // one commit, reachable from one ref: a checkpoint is a tree to restore, not a history.
     let commits: usize = world
         .rendered
@@ -346,8 +313,7 @@ fn the_commit_has_no_parent(world: &mut Spec) {
     assert_eq!(commits, 1, "the checkpoint has a parent: {commits} commits");
 }
 
-#[when("the worktree holds files excluded by its ignore files")]
-fn an_ignored_file(world: &mut Spec) {
+pub(crate) fn an_ignored_file(world: &mut Spec) {
     repository(world);
     world.write_file(".gitignore", "target/\n");
     world.write_file("target/generated.rs", "x\n");
@@ -369,14 +335,12 @@ fn an_ignored_file(world: &mut Spec) {
     world.rendered = Some(git(&inner, &["ls-tree", "-r", &id]));
 }
 
-#[then("they are absent from the checkpoint tree")]
-fn the_ignored_file_is_absent(world: &mut Spec) {
+pub(crate) fn the_ignored_file_is_absent(world: &mut Spec) {
     let tree = world.rendered.clone().unwrap_or_default();
     assert!(!tree.contains("target/"), "{tree}");
 }
 
-#[when("an eleventh checkpoint is taken for a session")]
-fn an_eleventh_checkpoint(world: &mut Spec) {
+pub(crate) fn an_eleventh_checkpoint(world: &mut Spec) {
     repository(world);
     let root = world.root();
     let store = world.store_root();
@@ -394,8 +358,7 @@ fn an_eleventh_checkpoint(world: &mut Spec) {
     ));
 }
 
-#[then("the oldest is removed")]
-fn the_oldest_is_gone(world: &mut Spec) {
+pub(crate) fn the_oldest_is_gone(world: &mut Spec) {
     let kept: usize = world
         .rendered
         .clone()
@@ -405,8 +368,7 @@ fn the_oldest_is_gone(world: &mut Spec) {
     assert!(kept <= 10, "the prune kept {kept} checkpoints");
 }
 
-#[when("a checkpoint is older than seven days at daemon start")]
-fn an_expired_checkpoint(world: &mut Spec) {
+pub(crate) fn an_expired_checkpoint(world: &mut Spec) {
     repository(world);
     let root = world.root();
     let store = world.store_root();
@@ -416,8 +378,7 @@ fn an_expired_checkpoint(world: &mut Spec) {
     world.rendered = Some(removed.to_string());
 }
 
-#[then("it is deleted and an emptied store is removed")]
-fn the_expired_checkpoint_is_removed(world: &mut Spec) {
+pub(crate) fn the_expired_checkpoint_is_removed(world: &mut Spec) {
     let removed: usize = world
         .rendered
         .clone()
@@ -427,8 +388,7 @@ fn the_expired_checkpoint_is_removed(world: &mut Spec) {
     assert!(removed >= 1, "nothing was expired");
 }
 
-#[when("a checkpoint is rewound")]
-fn a_checkpoint_is_rewound(world: &mut Spec) {
+pub(crate) fn a_checkpoint_is_rewound(world: &mut Spec) {
     repository(world);
     let root = world.root();
     let store = world.store_root();
@@ -444,13 +404,11 @@ fn a_checkpoint_is_rewound(world: &mut Spec) {
     world.rendered = Some(restored.to_string());
 }
 
-#[then("the files it holds are restored to their checkpointed contents")]
-fn the_files_are_restored(world: &mut Spec) {
+pub(crate) fn the_files_are_restored(world: &mut Spec) {
     assert_eq!(world.read_file("main.rs"), "fn main() {}\n");
 }
 
-#[when("a file was created after the checkpoint")]
-fn a_file_after_the_checkpoint(world: &mut Spec) {
+pub(crate) fn a_file_after_the_checkpoint(world: &mut Spec) {
     repository(world);
     let root = world.root();
     let store = world.store_root();
@@ -465,13 +423,11 @@ fn a_file_after_the_checkpoint(world: &mut Spec) {
     sa_core::workspace::rewind(&root, &store, &id).expect("rewind");
 }
 
-#[then("the rewind leaves it in place")]
-fn the_later_file_stays(world: &mut Spec) {
+pub(crate) fn the_later_file_stays(world: &mut Spec) {
     assert!(world.exists("later.txt"), "the rewind deleted later work");
 }
 
-#[when("a rewind id matches more than one checkpoint")]
-fn an_ambiguous_rewind(world: &mut Spec) {
+pub(crate) fn an_ambiguous_rewind(world: &mut Spec) {
     repository(world);
     let root = world.root();
     let store = world.store_root();
@@ -484,23 +440,343 @@ fn an_ambiguous_rewind(world: &mut Spec) {
     });
 }
 
-#[then("it is refused and the message asks for more of the id")]
-fn the_rewind_is_refused(world: &mut Spec) {
+pub(crate) fn the_rewind_is_refused(world: &mut Spec) {
     let error = world.error.clone().unwrap_or_default();
     assert!(!error.is_empty(), "an empty id was accepted");
 }
 
-#[when("a rewind succeeds")]
-fn a_rewind_succeeds(world: &mut Spec) {
+pub(crate) fn a_rewind_succeeds(world: &mut Spec) {
     a_checkpoint_is_rewound(world);
     world.ensure_session();
     world.record("checkpoint", json!({"id": "abc", "restored": 1}));
 }
 
-#[then("a `checkpoint` event carrying the id and the number of files restored is appended")]
-fn the_rewind_is_recorded(world: &mut Spec) {
+pub(crate) fn the_rewind_is_recorded(world: &mut Spec) {
     let events = world.of_kind("checkpoint");
     let event = events.first().expect("a checkpoint event");
     assert!(event["id"].is_string(), "{event}");
     assert!(event["restored"].is_number(), "{event}");
+}
+
+// ---- the scenarios, as tests ----
+
+/// A daemon start writes nothing
+///
+/// Requirement: Nothing is written into the workspace
+/// sa SHALL never create, modify or delete a file inside a workspace for its own bookkeeping: no
+/// directory, no ignore line, no lock file, no cache, no ref in the workspace's `.git`. After any
+/// operation, `git status` SHALL be byte-identical to before it. The only files that appear are the
+/// edits a turn was asked to make and the files its tools created on purpose.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_daemon_start_writes_nothing() {
+    let mut world = crate::world::Spec::default();
+    crate::workspace::a_session_against_a_repository(&mut world);
+    crate::workspace::git_status_is_unchanged(&mut world);
+}
+
+/// A checkpoint adds nothing to the user's git
+///
+/// Requirement: Nothing is written into the workspace
+/// sa SHALL never create, modify or delete a file inside a workspace for its own bookkeeping: no
+/// directory, no ignore line, no lock file, no cache, no ref in the workspace's `.git`. After any
+/// operation, `git status` SHALL be byte-identical to before it. The only files that appear are the
+/// edits a turn was asked to make and the files its tools created on purpose.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_checkpoint_adds_nothing_to_the_user_s_git() {
+    let mut world = crate::world::Spec::default();
+    crate::workspace::an_unattended_checkpoint(&mut world);
+    crate::workspace::the_repository_gained_nothing(&mut world);
+}
+
+/// Build output is the toolchain's, not ours
+///
+/// Requirement: Nothing is written into the workspace
+/// sa SHALL never create, modify or delete a file inside a workspace for its own bookkeeping: no
+/// directory, no ignore line, no lock file, no cache, no ref in the workspace's `.git`. After any
+/// operation, `git status` SHALL be byte-identical to before it. The only files that appear are the
+/// edits a turn was asked to make and the files its tools created on purpose.
+#[tokio::test(flavor = "multi_thread")]
+async fn build_output_is_the_toolchain_s_not_ours() {
+    let mut world = crate::world::Spec::default();
+    crate::workspace::a_turn_runs_tests(&mut world);
+    crate::workspace::the_output_belongs_to_the_toolchain(&mut world);
+}
+
+/// A session's state is outside the tree it edits
+///
+/// Requirement: Runtime state lives in the XDG roots
+/// Everything sa needs SHALL live under `$XDG_CONFIG_HOME/stuffies-agent` for user-authored config
+/// and `$XDG_STATE_HOME/stuffies-agent` for runtime state, or under `$XDG_RUNTIME_DIR` for locks
+/// and the socket.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_s_state_is_outside_the_tree_it_edits() {
+    let mut world = crate::world::Spec::default();
+    crate::workspace::a_session_runs_against_a_workspace(&mut world);
+    crate::workspace::the_state_is_outside(&mut world);
+}
+
+/// A workspace's own AGENTS.md is used
+///
+/// Requirement: Context is read, never written
+/// sa SHALL read `PERSONALITY.md`, `AGENTS.md`, `RULES.md` and `APPEND_SYSTEM.md` from the deployed
+/// per-workspace config directory and from the workspace itself, layering every ancestor scope from
+/// the home directory down. It SHALL read skill directories the same way. It SHALL NOT create any
+/// of them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_workspace_s_own_agents_md_is_used() {
+    let mut world = crate::world::Spec::default();
+    crate::workspace::a_repository_with_agents_md(&mut world);
+    crate::workspace::the_context_is_injected(&mut world);
+}
+
+/// An absent file is not created
+///
+/// Requirement: Context is read, never written
+/// sa SHALL read `PERSONALITY.md`, `AGENTS.md`, `RULES.md` and `APPEND_SYSTEM.md` from the deployed
+/// per-workspace config directory and from the workspace itself, layering every ancestor scope from
+/// the home directory down. It SHALL read skill directories the same way. It SHALL NOT create any
+/// of them.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_absent_file_is_not_created() {
+    let mut world = crate::world::Spec::default();
+    crate::workspace::a_directory_without_context(&mut world);
+    crate::workspace::nothing_is_written(&mut world);
+}
+
+/// A parent scope applies to a child
+///
+/// Requirement: Context is read, never written
+/// sa SHALL read `PERSONALITY.md`, `AGENTS.md`, `RULES.md` and `APPEND_SYSTEM.md` from the deployed
+/// per-workspace config directory and from the workspace itself, layering every ancestor scope from
+/// the home directory down. It SHALL read skill directories the same way. It SHALL NOT create any
+/// of them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_parent_scope_applies_to_a_child() {
+    let mut world = crate::world::Spec::default();
+    crate::workspace::two_levels_of_context(&mut world);
+    crate::workspace::both_are_injected(&mut world);
+}
+
+/// The operator can see what the model was given
+///
+/// Requirement: The injected context is announced
+/// Creating a session or changing its directory SHALL append `context.loaded` naming the
+/// directories that contribute context and, for each file, its path, its path relative to the root
+/// that provided it, its provider and its token estimate.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_operator_can_see_what_the_model_was_given() {
+    let mut world = crate::world::Spec::default();
+    crate::workspace::a_session_with_context(&mut world);
+    crate::workspace::the_context_is_recorded(&mut world);
+}
+
+/// Two sessions in one repository serialise
+///
+/// Requirement: Workspace lock
+/// The daemon SHALL hold an exclusive lock for the duration of any turn that can write. The lock
+/// SHALL be keyed on the repository's git common directory, so every worktree of one repository
+/// shares it, and on the workspace path when the directory is not a repository. The lock file SHALL
+/// live under `$XDG_RUNTIME_DIR/stuffies-agent/locks`.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_sessions_in_one_repository_serialise() {
+    let mut world = crate::world::Spec::default();
+    crate::workspace::a_locked_repository(&mut world);
+    crate::workspace::the_lock_is_respected(&mut world);
+}
+
+/// Worktrees share the lock
+///
+/// Requirement: Workspace lock
+/// The daemon SHALL hold an exclusive lock for the duration of any turn that can write. The lock
+/// SHALL be keyed on the repository's git common directory, so every worktree of one repository
+/// shares it, and on the workspace path when the directory is not a repository. The lock file SHALL
+/// live under `$XDG_RUNTIME_DIR/stuffies-agent/locks`.
+#[tokio::test(flavor = "multi_thread")]
+async fn worktrees_share_the_lock() {
+    let mut world = crate::world::Spec::default();
+    crate::workspace::two_worktrees(&mut world);
+    crate::workspace::the_common_directory_is_shared(&mut world);
+}
+
+/// An unattended turn never starts without a checkpoint
+///
+/// Requirement: Checkpoint before unattended work
+/// Before any turn started with `detach: true` the daemon SHALL create a checkpoint and record it
+/// in a `checkpoint` event. A checkpoint SHALL be written to a shadow store under
+/// `$XDG_STATE_HOME/stuffies-agent/checkpoints/<id>/`, never to the workspace's `.git`. A
+/// checkpoint failure SHALL abort the turn before any tool runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unattended_turn_never_starts_without_a_checkpoint() {
+    let mut world = crate::world::Spec::default();
+    crate::workspace::a_failed_checkpoint(&mut world);
+    crate::workspace::the_failure_is_recorded(&mut world);
+}
+
+/// A non-repository directory is still checkpointed
+///
+/// Requirement: Checkpoint before unattended work
+/// Before any turn started with `detach: true` the daemon SHALL create a checkpoint and record it
+/// in a `checkpoint` event. A checkpoint SHALL be written to a shadow store under
+/// `$XDG_STATE_HOME/stuffies-agent/checkpoints/<id>/`, never to the workspace's `.git`. A
+/// checkpoint failure SHALL abort the turn before any tool runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_non_repository_directory_is_still_checkpointed() {
+    let mut world = crate::world::Spec::default();
+    crate::workspace::a_detached_turn_outside_a_repository(&mut world);
+    crate::workspace::the_store_is_named_for_the_path(&mut world);
+}
+
+/// A checkpoint is readable by git
+///
+/// Requirement: Checkpoints are written by git
+/// The store SHALL be a bare git repository written by the `git` program, so what sa records is
+/// exactly what git reads back, and the worktree's bytes, file modes and symlinks SHALL be recorded
+/// as they are whatever the machine's git configuration says. The commit SHALL be written under
+/// sa's own identity rather than the user's. A machine with no `git` on the path SHALL fail the
+/// checkpoint rather than skip it, so the turn it guards does not start.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_checkpoint_is_readable_by_git() {
+    let mut world = crate::world::Spec::default();
+    crate::workspace::the_store_is_opened_with_git(&mut world);
+    crate::workspace::the_commit_is_readable(&mut world);
+}
+
+/// A machine's configuration does not decide what is stored
+///
+/// Requirement: Checkpoints are written by git
+/// The store SHALL be a bare git repository written by the `git` program, so what sa records is
+/// exactly what git reads back, and the worktree's bytes, file modes and symlinks SHALL be recorded
+/// as they are whatever the machine's git configuration says. The commit SHALL be written under
+/// sa's own identity rather than the user's. A machine with no `git` on the path SHALL fail the
+/// checkpoint rather than skip it, so the turn it guards does not start.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_s_configuration_does_not_decide_what_is_stored() {
+    let mut world = crate::world::Spec::default();
+    crate::workspace::symlinks_are_disabled(&mut world);
+    crate::workspace::the_symlink_is_a_symlink(&mut world);
+}
+
+/// No git means no checkpoint, and no unattended turn
+///
+/// Requirement: Checkpoints are written by git
+/// The store SHALL be a bare git repository written by the `git` program, so what sa records is
+/// exactly what git reads back, and the worktree's bytes, file modes and symlinks SHALL be recorded
+/// as they are whatever the machine's git configuration says. The commit SHALL be written under
+/// sa's own identity rather than the user's. A machine with no `git` on the path SHALL fail the
+/// checkpoint rather than skip it, so the turn it guards does not start.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_git_means_no_checkpoint_and_no_unattended_turn() {
+    let mut world = crate::world::Spec::default();
+    crate::workspace::no_git_binary(&mut world);
+    crate::workspace::the_turn_is_interrupted(&mut world);
+}
+
+/// A checkpoint is a tree to restore, not a history
+///
+/// Requirement: Checkpoint shape
+/// A checkpoint SHALL be a commit with no parent over a tree of every file the worktree holds,
+/// honouring the project's ignore files and excluding `.git`, written to
+/// `refs/sa/checkpoints/<session_id>/<seq>`. `base_commit` SHALL be recorded when the workspace has
+/// a HEAD and omitted when it does not.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_checkpoint_is_a_tree_to_restore_not_a_history() {
+    let mut world = crate::world::Spec::default();
+    crate::workspace::a_checkpoint_is_inspected(&mut world);
+    crate::workspace::the_commit_has_no_parent(&mut world);
+}
+
+/// Ignored files are not checkpointed
+///
+/// Requirement: Checkpoint shape
+/// A checkpoint SHALL be a commit with no parent over a tree of every file the worktree holds,
+/// honouring the project's ignore files and excluding `.git`, written to
+/// `refs/sa/checkpoints/<session_id>/<seq>`. `base_commit` SHALL be recorded when the workspace has
+/// a HEAD and omitted when it does not.
+#[tokio::test(flavor = "multi_thread")]
+async fn ignored_files_are_not_checkpointed() {
+    let mut world = crate::world::Spec::default();
+    crate::workspace::an_ignored_file(&mut world);
+    crate::workspace::the_ignored_file_is_absent(&mut world);
+}
+
+/// Old checkpoints are pruned by count
+///
+/// Requirement: Checkpoint retention
+/// A session SHALL keep its 10 most recent checkpoints, and a checkpoint older than seven days
+/// SHALL be deleted with its objects. A store with no checkpoints left SHALL be removed. Nothing
+/// outside `refs/sa/` SHALL be touched.
+#[tokio::test(flavor = "multi_thread")]
+async fn old_checkpoints_are_pruned_by_count() {
+    let mut world = crate::world::Spec::default();
+    crate::workspace::an_eleventh_checkpoint(&mut world);
+    crate::workspace::the_oldest_is_gone(&mut world);
+}
+
+/// Old checkpoints are pruned by age
+///
+/// Requirement: Checkpoint retention
+/// A session SHALL keep its 10 most recent checkpoints, and a checkpoint older than seven days
+/// SHALL be deleted with its objects. A store with no checkpoints left SHALL be removed. Nothing
+/// outside `refs/sa/` SHALL be touched.
+#[tokio::test(flavor = "multi_thread")]
+async fn old_checkpoints_are_pruned_by_age() {
+    let mut world = crate::world::Spec::default();
+    crate::workspace::an_expired_checkpoint(&mut world);
+    crate::workspace::the_expired_checkpoint_is_removed(&mut world);
+}
+
+/// A rewind restores what was there
+///
+/// Requirement: Listing and rewinding
+/// `checkpoint.list` SHALL return each checkpoint's id, session id, sequence and time, newest
+/// first. `checkpoint.rewind` SHALL accept a commit id or a unique prefix of it, restore the files
+/// the checkpoint holds, and leave files created after it alone. An unknown or ambiguous prefix
+/// SHALL be refused with a message saying which.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rewind_restores_what_was_there() {
+    let mut world = crate::world::Spec::default();
+    crate::workspace::a_checkpoint_is_rewound(&mut world);
+    crate::workspace::the_files_are_restored(&mut world);
+}
+
+/// A rewind does not delete later work
+///
+/// Requirement: Listing and rewinding
+/// `checkpoint.list` SHALL return each checkpoint's id, session id, sequence and time, newest
+/// first. `checkpoint.rewind` SHALL accept a commit id or a unique prefix of it, restore the files
+/// the checkpoint holds, and leave files created after it alone. An unknown or ambiguous prefix
+/// SHALL be refused with a message saying which.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rewind_does_not_delete_later_work() {
+    let mut world = crate::world::Spec::default();
+    crate::workspace::a_file_after_the_checkpoint(&mut world);
+    crate::workspace::the_later_file_stays(&mut world);
+}
+
+/// A prefix that matches two checkpoints is refused
+///
+/// Requirement: Listing and rewinding
+/// `checkpoint.list` SHALL return each checkpoint's id, session id, sequence and time, newest
+/// first. `checkpoint.rewind` SHALL accept a commit id or a unique prefix of it, restore the files
+/// the checkpoint holds, and leave files created after it alone. An unknown or ambiguous prefix
+/// SHALL be refused with a message saying which.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_prefix_that_matches_two_checkpoints_is_refused() {
+    let mut world = crate::world::Spec::default();
+    crate::workspace::an_ambiguous_rewind(&mut world);
+    crate::workspace::the_rewind_is_refused(&mut world);
+}
+
+/// A rewind is recorded
+///
+/// Requirement: Listing and rewinding
+/// `checkpoint.list` SHALL return each checkpoint's id, session id, sequence and time, newest
+/// first. `checkpoint.rewind` SHALL accept a commit id or a unique prefix of it, restore the files
+/// the checkpoint holds, and leave files created after it alone. An unknown or ambiguous prefix
+/// SHALL be refused with a message saying which.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rewind_is_recorded() {
+    let mut world = crate::world::Spec::default();
+    crate::workspace::a_rewind_succeeds(&mut world);
+    crate::workspace::the_rewind_is_recorded(&mut world);
 }
