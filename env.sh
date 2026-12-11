@@ -17,5 +17,5 @@ export OPENAI_API_ENDPOINT=https://clankers.chrisaw.io/v1
 export SA_MODEL=deepseek-v4-1-flash-1017-ablit
 
 echo "sa env: ${SA_MODEL:-unset} @ ${OPENAI_API_ENDPOINT:-unset}"
-echo "  ./target/debug/sa daemon &"
+echo "  ./target/debug/sa-daemon &"
 echo "  cd /some/repo && ../sa attach"

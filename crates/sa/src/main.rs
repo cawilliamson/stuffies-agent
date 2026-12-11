@@ -11,18 +11,13 @@ use std::process::ExitCode;
 
 use clap::Parser;
 use cli::{Cli, Command};
-use sa_daemon::{run, Config};
 
 #[tokio::main]
 async fn main() -> ExitCode {
     let parsed = Cli::parse();
 
-    // the daemon is long-lived and wants its lifecycle visible; a one-shot client does not.
-    let default_level = if matches!(parsed.command, Some(Command::Daemon)) {
-        "info"
-    } else {
-        "warn"
-    };
+    // a one-shot client is quiet unless it has something to say.
+    let default_level = "warn";
     // the tui owns the terminal, so a log line written to stderr is drawn over the
     // interface. while it is up, the log goes to a file instead.
     let screen = wants_the_screen(parsed.command.as_ref())
@@ -33,17 +28,6 @@ async fn main() -> ExitCode {
     let result = match parsed.command {
         // no subcommand means attach: `sa` on its own should get you working.
         None => commands::attach(parsed.standalone, None, false, false).await,
-        // the daemon already is the backend, so asking for it in-process says nothing.
-        Some(Command::Daemon) if parsed.standalone => Err(
-            "--standalone runs the backend in this process; `daemon` already is the backend"
-                .to_owned(),
-        ),
-        Some(Command::Daemon) => match commands::provider() {
-            Ok(provider) => run(Config::from_env(), provider, shutdown_signal())
-                .await
-                .map_err(|e| e.to_string()),
-            Err(message) => Err(message),
-        },
         Some(Command::Ping) => ping(parsed.standalone).await,
         Some(Command::Rpc { stdio }) => {
             if stdio {
@@ -183,17 +167,6 @@ async fn proxy_stdio(standalone: bool) -> Result<(), String> {
     Ok(())
 }
 
-async fn shutdown_signal() {
-    let Ok(mut term) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-    else {
-        return;
-    };
-    tokio::select! {
-        _ = tokio::signal::ctrl_c() => {}
-        _ = term.recv() => {}
-    }
-}
-
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod tests {
@@ -218,13 +191,7 @@ mod tests {
             })),
             "line mode never takes the screen"
         );
-        for command in [
-            Command::Daemon,
-            Command::Lsp,
-            Command::Mcp,
-            Command::Ping,
-            Command::Sessions,
-        ] {
+        for command in [Command::Lsp, Command::Mcp, Command::Ping, Command::Sessions] {
             assert!(
                 !wants_the_screen(Some(&command)),
                 "only attach owns a terminal"

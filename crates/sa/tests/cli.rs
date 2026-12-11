@@ -8,6 +8,11 @@ use std::time::{Duration, Instant};
 
 const SA: &str = env!("CARGO_BIN_EXE_sa");
 
+/// the daemon is its own binary now, and cargo names it beside the client.
+fn daemon_bin() -> PathBuf {
+    std::path::Path::new(SA).with_file_name(format!("sa-daemon{}", std::env::consts::EXE_SUFFIX))
+}
+
 struct Daemon {
     child: Child,
     socket: PathBuf,
@@ -26,8 +31,7 @@ impl Daemon {
         // reaches an endpoint, so the value never matters.
         let token = dir.path().join("token");
         std::fs::write(&token, "test-token").expect("write token");
-        let child = Command::new(SA)
-            .arg("daemon")
+        let child = Command::new(daemon_bin())
             .env("SA_SOCKET", &socket)
             .env("XDG_RUNTIME_DIR", dir.path())
             .env("SA_STATE_DIR", dir.path().join("state"))
@@ -139,29 +143,6 @@ fn standalone_ping_needs_no_daemon() {
     assert!(
         !dir.path().join("state").join("sa.db").exists(),
         "standalone must not create a database"
-    );
-}
-
-/// `daemon` already is the backend, so asking for it in-process is a contradiction and
-/// says so rather than quietly ignoring the flag.
-#[test]
-fn standalone_daemon_is_refused() {
-    let dir = tempfile::tempdir().expect("tempdir");
-
-    let out = Command::new(SA)
-        .args(["--standalone", "daemon"])
-        .env("SA_SOCKET", dir.path().join("nope.sock"))
-        .env("SA_STATE_DIR", dir.path().join("state"))
-        .output()
-        .expect("run sa --standalone daemon");
-
-    assert!(!out.status.success(), "the combination makes no sense");
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("--standalone"), "{stderr}");
-    assert!(stderr.contains("daemon"), "{stderr}");
-    assert!(
-        !dir.path().join("nope.sock").exists(),
-        "it must refuse before binding anything"
     );
 }
 

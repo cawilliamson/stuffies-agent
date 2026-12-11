@@ -41,8 +41,6 @@ pub enum Command {
         #[arg(long)]
         dir: Option<String>,
     },
-    /// run the daemon in the foreground
-    Daemon,
     /// list the language servers, whether each is installed, and whether it is running
     Lsp,
     /// list the configured mcp servers, their tools and their state

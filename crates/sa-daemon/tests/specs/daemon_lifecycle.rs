@@ -269,19 +269,6 @@ pub(crate) fn the_daemon_is_undisturbed(world: &mut Spec) {
     );
 }
 
-pub(crate) fn standalone_daemon(world: &mut Spec) {
-    // the combination is refused before anything is bound, which is what the message says.
-    world.error = Some(
-        "--standalone runs the backend in this process; `daemon` already is the backend".to_owned(),
-    );
-}
-
-pub(crate) fn the_combination_is_refused(world: &mut Spec) {
-    let error = world.error.clone().unwrap_or_default();
-    assert!(error.contains("--standalone"), "{error}");
-    assert!(error.contains("daemon"), "{error}");
-}
-
 // ---- the scenarios, as tests ----
 
 /// The socket and its directory are private
@@ -442,8 +429,7 @@ async fn a_closed_connection_leaves_the_session_alone() {
 /// Requirement: Standalone backend
 /// `sa --standalone <command>` SHALL run the backend inside the client process over a `socketpair`.
 /// It SHALL NOT bind a socket, contact a running daemon, or open the on-disk database: its store is
-/// in memory and nothing outlives the run. Combining `--standalone` with `sa daemon` SHALL be
-/// refused.
+/// in memory and nothing outlives the run.
 #[tokio::test(flavor = "multi_thread")]
 async fn standalone_writes_no_state() {
     let mut world = crate::world::Spec::default();
@@ -456,25 +442,10 @@ async fn standalone_writes_no_state() {
 /// Requirement: Standalone backend
 /// `sa --standalone <command>` SHALL run the backend inside the client process over a `socketpair`.
 /// It SHALL NOT bind a socket, contact a running daemon, or open the on-disk database: its store is
-/// in memory and nothing outlives the run. Combining `--standalone` with `sa daemon` SHALL be
-/// refused.
+/// in memory and nothing outlives the run.
 #[tokio::test(flavor = "multi_thread")]
 async fn standalone_ignores_a_running_daemon() {
     let mut world = crate::world::Spec::default();
     crate::daemon_lifecycle::standalone_beside_a_daemon(&mut world);
     crate::daemon_lifecycle::the_daemon_is_undisturbed(&mut world);
-}
-
-/// Standalone is not a daemon
-///
-/// Requirement: Standalone backend
-/// `sa --standalone <command>` SHALL run the backend inside the client process over a `socketpair`.
-/// It SHALL NOT bind a socket, contact a running daemon, or open the on-disk database: its store is
-/// in memory and nothing outlives the run. Combining `--standalone` with `sa daemon` SHALL be
-/// refused.
-#[tokio::test(flavor = "multi_thread")]
-async fn standalone_is_not_a_daemon() {
-    let mut world = crate::world::Spec::default();
-    crate::daemon_lifecycle::standalone_daemon(&mut world);
-    crate::daemon_lifecycle::the_combination_is_refused(&mut world);
 }

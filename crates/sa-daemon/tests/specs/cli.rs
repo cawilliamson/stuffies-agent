@@ -217,9 +217,10 @@ pub(crate) fn the_roots_are_created(world: &mut Spec) {
 /// Every subcommand is a client except daemon
 ///
 /// Requirement: Command surface
-/// The binary SHALL provide `sa attach`, `sa context`, `sa daemon`, `sa lsp`, `sa mcp`, `sa ping`,
+/// The binary SHALL provide `sa attach`, `sa context`, `sa lsp`, `sa mcp`, `sa ping`,
 /// `sa rpc --stdio`, `sa run` and `sa sessions`. `--standalone` SHALL be a global flag accepted by
-/// every subcommand.
+/// every subcommand. The daemon SHALL be a separate binary, `sa-daemon`, so the process a server
+/// runs links no terminal crate.
 #[tokio::test(flavor = "multi_thread")]
 async fn every_subcommand_is_a_client_except_daemon() {
     let mut world = crate::world::Spec::default();
@@ -230,9 +231,10 @@ async fn every_subcommand_is_a_client_except_daemon() {
 /// An absent daemon is reported, not spawned
 ///
 /// Requirement: Command surface
-/// The binary SHALL provide `sa attach`, `sa context`, `sa daemon`, `sa lsp`, `sa mcp`, `sa ping`,
+/// The binary SHALL provide `sa attach`, `sa context`, `sa lsp`, `sa mcp`, `sa ping`,
 /// `sa rpc --stdio`, `sa run` and `sa sessions`. `--standalone` SHALL be a global flag accepted by
-/// every subcommand.
+/// every subcommand. The daemon SHALL be a separate binary, `sa-daemon`, so the process a server
+/// runs links no terminal crate.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_absent_daemon_is_reported_not_spawned() {
     let mut world = crate::world::Spec::default();

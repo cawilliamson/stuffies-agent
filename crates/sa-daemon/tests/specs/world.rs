@@ -298,7 +298,7 @@ impl Spec {
             })
             .expect("start");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while std::time::Instant::now() < deadline {
+        loop {
             let (events, _) = manager
                 .store()
                 .events_since(&id, before, 1_000)
@@ -307,11 +307,24 @@ impl Spec {
                 .iter()
                 .any(|event| sa_proto::session::kinds::TURN_TERMINAL.contains(&event.kind.as_str()))
             {
-                return;
+                break;
             }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the turn never finished"
+            );
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-        panic!("the turn never finished");
+        // the terminal event is appended before the manager releases the turn's slot, so a
+        // scenario that starts its next turn immediately would be refused as busy. wait for
+        // the slot too, which is what a caller polling the log would not have to know about.
+        while manager.turn_status(&id).state == "running" {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the turn's slot was never released"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
     }
 
     // ---- the wire ---------------------------------------------------
