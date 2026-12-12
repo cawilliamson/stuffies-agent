@@ -1031,3 +1031,71 @@ async fn read_lists_a_directory() {
         .expect("read");
     assert!(out.contains("lib.rs"), "{out}");
 }
+
+// ---- a cut result is said out loud, and a cut hash is still an address ----
+
+#[tokio::test]
+async fn a_search_that_stopped_says_so() {
+    let dir = workspace();
+    let reg = registry(dir.path());
+    let body = (0..600).fold(String::new(), |mut out, n| {
+        use std::fmt::Write as _;
+        let _ = writeln!(out, "needle {n}");
+        out
+    });
+    std::fs::write(dir.path().join("many.txt"), body).expect("write");
+    let out = run(&reg, "grep", json!({"pattern": "needle"}))
+        .await
+        .expect("grep");
+    assert!(
+        out.contains("stopped at"),
+        "a stopped list reads as a complete one: {out}"
+    );
+}
+
+#[tokio::test]
+async fn an_edit_accepts_a_cut_hash() {
+    let dir = workspace();
+    let reg = registry(dir.path());
+    std::fs::write(dir.path().join("note.txt"), "alpha\nbeta\n").expect("write");
+    let read = run(&reg, "read", json!({"path": "note.txt"}))
+        .await
+        .expect("read");
+    let hash = read
+        .lines()
+        .nth(1)
+        .and_then(|line| line.split('|').next())
+        .expect("a hash on the second line");
+    let short = hash.get(..4).expect("four characters");
+    run(
+        &reg,
+        "edit",
+        json!({"path": "note.txt", "edits": [{"hash": short, "content": "BETA"}]}),
+    )
+    .await
+    .expect("a cut hash still names the line");
+    let body = std::fs::read_to_string(dir.path().join("note.txt")).expect("read");
+    assert_eq!(body, "alpha\nBETA\n");
+}
+
+#[tokio::test]
+async fn a_write_leaves_no_temporary_behind() {
+    let dir = workspace();
+    let reg = registry(dir.path());
+    run(&reg, "write", json!({"path": "new.txt", "content": "x\n"}))
+        .await
+        .expect("write");
+    let names: Vec<String> = std::fs::read_dir(dir.path())
+        .expect("dir")
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        !names.iter().any(|name| name.contains(".tmp")),
+        "a temporary was left behind: {names:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("new.txt")).expect("read"),
+        "x\n"
+    );
+}

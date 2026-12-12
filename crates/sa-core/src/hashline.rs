@@ -32,6 +32,12 @@ const SEPARATOR: char = '|';
 /// within its own file.
 const HASH_CHARS: usize = 6;
 
+/// the shortest cut of a hash that still names one line.
+///
+/// a model that keeps four characters of an address still means that line; below four the
+/// prefix stops being an address and is read as the text itself.
+const MIN_HASH_CHARS: usize = 4;
+
 /// how much of a file a refusal shows around the line the model meant.
 const WINDOW: usize = 4;
 
@@ -161,13 +167,21 @@ impl Failure {
 /// the hash is the address, but a model that copied the text instead of the hash is not
 /// wrong about which line it means, so the text is accepted where a hash belongs.
 fn names(text: &str, name: &str) -> bool {
-    let looks_like_hash =
-        name.len() == HASH_CHARS && name.bytes().all(|byte| byte.is_ascii_hexdigit());
-    if looks_like_hash {
-        hash_line(text) == name
+    if is_hash(name) {
+        // a cut hash is the same address as the whole one: a model that truncated it is
+        // pointing at the same line, and refusing it costs a turn to learn nothing.
+        hash_line(text).starts_with(name)
     } else {
         text.trim_end() == name.trim_end()
     }
+}
+
+/// whether a name is a line hash, whole or cut short.
+///
+/// below the shortest prefix a name stops naming one line, so it is read as text instead.
+fn is_hash(name: &str) -> bool {
+    (MIN_HASH_CHARS..=HASH_CHARS).contains(&name.len())
+        && name.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 /// replaces the lines the edits name, or refuses and says why.

@@ -279,7 +279,7 @@ impl ToolRegistry {
         // claim that something was written.
         let before = tokio::fs::read_to_string(&path).await.ok();
         let body = required(args, "content")?;
-        tokio::fs::write(&path, body).await?;
+        write_atomic(&path, body).await?;
         let change = before.map_or_else(String::new, |before| {
             format!("\n\n{}", diff(&before, body, raw))
         });
@@ -335,7 +335,7 @@ impl ToolRegistry {
                 (body.replacen(old.as_str(), new, 1), Vec::new())
             }
         };
-        tokio::fs::write(&path, &edited).await?;
+        write_atomic(&path, &edited).await?;
         // the change itself, in place: a model that has just edited a file should see what
         // it did rather than a byte count it has to take on trust.
         let change = diff(&body, &edited, raw);
@@ -447,7 +447,7 @@ impl ToolRegistry {
     async fn find(&self, args: &Value) -> Result<String, ToolError> {
         let pattern = required(args, "pattern")?.to_owned();
         let root = self.workspace.clone();
-        let matches = tokio::task::spawn_blocking(move || {
+        let (matches, truncated) = tokio::task::spawn_blocking(move || {
             let mut out = Vec::new();
             for entry in walk(&root).filter_map(Result::ok).take(MAX_WALKED) {
                 if !entry.file_type().is_some_and(|kind| kind.is_file()) {
@@ -467,12 +467,20 @@ impl ToolRegistry {
                     }
                 }
             }
+            let cut = out.len() >= MAX_MATCHES;
             out.sort();
-            out
+            (out, cut)
         })
         .await
         .map_err(|e| ToolError::Args(e.to_string()))?;
-        Ok(matches.join("\n"))
+        let mut rendered = matches.join("\n");
+        if truncated {
+            let _ = write!(
+                rendered,
+                "\n\n… stopped at {MAX_MATCHES}; narrow with a longer pattern"
+            );
+        }
+        Ok(rendered)
     }
 
     async fn grep(&self, args: &Value) -> Result<String, ToolError> {
@@ -503,7 +511,7 @@ impl ToolRegistry {
             .map_err(|e| ToolError::Args(format!("bad regex: {e}")))?;
         let overrides = self.overrides(args)?;
         let searched = root.clone();
-        let hits = tokio::task::spawn_blocking(move || {
+        let (hits, truncated) = tokio::task::spawn_blocking(move || {
             let mut out = Vec::new();
             let mut walker = ignore::WalkBuilder::new(&searched);
             walker
@@ -530,7 +538,7 @@ impl ToolRegistry {
                         out.push(shown);
                     }
                     if out.len() >= MAX_MATCHES {
-                        return out;
+                        return (out, true);
                     }
                     continue;
                 }
@@ -554,11 +562,11 @@ impl ToolRegistry {
                     };
                     out.push(format!("{shown}:{}:{}", line + 1, text.trim_end()));
                     if out.len() >= MAX_MATCHES {
-                        return out;
+                        return (out, true);
                     }
                 }
             }
-            out
+            (out, false)
         })
         .await
         .map_err(|e| ToolError::Args(e.to_string()))?;
@@ -567,7 +575,16 @@ impl ToolRegistry {
             // guessing: a name is `find`, a symbol is `lsp`.
             return Ok("no matches — `find` searches names, `lsp` searches symbols".to_owned());
         }
-        Ok(hits.join("\n"))
+        let mut rendered = hits.join("\n");
+        if truncated {
+            // a list that stopped is not a list that ended, and the difference is the
+            // conclusion the model draws from it.
+            let _ = write!(
+                rendered,
+                "\n\n… stopped at {MAX_MATCHES}; narrow with `path` or `glob`"
+            );
+        }
+        Ok(rendered)
     }
 
     /// the globs a search is narrowed by, or none when the caller gave none.
@@ -885,6 +902,29 @@ impl ToolExecutor for ToolRegistry {
             Ok(outcome)
         })
     }
+}
+
+/// replaces a file's contents so that a crash leaves the old text or the new one, never
+/// half of either.
+///
+/// the temporary sits beside the target because a rename is only atomic within a filesystem,
+/// and the target's own directory is the one that is already being written to.
+async fn write_atomic(path: &Path, body: &str) -> std::io::Result<()> {
+    let mut name = path.file_name().map_or_else(
+        || std::ffi::OsString::from("out"),
+        std::ffi::OsStr::to_os_string,
+    );
+    name.push(format!(".{}.tmp", std::process::id()));
+    let temp = path.with_file_name(name);
+    {
+        use tokio::io::AsyncWriteExt as _;
+        let mut file = tokio::fs::File::create(&temp).await?;
+        file.write_all(body.as_bytes()).await?;
+        // the bytes reach the disk before the name does, so a crash between the two leaves
+        // the old file rather than a new one that is empty.
+        file.sync_all().await?;
+    }
+    tokio::fs::rename(&temp, path).await
 }
 
 /// wraps plain text output as a tool outcome.
