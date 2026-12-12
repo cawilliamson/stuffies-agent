@@ -36,6 +36,9 @@ pub const MAX_WALKED: usize = 5000;
 /// how many matches a search returns.
 pub const MAX_MATCHES: usize = 500;
 
+/// the most lines of context a search shows around a match.
+pub const MAX_CONTEXT: usize = 20;
+
 /// the most items a plan may carry, so the rendering stays bounded.
 pub const MAX_TODOS: usize = 50;
 
@@ -120,43 +123,74 @@ impl ToolRegistry {
         Ok(normalised)
     }
 
+    /// checks a call against the tool's own schema before it runs, so a mistake is
+    /// answered with the correction rather than a failure the model has to interpret.
+    fn checked(&self, call: &ToolCall) -> Result<crate::toolhelp::Checked, ToolError> {
+        let specs = self.specs();
+        let Some(spec) = specs.iter().find(|spec| spec.name == call.name) else {
+            return Err(ToolError::Unknown(crate::toolhelp::unknown_tool(
+                &call.name, &specs,
+            )));
+        };
+        crate::toolhelp::check(spec, &call.arguments).map_err(ToolError::Args)
+    }
+
     async fn call(&self, call: &ToolCall) -> Result<ToolOutcome, ToolError> {
-        let args = parse_args(&call.arguments)?;
+        let checked = self.checked(call)?;
+        let mut outcome = self.dispatch(call, &checked.args).await?;
+        // a correction that was applied is said out loud, so the next call is right first
+        // time rather than right because it was guessed again.
+        if !checked.notes.is_empty() {
+            outcome.output = format!("{}\n\n{}", checked.notes.join("\n"), outcome.output);
+        }
+        Ok(outcome)
+    }
+
+    async fn dispatch(&self, call: &ToolCall, args: &Value) -> Result<ToolOutcome, ToolError> {
         // a server tool is namespaced, so it can never collide with a built-in.
         if call.name.starts_with(crate::mcp::TOOL_PREFIX) {
             let Some(hub) = &self.mcp else {
                 return Err(ToolError::Unknown(call.name.clone()));
             };
-            let output = hub.call(&call.name, &args).await.map_err(ToolError::Args)?;
+            let output = hub.call(&call.name, args).await.map_err(ToolError::Args)?;
             return Ok(text(output));
         }
         match call.name.as_str() {
             "bash" => {
-                self.bash_streaming(&args, &call.id, &crate::agent::NoOutput)
+                self.bash_streaming(args, &call.id, &crate::agent::NoOutput)
                     .await
             }
-            "edit" => self.edit(&args).await.map(text),
-            "find" => self.find(&args).await.map(text),
-            "goal_done" => Self::goal_done(&args, None).map(text),
-            "grep" => self.grep(&args).await.map(text),
-            "lsp" => self.lsp_call(&args).await.map(text),
-            "read" => self.read(&args).await,
-            "todo" => Self::todo(&args).map(text),
-            "web_fetch" => crate::web::fetch(required(&args, "url")?).await.map(text),
+            "edit" => self.edit(args).await.map(text),
+            "find" => self.find(args).await.map(text),
+            "goal_done" => Self::goal_done(args, None).map(text),
+            "grep" => self.grep(args).await.map(text),
+            "lsp" => self.lsp_call(args).await.map(text),
+            "read" => self.read(args).await,
+            "todo" => Self::todo(args).map(text),
+            "web_fetch" => crate::web::fetch(required(args, "url")?).await.map(text),
             "web_search" => {
-                let query = required(&args, "query")?;
-                crate::web::search(query, crate::web::limit_from(&args))
+                let query = required(args, "query")?;
+                crate::web::search(query, crate::web::limit_from(args))
                     .await
                     .map(text)
             }
-            "write" => self.write(&args).await.map(text),
+            "write" => self.write(args).await.map(text),
             other => Err(ToolError::Unknown(other.to_owned())),
         }
     }
 
     async fn read(&self, args: &Value) -> Result<ToolOutcome, ToolError> {
         let raw = required(args, "path")?;
-        let path = self.resolve(raw)?;
+        // the range is part of the path, the way an editor writes it, so a caller that has a
+        // line in hand does not have to translate it into two more arguments.
+        let (named, selector) = split_selector(raw);
+        let path = self.resolve(named)?;
+        if tokio::fs::metadata(&path)
+            .await
+            .is_ok_and(|meta| meta.is_dir())
+        {
+            return self.list_dir(&path, named).await.map(text);
+        }
         let content = tokio::fs::read(&path).await?;
         // a picture is not text, so it is handed to the model as itself and the model looks
         // at it. the bytes are what makes it readable: decoding them to text here is what
@@ -176,31 +210,63 @@ impl ToolRegistry {
                 images: vec![sa_proto::session::ImageAttachment {
                     media_type: media_type.to_mime_type().to_owned(),
                     data: base64::engine::general_purpose::STANDARD.encode(&content),
-                    name: Some(raw.to_owned()),
+                    name: Some(named.to_owned()),
                 }],
             });
         }
         let body = String::from_utf8(content)
             .map_err(|_| ToolError::Args(format!("{raw}: neither text nor an image")))?;
         // the hashed form is what makes a line addressable; the raw text is one flag away.
-        let hashed = args
+        let mut hashed = args
             .get("hashline")
             .and_then(Value::as_bool)
             .unwrap_or(true);
-        let offset = args
+        let mut offset = args
             .get("offset")
             .and_then(Value::as_u64)
             .and_then(|n| usize::try_from(n).ok())
             .unwrap_or(1)
             .max(1);
-        let limit = args
+        let mut limit = args
             .get("limit")
             .and_then(Value::as_u64)
             .and_then(|n| usize::try_from(n).ok())
             .unwrap_or(READ_LINES)
             .clamp(1, MAX_READ_LINES);
+        if let Some(selector) = selector {
+            match range(selector, body.lines().count()) {
+                // `:raw` is the same text without the addressing prefix.
+                None if selector == "raw" => hashed = false,
+                Some((start, count)) => {
+                    offset = start;
+                    limit = count.clamp(1, MAX_READ_LINES);
+                }
+                None => {
+                    return Err(ToolError::Args(format!(
+                        "{raw}: `:{selector}` is not a range; write `:50`, `:50-80`, `:50-`, \
+                         `:-60` or `:raw`"
+                    )))
+                }
+            }
+        }
         let windowed = window(&body, offset, limit, hashed);
         Ok(text(windowed))
+    }
+
+    /// what a directory holds, so a caller that named one is told rather than refused.
+    async fn list_dir(&self, path: &Path, named: &str) -> Result<String, ToolError> {
+        let mut entries = tokio::fs::read_dir(path).await?;
+        let mut listed = Vec::new();
+        while let Some(entry) = entries.next_entry().await? {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let dir = entry.file_type().await.is_ok_and(|kind| kind.is_dir());
+            listed.push(if dir { format!("{name}/") } else { name });
+            if listed.len() >= MAX_MATCHES {
+                break;
+            }
+        }
+        listed.sort();
+        Ok(format!("{named}/\n{}", listed.join("\n")))
     }
 
     async fn write(&self, args: &Value) -> Result<String, ToolError> {
@@ -228,32 +294,46 @@ impl ToolRegistry {
         let raw = required(args, "path")?;
         let path = self.resolve(raw)?;
         let body = tokio::fs::read_to_string(&path).await?;
-        // the hashline form: each edit names the line by the hash of its own text.
-        let (edited, changed) = if let Some(Value::Array(items)) = args.get("edits") {
-            let edits = parse_hashline_edits(items)?;
-            let applied = crate::hashline::apply(&body, &edits).map_err(|failure| {
-                // a refusal carries the lines to retry with, so the model does not have to
-                // guess what the file holds now.
-                ToolError::Args(format!(
-                    "{raw}: {}",
-                    crate::hashline::guidance(&body, &failure)
-                ))
-            })?;
-            (applied.source, applied.changed)
-        } else {
-            let old = required(args, "old")?;
-            let new = required(args, "new")?;
-            // a model that copied the hashed line back still matches the file: the prefix
-            // is addressing, not content.
-            let old = crate::hashline::strip_hashed(old);
-            let count = body.matches(old.as_str()).count();
-            if count != 1 {
-                return Err(ToolError::Args(format!(
-                    "{raw}: expected exactly one match, found {count}{}",
-                    nearby(&body, &old)
-                )));
+        // one tool, three ways to address a line. the mode makes the intent explicit, so a
+        // call that mixes shapes is a mistake rather than a guess about which one it meant.
+        let (edited, changed) = match pick_mode(args, raw)? {
+            Mode::Hash(items) => {
+                let edits = parse_hashline_edits(items)?;
+                let applied = crate::hashline::apply(&body, &edits).map_err(|failure| {
+                    // a refusal carries the lines to retry with, so the model does not have to
+                    // guess what the file holds now.
+                    ToolError::Args(format!(
+                        "{raw}: {}",
+                        crate::hashline::guidance(&body, &failure)
+                    ))
+                })?;
+                (applied.source, applied.changed)
             }
-            (body.replacen(old.as_str(), new, 1), Vec::new())
+            Mode::Line(items) => {
+                let edits = by_line(&body, items)?;
+                let applied = crate::hashline::apply(&body, &edits).map_err(|failure| {
+                    ToolError::Args(format!(
+                        "{raw}: {}",
+                        crate::hashline::guidance(&body, &failure)
+                    ))
+                })?;
+                (applied.source, applied.changed)
+            }
+            Mode::String => {
+                let old = required(args, "old")?;
+                let new = required(args, "new")?;
+                // a model that copied the hashed line back still matches the file: the prefix
+                // is addressing, not content.
+                let old = crate::hashline::strip_hashed(old);
+                let count = body.matches(old.as_str()).count();
+                if count != 1 {
+                    return Err(ToolError::Args(format!(
+                        "{raw}: expected exactly one match, found {count}{}",
+                        nearby(&body, &old)
+                    )));
+                }
+                (body.replacen(old.as_str(), new, 1), Vec::new())
+            }
         };
         tokio::fs::write(&path, &edited).await?;
         // the change itself, in place: a model that has just edited a file should see what
@@ -397,30 +477,84 @@ impl ToolRegistry {
 
     async fn grep(&self, args: &Value) -> Result<String, ToolError> {
         let pattern = required(args, "pattern")?.to_owned();
-        let regex =
-            regex::Regex::new(&pattern).map_err(|e| ToolError::Args(format!("bad regex: {e}")))?;
-        let root = self.workspace.clone();
+        // the scope is a path, and the globs narrow it: the same tool answers "where is this
+        // string" and "where in this subsystem" without a second walk.
+        let scope = args.get("path").and_then(Value::as_str).unwrap_or(".");
+        let root = self.resolve(scope)?;
+        let ignore_case = args
+            .get("ignore_case")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let context = args
+            .get("context")
+            .and_then(Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(0)
+            .min(MAX_CONTEXT);
+        let files_only = args
+            .get("files_only")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let regex = regex::RegexBuilder::new(&pattern)
+            .case_insensitive(ignore_case)
+            // anchors are per line, and a pattern with a literal newline crosses them.
+            .multi_line(true)
+            .build()
+            .map_err(|e| ToolError::Args(format!("bad regex: {e}")))?;
+        let overrides = self.overrides(args)?;
+        let searched = root.clone();
         let hits = tokio::task::spawn_blocking(move || {
             let mut out = Vec::new();
-            for entry in walk(&root).filter_map(Result::ok).take(MAX_WALKED) {
+            let mut walker = ignore::WalkBuilder::new(&searched);
+            walker
+                .hidden(false)
+                .filter_entry(|entry| entry.file_name() != ".git");
+            if let Some(overrides) = overrides {
+                walker.overrides(overrides);
+            }
+            for entry in walker.build().filter_map(Result::ok).take(MAX_WALKED) {
                 if !entry.file_type().is_some_and(|kind| kind.is_file()) {
                     continue;
                 }
                 let Ok(body) = std::fs::read_to_string(entry.path()) else {
                     continue;
                 };
-                for (number, line) in body.lines().enumerate() {
-                    if regex.is_match(line) {
-                        let path = entry.path();
-                        let shown = path
-                            .strip_prefix(&root)
-                            .unwrap_or(path)
-                            .display()
-                            .to_string();
-                        out.push(format!("{shown}:{}:{}", number + 1, line.trim_end()));
-                        if out.len() >= MAX_MATCHES {
-                            return out;
+                let shown = entry
+                    .path()
+                    .strip_prefix(&searched)
+                    .unwrap_or_else(|_| entry.path())
+                    .display()
+                    .to_string();
+                if files_only {
+                    if regex.is_match(&body) {
+                        out.push(shown);
+                    }
+                    if out.len() >= MAX_MATCHES {
+                        return out;
+                    }
+                    continue;
+                }
+                let lines: Vec<&str> = body.lines().collect();
+                let mut wanted: Vec<usize> = Vec::new();
+                for found in regex.find_iter(&body) {
+                    // the line a match starts on, which is what a caller can act on.
+                    let line = body[..found.start()].matches('\n').count();
+                    for around in line.saturating_sub(context)
+                        ..=(line + context).min(lines.len().saturating_sub(1))
+                    {
+                        if !wanted.contains(&around) {
+                            wanted.push(around);
                         }
+                    }
+                }
+                wanted.sort_unstable();
+                for line in wanted {
+                    let Some(text) = lines.get(line) else {
+                        continue;
+                    };
+                    out.push(format!("{shown}:{}:{}", line + 1, text.trim_end()));
+                    if out.len() >= MAX_MATCHES {
+                        return out;
                     }
                 }
             }
@@ -428,7 +562,36 @@ impl ToolRegistry {
         })
         .await
         .map_err(|e| ToolError::Args(e.to_string()))?;
+        if hits.is_empty() {
+            // the next move is named, because an empty result is where a model starts
+            // guessing: a name is `find`, a symbol is `lsp`.
+            return Ok("no matches — `find` searches names, `lsp` searches symbols".to_owned());
+        }
         Ok(hits.join("\n"))
+    }
+
+    /// the globs a search is narrowed by, or none when the caller gave none.
+    fn overrides(&self, args: &Value) -> Result<Option<ignore::overrides::Override>, ToolError> {
+        let globs = string_list(args, "glob");
+        let excludes = string_list(args, "exclude");
+        if globs.is_empty() && excludes.is_empty() {
+            return Ok(None);
+        }
+        let mut builder = ignore::overrides::OverrideBuilder::new(&self.workspace);
+        for glob in &globs {
+            builder
+                .add(glob)
+                .map_err(|e| ToolError::Args(format!("bad glob {glob:?}: {e}")))?;
+        }
+        for exclude in &excludes {
+            builder
+                .add(&format!("!{exclude}"))
+                .map_err(|e| ToolError::Args(format!("bad exclude {exclude:?}: {e}")))?;
+        }
+        let overrides = builder
+            .build()
+            .map_err(|e| ToolError::Args(format!("bad globs: {e}")))?;
+        Ok(Some(overrides))
     }
 
     /// runs a command in its own process group, reporting its output as it arrives.
@@ -589,17 +752,23 @@ impl ToolExecutor for ToolRegistry {
             ),
             spec(
                 "edit",
-                "Replace lines by the hash they carry: `edits: [{hash, content}]`, where hash \
-                 is the `hhhhhh` prefix read returned. The hash names the text itself, so a \
-                 line that has moved is still found and a line that has changed is refused. \
-                 Add `line` to choose between identical lines. `old`/`new` also work.",
-                json!({"type": "object", "properties": {"path": {"type": "string"}, "edits": {"type": "array", "items": {"type": "object"}}, "old": {"type": "string"}, "new": {"type": "string"}}, "required": ["path"]}),
+                "Change a file in place, addressed one of three ways. `mode: hash` (the default) \
+                 takes `edits: [{hash, content}]`, where hash is the `hhhhhh` prefix `read` \
+                 returned: it names the text itself, so a line that has moved is still found \
+                 and a line that has changed is refused. `mode: line` takes \
+                 `edits: [{line, content}]` and is for a file read a moment ago. `mode: string` \
+                 takes `old`/`new` exact text and is for a change you already know verbatim. \
+                 Give `content` as the replacement lines, or an empty string to delete them.",
+                json!({"type": "object", "properties": {"path": {"type": "string"}, "mode": {"type": "string", "enum": ["hash", "line", "string"]}, "edits": {"type": "array", "items": {"type": "object"}}, "old": {"type": "string"}, "new": {"type": "string"}}, "required": ["path"]}),
             ),
             spec(
                 "find",
                 &format!(
-                    "Find files whose name contains the pattern. Walks at most {MAX_WALKED} \
-                     entries and returns at most {MAX_MATCHES} paths."
+                    "Find files whose name contains the pattern. Reach for this when you know a \
+                     name or want to see what a subsystem is called; reach for `grep` when you \
+                     know a string, and `lsp` when you want the code that defines or uses a \
+                     symbol. Walks at most {MAX_WALKED} entries and returns at most \
+                     {MAX_MATCHES} paths."
                 ),
                 json!({"type": "object", "properties": {"pattern": {"type": "string"}}, "required": ["pattern"]}),
             ),
@@ -614,10 +783,14 @@ impl ToolExecutor for ToolRegistry {
             spec(
                 "grep",
                 &format!(
-                    "Search file contents with a regular expression. Walks at most {MAX_WALKED} \
-                     files and returns at most {MAX_MATCHES} matches."
+                    "Search file contents with a regular expression. `path` scopes the search to \
+                     a file or directory, `glob` narrows it to matching names (`src/**/*.rs`) \
+                     and `exclude` drops them; `ignore_case` and `context` do what they say. \
+                     `files_only` returns just the paths. Anchors are per line and a literal \
+                     newline in the pattern crosses them. Walks at most {MAX_WALKED} files and \
+                     returns at most {MAX_MATCHES} lines."
                 ),
-                json!({"type": "object", "properties": {"pattern": {"type": "string"}}, "required": ["pattern"]}),
+                json!({"type": "object", "properties": {"pattern": {"type": "string"}, "path": {"type": "string"}, "glob": {"type": "array", "items": {"type": "string"}}, "exclude": {"type": "array", "items": {"type": "string"}}, "ignore_case": {"type": "boolean"}, "context": {"type": "integer"}, "files_only": {"type": "boolean"}}, "required": ["pattern"]}),
             ),
             spec(
                 "lsp",
@@ -635,11 +808,14 @@ impl ToolExecutor for ToolRegistry {
                 "read",
                 &format!(
                     "Read a file as text, each line prefixed with `hhhhhh|`: the hash names that \
-                     line for `edit`. Pass `hashline: false` for the raw text. Returns at most \
-                     {READ_LINES} lines or {} KiB; when there is more, the last line says the \
-                     offset to continue from. An image (`png`, `jpeg`, `gif`, `webp`) is not \
-                     decoded: it is returned as the picture itself, so reading it is how you \
-                     look at a screenshot, a diagram or a photo.",
+                     line for `edit`. Put a range in the path the way an editor writes it — \
+                     `notes.txt:450-455`, `notes.txt:-5` for the last five, `notes.txt:50-` from \
+                     50 on, or `notes.txt:raw` for the text without the prefix. A directory \
+                     lists what it holds. Returns at most {READ_LINES} lines or {} KiB; when \
+                     there is more, the last line says where to continue. An image (`png`, \
+                     `jpeg`, `gif`, `webp`) is not decoded: it is returned as the picture \
+                     itself, so reading it is how you look at a screenshot, a diagram or a \
+                     photo.",
                     MAX_READ_BYTES / 1024
                 ),
                 json!({"type": "object", "properties": {"path": {"type": "string"}, "hashline": {"type": "boolean"}, "offset": {"type": "integer"}, "limit": {"type": "integer"}}, "required": ["path"]}),
@@ -692,22 +868,21 @@ impl ToolExecutor for ToolRegistry {
         sink: &'a dyn crate::agent::OutputSink,
     ) -> BoxFuture<'a, Result<ToolOutcome, String>> {
         Box::pin(async move {
-            // only a tool that runs a process has anything to say before it finishes.
-            if call.name == "bash" {
-                let args = parse_args(&call.arguments).map_err(|e| e.to_string())?;
-                return self
-                    .bash_streaming(&args, &call.id, sink)
-                    .await
-                    .map_err(|e| e.to_string());
+            let checked = self.checked(&call).map_err(|e| e.to_string())?;
+            let mut outcome = if call.name == "bash" {
+                // only a tool that runs a process has anything to say before it finishes.
+                self.bash_streaming(&checked.args, &call.id, sink).await
+            } else if call.name == "goal_done" {
+                // a tool whose effect is an event rather than output needs the sink's log.
+                Self::goal_done(&checked.args, Some(sink)).map(text)
+            } else {
+                self.dispatch(&call, &checked.args).await
             }
-            // a tool whose effect is an event rather than output needs the log the sink writes to.
-            if call.name == "goal_done" {
-                let args = parse_args(&call.arguments).map_err(|e| e.to_string())?;
-                return Self::goal_done(&args, Some(sink))
-                    .map(text)
-                    .map_err(|e| e.to_string());
+            .map_err(|e| e.to_string())?;
+            if !checked.notes.is_empty() {
+                outcome.output = format!("{}\n\n{}", checked.notes.join("\n"), outcome.output);
             }
-            self.call(&call).await.map_err(|e| e.to_string())
+            Ok(outcome)
         })
     }
 }
@@ -775,6 +950,101 @@ fn walk(root: &Path) -> ignore::Walk {
 /// a model gets this wrong often enough that the shapes it is likely to reach for are all
 /// accepted: the hash with its separator still attached, `new` for the replacement, and
 /// `line_number` for the hint. anything genuinely missing is named.
+/// which addressing an edit call is written in.
+enum Mode<'a> {
+    /// by the hash of the line's own text, which is where it is even after it moves.
+    Hash(&'a [Value]),
+    /// by the number the model read, which is only right until anything above it shifts.
+    Line(&'a [Value]),
+    /// by the exact text, which needs no read and tolerates no ambiguity.
+    String,
+}
+
+/// reads the addressing a call is written in, and refuses a call that mixes them.
+///
+/// a mode that is asked for and a shape that contradicts it is a mistake worth naming: a
+/// model that sends `edits` with `mode: string` has a different idea of the tool than the
+/// tool does, and the correction is cheaper than the edit.
+fn pick_mode<'a>(args: &'a Value, raw: &str) -> Result<Mode<'a>, ToolError> {
+    let items = args
+        .get("edits")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice);
+    let literal = match (args.get("old"), args.get("new")) {
+        (Some(_), Some(_)) => true,
+        (None, None) => false,
+        _ => {
+            return Err(ToolError::Args(format!(
+                "{raw}: `old` and `new` go together; give both"
+            )))
+        }
+    };
+    match args.get("mode").and_then(Value::as_str) {
+        Some(mode) => match (mode, items, literal) {
+            ("hash", Some(items), _) => Ok(Mode::Hash(items)),
+            ("line", Some(items), _) => Ok(Mode::Line(items)),
+            ("string", _, true) => Ok(Mode::String),
+            ("hash" | "line" | "string", _, _) => Err(ToolError::Args(format!(
+                "{raw}: mode `{mode}` needs {}",
+                if mode == "string" {
+                    "`old` and `new`"
+                } else {
+                    "`edits`"
+                }
+            ))),
+            _ => Err(ToolError::Args(format!(
+                "{raw}: mode `{mode}` is not one of: hash, line, string"
+            ))),
+        },
+        None if items.is_some() && literal => Err(ToolError::Args(format!(
+            "{raw}: give `edits` or `old`/`new`, not both"
+        ))),
+        None => match items {
+            Some(items) => Ok(Mode::Hash(items)),
+            None if literal => Ok(Mode::String),
+            None => Err(ToolError::Args(format!(
+                "{raw}: say how to address the change: `edits` of hashes, `edits` of lines, \
+                 or `old`/`new` text"
+            ))),
+        },
+    }
+}
+
+/// addresses edits by the line number the model read, taking the hash from the file as it
+/// stands now.
+///
+/// the hash is what `apply` matches on, so a line that has moved is still found; a line that
+/// no longer exists is refused rather than silently replacing the wrong one.
+fn by_line(source: &str, items: &[Value]) -> Result<Vec<crate::hashline::Edit>, ToolError> {
+    let lines: Vec<&str> = source.lines().collect();
+    let mut edits = Vec::with_capacity(items.len());
+    for item in items {
+        let line = item
+            .get("line")
+            .or_else(|| item.get("line_number"))
+            .and_then(Value::as_u64)
+            .and_then(|number| usize::try_from(number).ok())
+            .ok_or_else(|| ToolError::Args("each edit needs a line".to_owned()))?;
+        let text = lines.get(line.saturating_sub(1)).ok_or_else(|| {
+            ToolError::Args(format!(
+                "line {line} is past the end; the file has {}",
+                lines.len()
+            ))
+        })?;
+        let content = item
+            .get("content")
+            .or_else(|| item.get("new"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| ToolError::Args("each edit needs content".to_owned()))?;
+        edits.push(crate::hashline::Edit {
+            hash: crate::hashline::hash_line(text),
+            line: Some(line),
+            content: content.to_owned(),
+        });
+    }
+    Ok(edits)
+}
+
 fn parse_hashline_edits(items: &[Value]) -> Result<Vec<crate::hashline::Edit>, ToolError> {
     let mut edits = Vec::with_capacity(items.len());
     for item in items {
@@ -883,17 +1153,66 @@ pub fn diff(before: &str, after: &str, path: &str) -> String {
         .to_string()
 }
 
-fn parse_args(raw: &str) -> Result<Value, ToolError> {
-    if raw.trim().is_empty() {
-        return Ok(json!({}));
+/// splits a path from the range selector an editor writes at the end of one.
+///
+/// the tail only counts as a selector when it is exactly a selector: a colon in a name is
+/// left alone, which is why the shape is checked rather than split on the last colon.
+fn split_selector(raw: &str) -> (&str, Option<&str>) {
+    let Some((named, tail)) = raw.rsplit_once(':') else {
+        return (raw, None);
+    };
+    let looks_like_selector = tail == "raw"
+        || (!tail.is_empty()
+            && tail
+                .chars()
+                .all(|c| c.is_ascii_digit() || c == '-' || c == ','));
+    if looks_like_selector {
+        (named, Some(tail))
+    } else {
+        (raw, None)
     }
-    serde_json::from_str(raw).map_err(|e| ToolError::Args(format!("bad json arguments: {e}")))
+}
+
+/// turns `50`, `50-80`, `50-` or `-60` into the window it names.
+///
+/// `None` means the tail was not a range at all, which is how `:raw` is told apart from a
+/// typo.
+fn range(tail: &str, total: usize) -> Option<(usize, usize)> {
+    match tail.split_once('-') {
+        None => Some((tail.parse().ok()?, 1)),
+        Some((from, "")) => Some((from.parse().ok()?, READ_LINES)),
+        Some(("", to)) => {
+            let count: usize = to.parse().ok()?;
+            Some((total.saturating_sub(count).saturating_add(1).max(1), count))
+        }
+        Some((from, to)) => {
+            let start: usize = from.parse().ok()?;
+            let end: usize = to.parse().ok()?;
+            Some((start, end.saturating_sub(start).saturating_add(1)))
+        }
+    }
 }
 
 fn required<'a>(args: &'a Value, key: &str) -> Result<&'a str, ToolError> {
     args.get(key)
         .and_then(Value::as_str)
         .ok_or_else(|| ToolError::Args(format!("missing argument: {key}")))
+}
+
+/// a list argument, accepting one string as a list of one.
+///
+/// a model that has a single glob reaches for the string form, and refusing it costs a turn
+/// to learn nothing.
+fn string_list(args: &Value, key: &str) -> Vec<String> {
+    match args.get(key) {
+        Some(Value::String(one)) => vec![one.clone()],
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect(),
+        _ => Vec::new(),
+    }
 }
 
 /// lexical normalisation: resolve `.` and `..` without touching the filesystem.

@@ -852,3 +852,182 @@ async fn a_binary_that_is_neither_says_so() {
         .expect_err("neither text nor an image");
     assert!(err.contains("neither text nor an image"), "{err}");
 }
+
+// ---- the tool teaches the call it wanted ----
+
+#[tokio::test]
+async fn a_misspelled_tool_is_named_with_the_one_that_was_meant() {
+    let dir = workspace();
+    let reg = registry(dir.path());
+    let err = run(&reg, "raed", json!({"path": "main.rs"}))
+        .await
+        .expect_err("a typo is not a tool");
+    assert!(err.contains("unknown tool"), "{err}");
+    assert!(err.contains("did you mean `read`"), "{err}");
+}
+
+#[tokio::test]
+async fn a_misspelled_argument_is_read_as_the_one_that_was_meant() {
+    let dir = workspace();
+    let reg = registry(dir.path());
+    let out = run(&reg, "read", json!({"file": "main.rs"}))
+        .await
+        .expect("the intent is unambiguous");
+    assert!(out.contains("read `file` as `path`"), "{out}");
+    assert!(out.contains("fn main"), "{out}");
+}
+
+#[tokio::test]
+async fn a_missing_argument_is_named_with_what_the_tool_expects() {
+    let dir = workspace();
+    let reg = registry(dir.path());
+    let err = run(&reg, "read", json!({})).await.expect_err("no path");
+    assert!(err.contains("missing argument: path"), "{err}");
+    assert!(err.contains("read("), "the signature is missing: {err}");
+    assert!(
+        err.contains("path: string"),
+        "the argument is not described: {err}"
+    );
+}
+
+#[tokio::test]
+async fn an_argument_of_the_wrong_type_says_which_and_what() {
+    let dir = workspace();
+    let reg = registry(dir.path());
+    let err = run(&reg, "read", json!({"path": 7}))
+        .await
+        .expect_err("a number is not a path");
+    assert!(err.contains("`path` must be string"), "{err}");
+}
+
+// ---- one edit tool, three ways to address a line ----
+
+#[tokio::test]
+async fn an_edit_can_be_addressed_by_line() {
+    let dir = workspace();
+    let reg = registry(dir.path());
+    std::fs::write(dir.path().join("note.txt"), "one\ntwo\nthree\n").expect("write");
+    let out = run(
+        &reg,
+        "edit",
+        json!({"path": "note.txt", "mode": "line", "edits": [{"line": 2, "content": "TWO"}]}),
+    )
+    .await
+    .expect("edit");
+    assert!(out.contains("TWO"), "{out}");
+    let body = std::fs::read_to_string(dir.path().join("note.txt")).expect("read");
+    assert_eq!(body, "one\nTWO\nthree\n");
+}
+
+#[tokio::test]
+async fn an_edit_can_be_addressed_by_text() {
+    let dir = workspace();
+    let reg = registry(dir.path());
+    std::fs::write(dir.path().join("note.txt"), "one\ntwo\n").expect("write");
+    run(
+        &reg,
+        "edit",
+        json!({"path": "note.txt", "mode": "string", "old": "two", "new": "2"}),
+    )
+    .await
+    .expect("edit");
+    let body = std::fs::read_to_string(dir.path().join("note.txt")).expect("read");
+    assert_eq!(body, "one\n2\n");
+}
+
+#[tokio::test]
+async fn a_mode_that_contradicts_the_shape_is_named() {
+    let dir = workspace();
+    let reg = registry(dir.path());
+    std::fs::write(dir.path().join("note.txt"), "one\n").expect("write");
+    let err = run(
+        &reg,
+        "edit",
+        json!({"path": "note.txt", "mode": "string", "edits": [{"line": 1, "content": "x"}]}),
+    )
+    .await
+    .expect_err("a contradiction is not an edit");
+    assert!(err.contains("mode `string`"), "{err}");
+}
+
+#[tokio::test]
+async fn a_mode_that_is_not_one_is_listed() {
+    let dir = workspace();
+    let reg = registry(dir.path());
+    std::fs::write(dir.path().join("note.txt"), "one\n").expect("write");
+    let err = run(
+        &reg,
+        "edit",
+        json!({"path": "note.txt", "mode": "guess", "edits": []}),
+    )
+    .await
+    .expect_err("not a mode");
+    assert!(err.contains("hash, line, string"), "{err}");
+}
+
+// ---- search and read take the scope they are given ----
+
+#[tokio::test]
+async fn grep_narrows_to_a_glob() {
+    let dir = workspace();
+    let reg = registry(dir.path());
+    std::fs::write(dir.path().join("src/other.txt"), "hello\n").expect("write");
+    let out = run(
+        &reg,
+        "grep",
+        json!({"pattern": "hello", "glob": ["**/*.rs"]}),
+    )
+    .await
+    .expect("grep");
+    assert!(!out.contains("other.txt"), "the glob did not narrow: {out}");
+    assert!(out.contains("lib.rs"), "the scoped file is missing: {out}");
+}
+
+#[tokio::test]
+async fn grep_scopes_to_a_path() {
+    let dir = workspace();
+    let reg = registry(dir.path());
+    std::fs::write(dir.path().join("outside.txt"), "needle\n").expect("write");
+    let out = run(&reg, "grep", json!({"pattern": "needle", "path": "src"}))
+        .await
+        .expect("grep");
+    assert!(
+        !out.contains("outside.txt"),
+        "the scope did not hold: {out}"
+    );
+}
+
+#[tokio::test]
+async fn read_takes_a_range_in_the_path() {
+    let dir = workspace();
+    let reg = registry(dir.path());
+    std::fs::write(dir.path().join("lines.txt"), "a\nb\nc\nd\n").expect("write");
+    let out = run(&reg, "read", json!({"path": "lines.txt:2-3"}))
+        .await
+        .expect("read");
+    assert!(out.contains("|b"), "{out}");
+    assert!(out.contains("|c"), "{out}");
+    assert!(!out.contains("|d"), "the range did not stop: {out}");
+}
+
+#[tokio::test]
+async fn read_takes_the_tail_of_a_file() {
+    let dir = workspace();
+    let reg = registry(dir.path());
+    std::fs::write(dir.path().join("lines.txt"), "a\nb\nc\nd\n").expect("write");
+    let out = run(&reg, "read", json!({"path": "lines.txt:-2"}))
+        .await
+        .expect("read");
+    assert!(out.contains("|c") && out.contains("|d"), "{out}");
+    assert!(!out.contains("|a"), "the tail is not a tail: {out}");
+}
+
+#[tokio::test]
+async fn read_lists_a_directory() {
+    let dir = workspace();
+    let reg = registry(dir.path());
+    let out = run(&reg, "read", json!({"path": "src"}))
+        .await
+        .expect("read");
+    assert!(out.contains("lib.rs"), "{out}");
+}

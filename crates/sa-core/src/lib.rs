@@ -17,6 +17,7 @@ pub mod odb;
 pub mod peer;
 pub mod store;
 pub use sa_proto::tokens;
+pub mod toolhelp;
 pub mod tools;
 pub mod web;
 pub mod workspace;
