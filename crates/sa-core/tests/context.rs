@@ -25,6 +25,8 @@ fn manager_with(dir: &std::path::Path, models: Vec<ModelInfo>) -> Arc<Manager> {
             models: Arc::new(Mutex::new(models)),
             mcp: Arc::new(sa_core::mcp::Hub::empty()),
             lsp: Arc::new(sa_core::lsp::Hub::new()),
+            // no gate: these scenarios are not about the goal loop.
+            gate: None,
         }),
     ))
 }
@@ -368,6 +370,8 @@ fn manager_scripted(
             models: Arc::new(Mutex::new(models)),
             mcp: Arc::new(sa_core::mcp::Hub::empty()),
             lsp: Arc::new(sa_core::lsp::Hub::new()),
+            // no gate: these scenarios are not about the goal loop.
+            gate: None,
         }),
     ));
     (manager, scripted)

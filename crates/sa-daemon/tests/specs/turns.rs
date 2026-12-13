@@ -311,7 +311,7 @@ pub(crate) fn the_status_is_running(world: &mut Spec) {
     );
 }
 
-pub(crate) fn resume_an_interrupted_turn(world: &mut Spec) {
+pub(crate) async fn resume_an_interrupted_turn(world: &mut Spec) {
     let id = world.ensure_session();
     world.record(
         sa_proto::session::kinds::TURN_STARTED,
@@ -323,14 +323,21 @@ pub(crate) fn resume_an_interrupted_turn(world: &mut Spec) {
     );
     world.script = vec![says("carrying on")];
     world.rpc("turn.resume", json!({"session_id": id}));
+    world.wait_for_turn().await;
 }
 
 pub(crate) fn the_turn_is_resumed(world: &mut Spec) {
-    std::thread::sleep(std::time::Duration::from_millis(200));
     let started = world.of_kind(sa_proto::session::kinds::TURN_STARTED);
     let last = started.last().expect("a resumed turn");
     assert_eq!(last["resumed_from"], json!("t1"));
     assert_eq!(last["detach"], json!(true));
+    // the work the interrupted turn was doing, not a placeholder: resuming read the prompt
+    // off the interruption, which never carries one, and every resumed turn said "continue".
+    assert_eq!(
+        last["prompt"],
+        json!("go"),
+        "the resumed turn carries the prompt it was interrupted in"
+    );
 }
 
 pub(crate) fn an_interruption_nobody_asks_about(world: &mut Spec) {
@@ -887,7 +894,7 @@ async fn status_names_the_running_turn() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_interrupted_turn_is_re_driven_explicitly() {
     let mut world = crate::world::Spec::default();
-    crate::turns::resume_an_interrupted_turn(&mut world);
+    crate::turns::resume_an_interrupted_turn(&mut world).await;
     crate::turns::the_turn_is_resumed(&mut world);
 }
 

@@ -86,6 +86,19 @@ pub struct ManagerConfig {
     /// the language servers this daemon started. they answer about the code and report on
     /// what a turn changed.
     pub lsp: Arc<crate::lsp::Hub>,
+    /// the check this workspace runs to say it is healthy, when it has one.
+    ///
+    /// configured rather than assumed: `sa` works in other people's repositories, and telling
+    /// a model to run this project's gate in one of them is an instruction it cannot follow.
+    /// absent means there is nothing to prove, and a goal the agent closed stays closed.
+    pub gate: Option<Gate>,
+}
+
+/// a workspace's own verification command, and the line it prints when it passed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Gate {
+    pub command: String,
+    pub ok_line: String,
 }
 
 struct Subscription {
@@ -172,6 +185,27 @@ impl<'a> NewTurn<'a> {
             continue_final: false,
         }
     }
+}
+
+/// one turn's inputs, as the task that runs it needs them.
+///
+/// bundled rather than passed one at a time: the list was long enough that adding a field to a
+/// turn meant changing the signature, the call and the destructuring, and three edits for one
+/// fact is three chances to miss one.
+struct TurnRun {
+    session_id: String,
+    turn_id: String,
+    /// the seq of this turn's `turn.started`, so a turn that dies mid-call can close exactly
+    /// the calls it announced.
+    started_seq: u64,
+    prompt: String,
+    images: Vec<sa_proto::session::ImageAttachment>,
+    row: SessionRow,
+    model: String,
+    effort: Option<String>,
+    cancel: Arc<AtomicBool>,
+    detach: bool,
+    continue_final: bool,
 }
 
 pub struct Manager {
@@ -267,17 +301,10 @@ impl Manager {
     // ---- events -----------------------------------------------------
 
     pub fn append(&self, session_id: &str, kind: &str, payload: &Value) -> Result<u64, StoreError> {
-        // every payload carries its own version (spec 5.2), so a reader can refuse one it
-        // does not understand rather than guess at it. it is set here, the one write path,
-        // so no caller can forget it.
-        let mut payload = payload.clone();
-        if let Value::Object(map) = &mut payload {
-            map.entry("v").or_insert(json!(1));
-        }
-        let seq = self.store.append_event(session_id, kind, &payload)?;
-        // what was just written is what is pushed: re-reading it from the store is a second
-        // query per event, and every streamed delta is an event.
-        self.notify_event(session_id, seq, kind, &payload);
+        // the store stamps the payload version and hands back what it wrote, so what is pushed
+        // to a subscriber is exactly what a replay of the log will show.
+        let (seq, stored) = self.store.append_event_stored(session_id, kind, payload)?;
+        self.notify_event(session_id, seq, kind, &stored);
         Ok(seq)
     }
 
@@ -620,6 +647,15 @@ impl Manager {
             return Err(ManagerError::Rpc(not_found(id)));
         };
         let workspace = std::path::PathBuf::from(&row.cwd);
+        // a rewind writes the working tree, so it takes the lock a turn takes: two writers to
+        // one directory is the thing that lock exists to prevent, and a rewind racing a turn
+        // would leave the tree holding neither version.
+        let _lock = crate::workspace::lock(&workspace, &self.config.lock_dir).map_err(|err| {
+            ManagerError::Rpc(RpcError::new(
+                code::WORKSPACE_UNREACHABLE,
+                format!("{}: {err}", workspace.display()),
+            ))
+        })?;
         let files = crate::workspace::rewind(&workspace, &self.config.checkpoint_dir, checkpoint)
             .map_err(|err| {
             ManagerError::Rpc(RpcError::new(code::INVALID_PARAMS, err.to_string()))
@@ -840,10 +876,10 @@ impl Manager {
         let continue_final = request.continue_final;
         tokio::spawn(async move {
             manager
-                .run_turn(
-                    session,
-                    turn,
-                    seq,
+                .run_turn(TurnRun {
+                    session_id: session,
+                    turn_id: turn,
+                    started_seq: seq,
                     prompt,
                     images,
                     row,
@@ -852,31 +888,29 @@ impl Manager {
                     cancel,
                     detach,
                     continue_final,
-                )
+                })
                 .await;
         });
 
         Ok(TurnStartResult { turn_id, seq })
     }
 
-    // the turn's inputs are independent; bundling them would only move the list.
-    #[allow(clippy::too_many_arguments)]
-    async fn run_turn(
-        self: Arc<Self>,
-        session_id: String,
-        turn_id: String,
-        // the seq of this turn's `turn.started`, so a turn that dies mid-call can close
-        // exactly the calls it announced.
-        started_seq: u64,
-        prompt: String,
-        images: Vec<sa_proto::session::ImageAttachment>,
-        row: SessionRow,
-        model: String,
-        effort: Option<String>,
-        cancel: Arc<AtomicBool>,
-        detach: bool,
-        continue_final: bool,
-    ) {
+    // the turn's inputs are independent, so they travel as one value rather than as a list
+    // long enough that adding a field meant changing three places.
+    async fn run_turn(self: Arc<Self>, run: TurnRun) {
+        let TurnRun {
+            session_id,
+            turn_id,
+            started_seq,
+            prompt,
+            images,
+            row,
+            model,
+            effort,
+            cancel,
+            detach,
+            continue_final,
+        } = run;
         let budget = std::time::Duration::from_secs(self.config.aux_budget_secs.max(1));
 
         // the workspace lock serialises sessions that share a repository (spec 7.4).
@@ -913,19 +947,13 @@ impl Manager {
                 }
                 Err(err) => {
                     tracing::warn!(%err, "checkpoint failed");
-                    let _ = self.append(
+                    return self.fail_turn(
                         &session_id,
-                        kinds::TURN_INTERRUPTED,
-                        &json!({
-                            "turn_id": turn_id,
-                            "cause": format!("checkpoint failed: {err}"),
-                        }),
+                        &turn_id,
+                        started_seq,
+                        detach,
+                        &format!("checkpoint failed: {err}"),
                     );
-                    if let Ok(mut inner) = self.inner.lock() {
-                        inner.turns.remove(&session_id);
-                    }
-                    self.continue_with_follow_up(&session_id, detach, false);
-                    return;
                 }
             }
         }
@@ -985,26 +1013,17 @@ impl Manager {
         )
         .await
         else {
-            // the agent's future is gone, so it cannot close the call it was waiting on.
-            self.close_pending_calls(
+            // the agent's future is gone, so closing the call it was waiting on is ours.
+            return self.fail_turn(
                 &session_id,
-                started_seq,
                 &turn_id,
-                "the turn timed out before the tool finished",
+                started_seq,
+                detach,
+                &format!("timeout after {}s", self.config.turn_timeout_secs),
             );
-            let _ = self.append(
-                &session_id,
-                kinds::TURN_INTERRUPTED,
-                &json!({
-                    "turn_id": turn_id,
-                    "cause": format!("timeout after {}s", self.config.turn_timeout_secs),
-                }),
-            );
-            self.continue_with_follow_up(&session_id, detach, false);
-            return;
         };
 
-        let completed = match outcome {
+        match outcome {
             Ok(outcome) => {
                 let mut payload = json!({
                     "turn_id": turn_id,
@@ -1026,20 +1045,38 @@ impl Manager {
                     payload["context"]["limit"] = json!(limit);
                 }
                 let _ = self.append(&session_id, kinds::TURN_COMPLETED, &payload);
-                true
+                // a queued follow-up continues the session as its next turn (spec 3.7).
+                self.continue_with_follow_up(&session_id, detach, true);
             }
             Err(err) => {
-                let _ = self.append(
-                    &session_id,
-                    kinds::TURN_INTERRUPTED,
-                    &json!({"turn_id": turn_id, "cause": err.to_string()}),
-                );
-                false
+                self.fail_turn(&session_id, &turn_id, started_seq, detach, &err.to_string());
             }
-        };
+        }
+    }
 
-        // a queued follow-up continues the session as its next turn (spec 3.7).
-        self.continue_with_follow_up(&session_id, detach, completed);
+    /// ends a turn that did not finish: says why, closes any call it left open, and lets the
+    /// session move on.
+    ///
+    /// one helper because there are three ways to get here — a checkpoint nothing could be
+    /// written to, a turn past its budget, and a turn that failed — and the sequence written
+    /// out three times is the sequence that drifts.
+    fn fail_turn(
+        self: &Arc<Self>,
+        session_id: &str,
+        turn_id: &str,
+        started_seq: u64,
+        detach: bool,
+        cause: &str,
+    ) {
+        // a turn abandoned mid-call announced a call it never closed: every request gets
+        // exactly one terminal event, or a replay shows a call that never ended.
+        self.close_pending_calls(session_id, started_seq, turn_id, cause);
+        let _ = self.append(
+            session_id,
+            kinds::TURN_INTERRUPTED,
+            &json!({"turn_id": turn_id, "cause": cause}),
+        );
+        self.continue_with_follow_up(session_id, detach, false);
     }
 
     /// hands a message to the turn that is already running, rather than refusing it.
@@ -1057,6 +1094,9 @@ impl Manager {
             let mut inner = self.lock()?;
             if !inner.turns.contains_key(session_id) {
                 return Err(ManagerError::Rpc(RpcError::new(
+                    // the code is the spec's, not this function's: an idle session is not found
+                    // as far as a steer is concerned, and a client resets what it thought was
+                    // running on it.
                     code::SESSION_NOT_FOUND,
                     format!("session {session_id} has no turn to steer"),
                 )));
@@ -1240,9 +1280,6 @@ impl Manager {
     /// says so rather than spending the rest of the session circling the same wall.
     pub const GOAL_MAX_NUDGES: u32 = 20;
 
-    /// the line the workspace gate prints only when every check passed.
-    const GATE_OK: &str = "gate: ok";
-
     /// how far back the loop looks for a green gate. a gate older than this ran before work
     /// that has since changed, so it says nothing about the tree as it stands.
     const GATE_WINDOW: usize = 500;
@@ -1323,10 +1360,13 @@ impl Manager {
     /// the log, so a nudge that was already spent is never spent twice, even across a restart.
     fn nudge_goal(&self, session_id: &str) -> Option<String> {
         let status = self.goal_status(session_id).ok()?;
-        // a goal the agent closed on its own stays closed only when the gate went green after
-        // it was set: claiming done on a tree the gate has not passed is the failure the loop
-        // exists to catch, and the transcript already carries the evidence either way.
-        let owed = !status.active && status.summary.is_some() && !self.gate_is_green(session_id);
+        // a goal the agent closed on its own stays closed only when this workspace has a gate
+        // that has not passed since: claiming done on a tree nothing has checked is the
+        // failure the loop exists to catch, and a workspace with no gate has nothing to check.
+        let owed = self.config.gate.is_some()
+            && !status.active
+            && status.summary.is_some()
+            && !self.gate_is_green(session_id);
         if !status.active && !owed {
             return None;
         }
@@ -1345,10 +1385,10 @@ impl Manager {
             &json!({"iteration": iteration, "max_iterations": status.max_iterations}),
         )
         .ok()?;
-        Some(if owed {
-            gate_text(&status.text, iteration, status.max_iterations)
-        } else {
-            nudge_text(&status.text, iteration, status.max_iterations)
+        let gate = self.config.gate.as_ref();
+        Some(match gate {
+            Some(gate) if owed => gate_text(gate, &status.text, iteration, status.max_iterations),
+            _ => nudge_text(gate, &status.text, iteration, status.max_iterations),
         })
     }
 
@@ -1356,6 +1396,10 @@ impl Manager {
     /// success line and the transcript is where that line lives, so the loop reads the log
     /// rather than keeping a flag that could disagree with it.
     fn gate_is_green(&self, session_id: &str) -> bool {
+        let Some(gate) = self.config.gate.as_ref() else {
+            // no gate, nothing to prove.
+            return true;
+        };
         let Ok(Some(set)) = self
             .store
             .last_event_of_kind(session_id, &[kinds::GOAL_SET])
@@ -1371,7 +1415,7 @@ impl Manager {
                 && event.payload["exit_code"].as_i64() == Some(0)
                 && event.payload["output"]
                     .as_str()
-                    .is_some_and(|output| output.contains(Self::GATE_OK))
+                    .is_some_and(|output| output.contains(&gate.ok_line))
         })
     }
 
@@ -1639,18 +1683,18 @@ impl Manager {
                 format!("session {session_id} has no interrupted turn"),
             )));
         }
-        let prompt = last
-            .payload
-            .get("prompt")
-            .and_then(Value::as_str)
-            .unwrap_or("continue")
-            .to_owned();
         let resumed_from = last
             .payload
             .get("turn_id")
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_owned();
+        // what the turn was asked to do, read from the turn's own opening event: an
+        // interrupted turn records why it died, not what it was doing, so reading the prompt
+        // off the interruption resumed every turn with the literal word "continue".
+        let (prompt, images) = self
+            .turn_opening(session_id, &resumed_from)
+            .unwrap_or_else(|| ("continue".to_owned(), Vec::new()));
 
         self.store
             .set_session_state(session_id, SessionState::Active)?;
@@ -1659,8 +1703,35 @@ impl Manager {
         self.start_turn(&NewTurn {
             detach: true,
             resumed_from: Some(&resumed_from),
+            images: &images,
             ..NewTurn::new(session_id, &prompt)
         })
+    }
+
+    /// the prompt and images a turn was opened with, read back from its own `turn.started`.
+    fn turn_opening(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+    ) -> Option<(String, Vec<sa_proto::session::ImageAttachment>)> {
+        let events = self.store.events_tail(session_id, VIEW_EVENTS).ok()?;
+        let opening = events.iter().rev().find(|event| {
+            event.kind == kinds::TURN_STARTED
+                && event.payload.get("turn_id").and_then(Value::as_str) == Some(turn_id)
+        })?;
+        let prompt = opening
+            .payload
+            .get("prompt")
+            .and_then(Value::as_str)?
+            .to_owned();
+        let images = opening
+            .payload
+            .get("images")
+            .cloned()
+            .map_or_else(Vec::new, |value| {
+                serde_json::from_value(value).unwrap_or_default()
+            });
+        Some((prompt, images))
     }
 
     // ---- recovery ----------------------------------------------------
@@ -1738,20 +1809,32 @@ impl EventSink for TurnSink {
     }
 }
 
+/// the sentence that tells the model what counts as finished: this workspace's own gate when
+/// it has one, and the project's own checks when it does not. a command named by this build
+/// would be one the model cannot run in someone else's repository.
+fn finished_by(gate: Option<&Gate>) -> String {
+    gate.map_or_else(
+        || "after the project's own checks pass".to_owned(),
+        |gate| format!("after `{}` ends with `{}`", gate.command, gate.ok_line),
+    )
+}
+
 /// what the loop says when the agent has stopped without finishing. the first nudge is plain;
 /// later ones carry the count, name the failure mode, and say when the loop gives up.
-fn nudge_text(goal: &str, iteration: u32, max: u32) -> String {
+fn nudge_text(gate: Option<&Gate>, goal: &str, iteration: u32, max: u32) -> String {
     let mut out = String::new();
     if iteration > 1 {
         let _ = write!(out, "Nudge {iteration} of {max}. ");
     }
     let _ = write!(out, "Keep working on the goal: {goal}\n\n");
-    out.push_str(
-        "Do not report exploratory progress (\"investigated\", \"explored as far as possible\") \
-         as an outcome. Either keep working toward the goal, or -- when it is genuinely solved \
-         -- call the goal_done tool with a one-line summary of the result, after \
-         `./ci/gate.sh` ends with `gate: ok`. If a blocker makes \
-         the goal impossible, call goal_done and say exactly what blocks it.\n",
+    let _ = writeln!(
+        out,
+        "Do not report exploratory progress (\"investigated\", \"explored as far as \
+         possible\") as an outcome. Either keep working toward the goal, or -- when it is \
+         genuinely solved -- call the goal_done tool with a one-line summary of the result, \
+         {}. If a blocker makes the goal impossible, call goal_done and say exactly what \
+         blocks it.",
+        finished_by(gate)
     );
     if iteration > 1 {
         out.push_str(
@@ -1769,11 +1852,13 @@ fn nudge_text(goal: &str, iteration: u32, max: u32) -> String {
 
 /// what the loop says when the agent called `goal_done` on a tree the gate has not passed.
 /// the claim is not rejected, it is not yet earned: the summary stands and the work continues.
-fn gate_text(goal: &str, iteration: u32, max: u32) -> String {
+fn gate_text(gate: &Gate, goal: &str, iteration: u32, max: u32) -> String {
     format!(
-        "Nudge {iteration} of {max}. You called goal_done, but `./ci/gate.sh` has not passed \
+        "Nudge {iteration} of {max}. You called goal_done, but `{command}` has not passed \
          since this goal was set. Run it, fix everything it reports, and run it again until it \
-         ends with `gate: ok`. The goal is: {goal}\n"
+         ends with `{ok}`. The goal is: {goal}\n",
+        command = gate.command,
+        ok = gate.ok_line,
     )
 }
 

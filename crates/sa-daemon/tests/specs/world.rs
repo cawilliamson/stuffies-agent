@@ -222,6 +222,12 @@ impl Spec {
                 models: Arc::new(std::sync::Mutex::new(std::mem::take(&mut self.models))),
                 mcp: Arc::new(sa_core::mcp::Hub::empty()),
                 lsp: Arc::new(sa_core::lsp::Hub::new()),
+                // the goal scenarios script this project's own gate, so the workspace under
+                // test is given it: nothing in the manager assumes a command any more.
+                gate: Some(sa_core::manager::Gate {
+                    command: "./ci/gate.sh".to_owned(),
+                    ok_line: "gate: ok".to_owned(),
+                }),
             }),
         ));
         self.state = Some(state);
@@ -327,6 +333,24 @@ impl Spec {
         }
     }
 
+    /// waits for the session's turn to settle.
+    ///
+    /// a turn runs in the background, so a scenario that looked at the log straight after
+    /// starting one was racing it: the fixed sleeps that stood in for this passed on a quiet
+    /// machine and failed in a full parallel run.
+    pub async fn wait_for_turn(&mut self) {
+        let id = self.ensure_session();
+        let manager = self.ensure_manager();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while manager.turn_status(&id).state == "running" {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the turn never settled"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
+
     // ---- the wire ---------------------------------------------------
 
     /// a handshaken dispatcher over the same manager, so a scenario can drive the protocol
@@ -399,8 +423,16 @@ impl Spec {
 /// a local http server that answers every request with `body`, so a scenario about the
 /// network needs no network. it runs until the process ends, which for a scenario is the
 /// same thing.
+///
+/// the env var is the same affordance the search endpoint uses: the page is on loopback, and
+/// the tool refuses loopback unless told otherwise, so the apparatus that serves it says so.
+#[allow(clippy::disallowed_methods)]
 pub async fn serve(body: Vec<u8>) -> String {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    // the page is served on loopback, which the web tool refuses by default: this is the
+    // test's own apparatus, so the test says so rather than the daemon assuming it.
+    std::env::set_var("SA_ALLOW_LOCAL_FETCH", "1");
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await

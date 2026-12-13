@@ -66,7 +66,9 @@ pub(crate) fn the_calls_are_in_the_log(world: &mut Spec) {
         .is_empty());
 }
 
-pub(crate) fn the_turn_fails(world: &mut Spec) {
+pub(crate) async fn the_turn_fails(world: &mut Spec) {
+    // no stream: the provider closes without a completion, which is what a broken endpoint
+    // looks like to a turn.
     world.script = Vec::new();
     let id = world.ensure_session();
     let manager = world.ensure_manager();
@@ -76,9 +78,7 @@ pub(crate) fn the_turn_fails(world: &mut Spec) {
             ..sa_core::manager::NewTurn::new(&id, "go")
         })
         .expect("start");
-    std::thread::sleep(std::time::Duration::from_millis(150));
-    manager.cancel_turn(&id).expect("cancel");
-    std::thread::sleep(std::time::Duration::from_millis(200));
+    world.wait_for_turn().await;
 }
 
 pub(crate) fn the_cause_is_printed(world: &mut Spec) {
@@ -274,7 +274,7 @@ async fn a_run_streams_what_the_turn_does() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_turn_exits_non_zero() {
     let mut world = crate::world::Spec::default();
-    crate::cli::the_turn_fails(&mut world);
+    crate::cli::the_turn_fails(&mut world).await;
     crate::cli::the_cause_is_printed(&mut world);
 }
 

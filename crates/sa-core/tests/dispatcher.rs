@@ -28,6 +28,8 @@ fn handshaken() -> (Dispatcher, ConnState, Arc<Manager>, tempfile::TempDir) {
             models: Arc::new(Mutex::new(Vec::new())),
             mcp: Arc::new(sa_core::mcp::Hub::empty()),
             lsp: Arc::new(sa_core::lsp::Hub::new()),
+            // no gate: these scenarios are not about the goal loop.
+            gate: None,
         }),
     ));
     let dispatcher = Dispatcher::new(Arc::clone(&manager));

@@ -117,6 +117,23 @@ pub fn host_fingerprint(state_dir: &Path) -> String {
     out
 }
 
+/// the workspace gate, when the operator names one.
+///
+/// `SA_GATE_COMMAND` is the check to run, `SA_GATE_OK` the line it prints when it passed.
+/// unset means this deployment has no gate, which is the honest answer for a daemon serving
+/// repositories whose verification command it does not know.
+fn gate_from_env() -> Option<sa_core::manager::Gate> {
+    let command = std::env::var("SA_GATE_COMMAND").ok()?;
+    let command = command.trim().to_owned();
+    if command.is_empty() {
+        return None;
+    }
+    Some(sa_core::manager::Gate {
+        command,
+        ok_line: std::env::var("SA_GATE_OK").unwrap_or_else(|_| "gate: ok".to_owned()),
+    })
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum DaemonError {
     #[error("io: {0}")]
@@ -188,7 +205,9 @@ async fn host(
 
     // effort levels are probed once and then remembered, so a restart costs no requests.
     let cache = sa_core::llm::EffortCache::new(cfg.state_dir.join("efforts.json"));
-    let endpoint = std::env::var("OPENAI_API_ENDPOINT").unwrap_or_default();
+    // the endpoint the provider actually speaks to, not the one the environment names: they
+    // can differ, and a key from the wrong one caches one server's levels under another's.
+    let endpoint = provider.endpoint();
     for model in &mut discovered {
         if model.effort_levels.is_empty() {
             if let Some(found) = cache.get(&endpoint, &model.id) {
@@ -298,6 +317,7 @@ async fn host(
             models,
             mcp,
             lsp,
+            gate: gate_from_env(),
             lock_dir: cfg.runtime_dir.join("locks"),
             checkpoint_dir: cfg.state_dir.join("checkpoints"),
             turn_timeout_secs: cfg.turn_timeout_secs,

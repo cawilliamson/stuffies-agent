@@ -78,6 +78,10 @@ fn manager(dir: &std::path::Path, provider: &Arc<GatedProvider>) -> Arc<Manager>
             models: Arc::new(Mutex::new(Vec::new())),
             mcp: Arc::new(sa_core::mcp::Hub::empty()),
             lsp: Arc::new(sa_core::lsp::Hub::new()),
+            gate: Some(sa_core::manager::Gate {
+                command: "./ci/gate.sh".to_owned(),
+                ok_line: "gate: ok".to_owned(),
+            }),
         }),
     ))
 }
