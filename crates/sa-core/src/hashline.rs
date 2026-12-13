@@ -50,14 +50,20 @@ const WHOLE_FILE: usize = 40;
 pub fn hash_line(text: &str) -> String {
     let digest = Sha256::digest(text.as_bytes());
     let mut out = String::with_capacity(HASH_CHARS);
-    for byte in digest {
-        if out.len() == HASH_CHARS {
-            break;
-        }
+    // three bytes, two hex characters each: the whole hash is never shown to a model.
+    for byte in &digest[..HASH_CHARS / 2] {
         let _ = write!(out, "{byte:02x}");
     }
-    out.truncate(HASH_CHARS);
     out
+}
+
+/// one line as the model reads it: its hash, the separator, its text.
+///
+/// the format is written here once. it is the address a model copies back, so a second
+/// rendering of it is a second thing that can drift from what `names` accepts.
+#[must_use]
+pub fn hashed_line(text: &str) -> String {
+    format!("{}{SEPARATOR}{text}", hash_line(text))
 }
 
 /// a file as the model reads it: every line prefixed with its own hash.
@@ -67,9 +73,7 @@ pub fn render(source: &str) -> String {
     let lines: Vec<&str> = source.lines().collect();
     let mut out = String::with_capacity(source.len() + lines.len() * (HASH_CHARS + 1));
     for (index, line) in lines.iter().enumerate() {
-        out.push_str(&hash_line(line));
-        out.push(SEPARATOR);
-        out.push_str(line);
+        out.push_str(&hashed_line(line));
         if index + 1 < lines.len() || trailing {
             out.push('\n');
         }
@@ -92,15 +96,10 @@ pub fn window(source: &str, line: usize, radius: usize) -> String {
     let end = (centre + radius + 1).min(lines.len());
     let mut out = String::new();
     let _ = writeln!(out, "@@ lines {}-{} @@", start + 1, end);
-    for (index, text) in lines.iter().enumerate().take(end).skip(start) {
-        let _ = writeln!(out, "{}", hashed(index + 1, text));
+    for text in lines.iter().take(end).skip(start) {
+        let _ = writeln!(out, "{}", hashed_line(text));
     }
     out
-}
-
-/// one line as the model reads it, numbered by the caller when it needs the number.
-fn hashed(_number: usize, text: &str) -> String {
-    format!("{}{SEPARATOR}{text}", hash_line(text))
 }
 
 /// the text of a line, with its `hhhhhh|` prefix removed when it has one.

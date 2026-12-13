@@ -39,6 +39,9 @@ pub const MAX_MATCHES: usize = 500;
 /// the most lines of context a search shows around a match.
 pub const MAX_CONTEXT: usize = 20;
 
+/// how many names a directory listing shows, so one huge directory cannot flood the context.
+const MAX_LISTED: usize = 500;
+
 /// the most items a plan may carry, so the rendering stays bounded.
 pub const MAX_TODOS: usize = 50;
 
@@ -136,8 +139,21 @@ impl ToolRegistry {
     }
 
     async fn call(&self, call: &ToolCall) -> Result<ToolOutcome, ToolError> {
+        self.run(call, &crate::agent::NoOutput).await
+    }
+
+    /// checks the call, runs it, and hands back what it did.
+    ///
+    /// one path for every caller: with no sink a tool's live output goes nowhere, which is
+    /// what a caller that only wants the result asked for. the checking and the notes were
+    /// written twice, so a tool added to one of them was missing from the other.
+    async fn run(
+        &self,
+        call: &ToolCall,
+        sink: &dyn crate::agent::OutputSink,
+    ) -> Result<ToolOutcome, ToolError> {
         let checked = self.checked(call)?;
-        let mut outcome = self.dispatch(call, &checked.args).await?;
+        let mut outcome = self.dispatch(call, &checked.args, sink).await?;
         // a correction that was applied is said out loud, so the next call is right first
         // time rather than right because it was guessed again.
         if !checked.notes.is_empty() {
@@ -146,7 +162,12 @@ impl ToolRegistry {
         Ok(outcome)
     }
 
-    async fn dispatch(&self, call: &ToolCall, args: &Value) -> Result<ToolOutcome, ToolError> {
+    async fn dispatch(
+        &self,
+        call: &ToolCall,
+        args: &Value,
+        sink: &dyn crate::agent::OutputSink,
+    ) -> Result<ToolOutcome, ToolError> {
         // a server tool is namespaced, so it can never collide with a built-in.
         if call.name.starts_with(crate::mcp::TOOL_PREFIX) {
             let Some(hub) = &self.mcp else {
@@ -156,13 +177,13 @@ impl ToolRegistry {
             return Ok(text(output));
         }
         match call.name.as_str() {
-            "bash" => {
-                self.bash_streaming(args, &call.id, &crate::agent::NoOutput)
-                    .await
-            }
+            // only a tool that runs a process has anything to say before it finishes.
+            "bash" => self.bash_streaming(args, &call.id, sink).await,
             "edit" => self.edit(args).await.map(text),
             "find" => self.find(args).await.map(text),
-            "goal_done" => Self::goal_done(args, None).map(text),
+            // a tool whose effect is an event rather than output writes it to the sink, which
+            // is the log the turn is recording into.
+            "goal_done" => Self::goal_done(args, Some(sink)).map(text),
             "grep" => self.grep(args).await.map(text),
             "lsp" => self.lsp_call(args).await.map(text),
             "read" => self.read(args).await,
@@ -261,7 +282,7 @@ impl ToolRegistry {
             let name = entry.file_name().to_string_lossy().into_owned();
             let dir = entry.file_type().await.is_ok_and(|kind| kind.is_dir());
             listed.push(if dir { format!("{name}/") } else { name });
-            if listed.len() >= MAX_MATCHES {
+            if listed.len() >= MAX_LISTED {
                 break;
             }
         }
@@ -511,6 +532,10 @@ impl ToolRegistry {
             .map_err(|e| ToolError::Args(format!("bad regex: {e}")))?;
         let overrides = self.overrides(args)?;
         let searched = root.clone();
+        // the paths a result names are the ones a caller can act on, so they are relative to
+        // the workspace and not to the scope that was searched: a hit under `src` reported as
+        // `tools.rs` is a path that resolves to nothing.
+        let workspace = self.workspace.clone();
         let (hits, truncated) = tokio::task::spawn_blocking(move || {
             let mut out = Vec::new();
             let mut walker = ignore::WalkBuilder::new(&searched);
@@ -529,7 +554,7 @@ impl ToolRegistry {
                 };
                 let shown = entry
                     .path()
-                    .strip_prefix(&searched)
+                    .strip_prefix(&workspace)
                     .unwrap_or_else(|_| entry.path())
                     .display()
                     .to_string();
@@ -543,19 +568,23 @@ impl ToolRegistry {
                     continue;
                 }
                 let lines: Vec<&str> = body.lines().collect();
-                let mut wanted: Vec<usize> = Vec::new();
+                // the byte offset each line starts at, so a match is placed by a binary
+                // search. counting newlines from the top for every match made a file with
+                // many hits quadratic in its own length.
+                let starts: Vec<usize> = std::iter::once(0)
+                    .chain(body.match_indices('\n').map(|(at, _)| at + 1))
+                    .collect();
+                let mut wanted: std::collections::BTreeSet<usize> =
+                    std::collections::BTreeSet::new();
                 for found in regex.find_iter(&body) {
                     // the line a match starts on, which is what a caller can act on.
-                    let line = body[..found.start()].matches('\n').count();
+                    let line = starts.partition_point(|start| *start <= found.start()) - 1;
                     for around in line.saturating_sub(context)
                         ..=(line + context).min(lines.len().saturating_sub(1))
                     {
-                        if !wanted.contains(&around) {
-                            wanted.push(around);
-                        }
+                        wanted.insert(around);
                     }
                 }
-                wanted.sort_unstable();
                 for line in wanted {
                     let Some(text) = lines.get(line) else {
                         continue;
@@ -655,25 +684,47 @@ impl ToolRegistry {
         drop(tx);
 
         let collected = async {
+            // the deadline is the whole command's, not each read's: a command that chatters
+            // forever must still be stopped, and one that stops talking but does not exit is
+            // still a command that overran.
+            let deadline = tokio::time::Instant::now() + self.command_timeout;
             let mut bytes: Vec<u8> = Vec::new();
-            while let Some(chunk) = rx.recv().await {
-                // the live view is best effort: a chunk that splits a character shows a
-                // replacement for an instant. the recorded output is decoded whole below.
-                sink.output(call_id, &String::from_utf8_lossy(&chunk));
-                bytes.extend_from_slice(&chunk);
+            let mut exit = None;
+            loop {
+                let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                match tokio::time::timeout(left, rx.recv()).await {
+                    Ok(Some(chunk)) => {
+                        // the live view is best effort: a chunk that splits a character shows
+                        // a replacement for an instant. the recorded output is decoded whole.
+                        sink.output(call_id, &String::from_utf8_lossy(&chunk));
+                        bytes.extend_from_slice(&chunk);
+                    }
+                    Ok(None) => {
+                        // the command closed its streams; it still has to be reaped.
+                        exit = tokio::time::timeout(left, child.wait())
+                            .await
+                            .ok()
+                            .transpose()?;
+                        break;
+                    }
+                    Err(_) => break,
+                }
             }
-            let status = child.wait().await?;
-            Ok::<_, std::io::Error>((String::from_utf8_lossy(&bytes).into_owned(), status))
+            Ok::<_, std::io::Error>((String::from_utf8_lossy(&bytes).into_owned(), exit))
         };
 
-        let (output, status) = tokio::time::timeout(self.command_timeout, collected)
-            .await
-            .map_err(|_| {
-                ToolError::Args(format!(
-                    "timed out after {}s",
-                    self.command_timeout.as_secs()
-                ))
-            })??;
+        let (output, status) = collected.await?;
+        let Some(status) = status else {
+            // what the command did say is handed back with the failure: a timed-out build's
+            // output is the thing that says why it took that long, and dropping it left the
+            // operator with a duration and no evidence.
+            let (kept, truncated) = crate::agent::cap_tool_output(output);
+            return Err(ToolError::Args(format!(
+                "timed out after {}s{}:\n\n{kept}",
+                self.command_timeout.as_secs(),
+                if truncated { " (output truncated)" } else { "" },
+            )));
+        };
         killer.disarm();
 
         Ok(ToolOutcome {
@@ -884,47 +935,21 @@ impl ToolExecutor for ToolRegistry {
         call: ToolCall,
         sink: &'a dyn crate::agent::OutputSink,
     ) -> BoxFuture<'a, Result<ToolOutcome, String>> {
-        Box::pin(async move {
-            let checked = self.checked(&call).map_err(|e| e.to_string())?;
-            let mut outcome = if call.name == "bash" {
-                // only a tool that runs a process has anything to say before it finishes.
-                self.bash_streaming(&checked.args, &call.id, sink).await
-            } else if call.name == "goal_done" {
-                // a tool whose effect is an event rather than output needs the sink's log.
-                Self::goal_done(&checked.args, Some(sink)).map(text)
-            } else {
-                self.dispatch(&call, &checked.args).await
-            }
-            .map_err(|e| e.to_string())?;
-            if !checked.notes.is_empty() {
-                outcome.output = format!("{}\n\n{}", checked.notes.join("\n"), outcome.output);
-            }
-            Ok(outcome)
-        })
+        Box::pin(async move { self.run(&call, sink).await.map_err(|e| e.to_string()) })
     }
 }
 
-/// replaces a file's contents so that a crash leaves the old text or the new one, never
-/// half of either.
+/// writes a file so that a crash leaves the old contents or the new ones, never half of
+/// either, and so that the mode it already had survives.
 ///
-/// the temporary sits beside the target because a rename is only atomic within a filesystem,
-/// and the target's own directory is the one that is already being written to.
+/// the work is blocking, so it runs on the pool rather than on the reactor: an fsync on a
+/// slow disk must not stall every other connection the daemon is serving.
 async fn write_atomic(path: &Path, body: &str) -> std::io::Result<()> {
-    let mut name = path.file_name().map_or_else(
-        || std::ffi::OsString::from("out"),
-        std::ffi::OsStr::to_os_string,
-    );
-    name.push(format!(".{}.tmp", std::process::id()));
-    let temp = path.with_file_name(name);
-    {
-        use tokio::io::AsyncWriteExt as _;
-        let mut file = tokio::fs::File::create(&temp).await?;
-        file.write_all(body.as_bytes()).await?;
-        // the bytes reach the disk before the name does, so a crash between the two leaves
-        // the old file rather than a new one that is empty.
-        file.sync_all().await?;
-    }
-    tokio::fs::rename(&temp, path).await
+    let path = path.to_path_buf();
+    let body = body.as_bytes().to_vec();
+    tokio::task::spawn_blocking(move || crate::workspace::write(&path, &body))
+        .await
+        .map_err(|err| std::io::Error::other(err.to_string()))?
 }
 
 /// wraps plain text output as a tool outcome.
@@ -1332,6 +1357,68 @@ mod tests {
         // and a link that stays inside is not.
         std::os::unix::fs::symlink(dir.path(), dir.path().join("self")).expect("symlink");
         assert!(registry.resolve("self/secret").is_ok());
+    }
+
+    /// an edit replaces the file's inode, and a fresh inode is created with the default mode:
+    /// without copying the old one across, every edit stripped the executable bit. a turn that
+    /// was asked to change one line must not change anything else.
+    #[tokio::test]
+    #[allow(clippy::expect_used)]
+    async fn an_edit_keeps_the_files_permissions() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script = dir.path().join("run.sh");
+        std::fs::write(&script, "#!/bin/sh\necho one\n").expect("write");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+
+        let registry = ToolRegistry::new(dir.path().to_path_buf());
+        let call = ToolCall {
+            id: "c1".to_owned(),
+            name: "edit".to_owned(),
+            arguments: json!({
+                "path": "run.sh",
+                "mode": "string",
+                "old": "echo one",
+                "new": "echo two",
+            })
+            .to_string(),
+        };
+        registry.execute(call).await.expect("edit");
+
+        let mode = std::fs::metadata(&script)
+            .expect("stat")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o755, "the executable bit survived the edit");
+        assert!(std::fs::read_to_string(&script)
+            .expect("read")
+            .contains("echo two"));
+    }
+
+    /// a command that overruns still reports what it said. the output of a timed-out build is
+    /// the evidence for why it took that long, and dropping it left a duration and no reason.
+    #[tokio::test]
+    #[allow(clippy::expect_used)]
+    async fn a_timed_out_command_hands_back_what_it_said() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let registry = ToolRegistry::new(dir.path().to_path_buf())
+            .with_command_timeout(std::time::Duration::from_millis(200));
+        let call = ToolCall {
+            id: "c1".to_owned(),
+            name: "bash".to_owned(),
+            arguments: json!({"command": "echo before; sleep 30"}).to_string(),
+        };
+
+        let error = registry
+            .execute(call)
+            .await
+            .expect_err("a command past its budget must fail");
+        assert!(error.contains("timed out"), "{error}");
+        assert!(
+            error.contains("before"),
+            "the output is handed back: {error}"
+        );
     }
 }
 

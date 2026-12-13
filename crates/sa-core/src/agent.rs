@@ -678,7 +678,7 @@ fn parse_args(raw: &str) -> Value {
 
 /// bounds a tool result so one flooding command cannot eat the context (spec 9). the cut
 /// lands on a char boundary and is marked, and the event records it.
-fn cap_tool_output(output: String) -> (String, bool) {
+pub(crate) fn cap_tool_output(output: String) -> (String, bool) {
     if output.len() <= crate::tools::MAX_TOOL_OUTPUT {
         return (output, false);
     }
