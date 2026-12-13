@@ -25,7 +25,19 @@ pub enum ClientError {
     Protocol(String),
     #[error("daemon closed the connection")]
     Closed,
+    #[error("no answer to {method} within {}s", after.as_secs())]
+    Timeout {
+        method: String,
+        after: std::time::Duration,
+    },
 }
+
+/// how long a call waits for its answer.
+///
+/// every method answers promptly: a slow operation is a turn, and a turn is a notification
+/// stream rather than a reply. so a call that waits this long is waiting on a daemon that has
+/// stopped answering, and the caller is better told than left holding.
+pub const CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// connects to the daemon socket without any framing, for byte relays such as `sa rpc`.
 pub async fn connect_raw(path: &Path) -> Result<UnixStream, ClientError> {
@@ -35,7 +47,15 @@ pub async fn connect_raw(path: &Path) -> Result<UnixStream, ClientError> {
 pub struct Client {
     framed: Framed<UnixStream, LinesCodec>,
     next_id: i64,
+    /// notifications that arrived while a call was waiting for its answer.
     queued: std::collections::VecDeque<serde_json::Value>,
+    /// answers that outlived the call that asked for them, by request id.
+    ///
+    /// a reply dropped here is a caller that asked a question and can never read the answer:
+    /// `request()` exists so a caller can send without waiting, and its answer arrives while
+    /// some other call is in flight.
+    unmatched: std::collections::BTreeMap<i64, serde_json::Value>,
+    timeout: std::time::Duration,
 }
 
 impl Client {
@@ -52,7 +72,16 @@ impl Client {
             framed: Framed::new(stream, LinesCodec::new_with_max_length(MAX_LINE_LEN)),
             next_id: 0,
             queued: std::collections::VecDeque::new(),
+            unmatched: std::collections::BTreeMap::new(),
+            timeout: CALL_TIMEOUT,
         }
+    }
+
+    /// a client that gives up on a call after `timeout`.
+    #[must_use]
+    pub const fn with_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.timeout = timeout;
+        self
     }
 
     /// performs the mandatory `hello` handshake (spec 3.1).
@@ -91,20 +120,42 @@ impl Client {
     /// the meantime so the caller can render them afterwards.
     pub async fn call(&mut self, method: &str, params: Value) -> Result<Value, ClientError> {
         let id = self.request(method, params).await?;
+        // an answer that arrived before this call asked for it is this call's answer.
+        if let Some(ready) = self.unmatched.remove(&id) {
+            return answer(ready);
+        }
+        // one deadline for the whole call, not one per read: a daemon that keeps talking must
+        // not be able to hold the caller open a frame at a time.
+        let deadline = tokio::time::Instant::now() + self.timeout;
         loop {
             // read the socket, never the queue: a queued notification is not this call's
             // response, and reading it back from the queue spins forever.
-            let value = self.read_frame().await?;
-            if value.get("id").and_then(Value::as_i64) == Some(id) {
-                let response: Response = serde_json::from_value(value)
-                    .map_err(|e| ClientError::Protocol(e.to_string()))?;
-                return response.into_result().map_err(ClientError::from);
-            }
-            // a notification is rendered later. anything else is the response to a call
-            // that already timed out, so it is dropped rather than re-queued.
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let value = match tokio::time::timeout(left, self.read_frame()).await {
+                Ok(frame) => frame?,
+                Err(_) => {
+                    return Err(ClientError::Timeout {
+                        method: method.to_owned(),
+                        after: self.timeout,
+                    })
+                }
+            };
+            // a notification is rendered later, by whatever draws the session.
             if value.get("method").is_some() {
                 self.queued.push_back(value);
+                continue;
             }
+            let Some(other) = value.get("id").and_then(Value::as_i64) else {
+                // neither a notification nor an answer: reading it as this call's answer would
+                // hand back something else's reply.
+                continue;
+            };
+            if other == id {
+                return answer(value);
+            }
+            // somebody else's answer. kept rather than dropped, because the caller that asked
+            // for it is still entitled to it.
+            self.unmatched.insert(other, value);
         }
     }
 
@@ -122,10 +173,14 @@ impl Client {
         Ok(id)
     }
 
-    /// one raw frame from the daemon: a response or a notification.
+    /// one raw frame from the daemon: a notification or an answer.
     pub async fn next_frame(&mut self) -> Result<Value, ClientError> {
         if let Some(queued) = self.queued.pop_front() {
             return Ok(queued);
+        }
+        // an answer kept for a caller that timed out is still a frame on this connection.
+        if let Some((_id, kept)) = self.unmatched.pop_first() {
+            return Ok(kept);
         }
         self.read_frame().await
     }
@@ -141,12 +196,20 @@ impl Client {
         serde_json::from_str(&raw).map_err(|e| ClientError::Protocol(e.to_string()))
     }
 
-    /// the next notification, discarding responses that arrive out of band.
+    /// the next notification, keeping answers that arrive out of band.
     pub async fn next_notification(&mut self) -> Result<Value, ClientError> {
         loop {
-            let value = self.next_frame().await?;
+            let value = if let Some(queued) = self.queued.pop_front() {
+                queued
+            } else {
+                self.read_frame().await?
+            };
             if value.get("method").is_some() {
                 return Ok(value);
+            }
+            // a reply nobody is waiting on any more: kept, not discarded.
+            if let Some(id) = value.get("id").and_then(Value::as_i64) {
+                self.unmatched.insert(id, value);
             }
         }
     }
@@ -157,6 +220,13 @@ impl Client {
             .await?;
         serde_json::from_value(value).map_err(|e| ClientError::Protocol(e.to_string()))
     }
+}
+
+/// the value a response frame carries, or the error it named.
+fn answer(value: serde_json::Value) -> Result<Value, ClientError> {
+    let response: Response =
+        serde_json::from_value(value).map_err(|e| ClientError::Protocol(e.to_string()))?;
+    response.into_result().map_err(ClientError::from)
 }
 
 #[cfg(test)]
@@ -190,11 +260,7 @@ mod tests {
                 .expect("respond");
         });
 
-        let mut client = Client {
-            framed: Framed::new(ours, LinesCodec::new_with_max_length(MAX_LINE_LEN)),
-            next_id: 0,
-            queued: std::collections::VecDeque::new(),
-        };
+        let mut client = Client::from_stream(ours);
 
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(2),
@@ -211,6 +277,60 @@ mod tests {
             .await
             .expect("queued notification");
         assert_eq!(queued["method"], "event");
+    }
+
+    /// a daemon that stops answering must not hold the caller for ever: every method replies
+    /// promptly, so a call that waits is waiting on something that has wedged.
+    #[tokio::test]
+    async fn a_call_that_is_never_answered_gives_up() {
+        let (ours, theirs) = UnixStream::pair().expect("socketpair");
+        // hold the other end open and never answer.
+        tokio::spawn(async move {
+            let mut server = Framed::new(theirs, LinesCodec::new_with_max_length(MAX_LINE_LEN));
+            let _ = server.next().await;
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        });
+
+        let mut client =
+            Client::from_stream(ours).with_timeout(std::time::Duration::from_millis(50));
+        let error = client
+            .call("ping", serde_json::json!({}))
+            .await
+            .expect_err("an unanswered call must not hang");
+        assert!(matches!(error, ClientError::Timeout { .. }), "{error}");
+    }
+
+    /// an answer that arrives after its caller gave up is kept, not dropped: dropping it left
+    /// a caller that used `request()` with a reply it could never read.
+    #[tokio::test]
+    async fn a_late_answer_is_kept_rather_than_dropped() {
+        let (ours, theirs) = UnixStream::pair().expect("socketpair");
+        tokio::spawn(async move {
+            let mut server = Framed::new(theirs, LinesCodec::new_with_max_length(MAX_LINE_LEN));
+            let request: Value =
+                serde_json::from_str(&server.next().await.expect("frame").expect("line"))
+                    .expect("json");
+            let id = request.get("id").cloned().expect("id");
+            tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+            server
+                .send(
+                    serde_json::json!({"jsonrpc": "2.0", "id": id, "result": {"late": true}})
+                        .to_string(),
+                )
+                .await
+                .expect("respond");
+        });
+
+        let mut client =
+            Client::from_stream(ours).with_timeout(std::time::Duration::from_millis(20));
+        assert!(client.call("ping", serde_json::json!({})).await.is_err());
+
+        // the answer arrives on the next read, and is still the answer.
+        let late = tokio::time::timeout(std::time::Duration::from_secs(2), client.next_frame())
+            .await
+            .expect("the late answer is kept")
+            .expect("a frame");
+        assert_eq!(late["result"]["late"], serde_json::json!(true));
     }
 }
 
