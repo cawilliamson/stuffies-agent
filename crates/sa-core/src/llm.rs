@@ -291,6 +291,16 @@ pub trait Provider: Send + Sync {
     fn probe_efforts<'a>(&'a self, _model: &'a str) -> EffortsFuture<'a> {
         Box::pin(async { DiscoveredEfforts::default() })
     }
+
+    /// the endpoint this provider speaks to, for keying what was learned about a server.
+    ///
+    /// empty when it has no endpoint of its own, which is what a scripted provider answers.
+    /// the cache key has to come from the provider rather than the environment: the two can
+    /// disagree, and a key taken from the wrong one lets one server's levels answer for
+    /// another's.
+    fn endpoint(&self) -> String {
+        String::new()
+    }
 }
 
 /// talks to any openai-compatible chat completions endpoint, through rig's provider.
@@ -602,6 +612,10 @@ fn rig_request(request: &ChatRequest) -> Result<rig_core::completion::Completion
 }
 
 impl Provider for OpenAiProvider {
+    fn endpoint(&self) -> String {
+        self.endpoint.clone()
+    }
+
     fn probe_efforts<'a>(&'a self, model: &'a str) -> EffortsFuture<'a> {
         Box::pin(async move { self.discover_efforts(model).await })
     }

@@ -204,64 +204,40 @@ impl Store {
         Ok(out)
     }
 
-    pub fn set_session_state(&self, id: &str, state: SessionState) -> Result<(), StoreError> {
+    /// moves one column of a session's row, and names the session that is not there.
+    ///
+    /// `column` is a literal from this crate, never a caller's string, so it is interpolated
+    /// rather than bound; the value is bound.
+    fn set_field(&self, id: &str, column: &str, value: &str) -> Result<(), StoreError> {
         let conn = self.conn()?;
         let changed = conn.execute(
-            "UPDATE sessions SET state = ?2, updated_at = ?3 WHERE id = ?1",
-            params![id, state.as_str(), now_seconds()],
+            &format!("UPDATE sessions SET {column} = ?2, updated_at = ?3 WHERE id = ?1"),
+            params![id, value, now_seconds()],
         )?;
         if changed == 0 {
             return Err(StoreError::SessionNotFound(id.to_owned()));
         }
         Ok(())
+    }
+
+    pub fn set_session_state(&self, id: &str, state: SessionState) -> Result<(), StoreError> {
+        self.set_field(id, "state", state.as_str())
     }
 
     pub fn rename_session(&self, id: &str, title: &str) -> Result<(), StoreError> {
-        let conn = self.conn()?;
-        let changed = conn.execute(
-            "UPDATE sessions SET title = ?2, updated_at = ?3 WHERE id = ?1",
-            params![id, title, now_seconds()],
-        )?;
-        if changed == 0 {
-            return Err(StoreError::SessionNotFound(id.to_owned()));
-        }
-        Ok(())
+        self.set_field(id, "title", title)
     }
 
     pub fn set_session_effort(&self, id: &str, effort: &str) -> Result<(), StoreError> {
-        let conn = self.conn()?;
-        let changed = conn.execute(
-            "UPDATE sessions SET effort = ?2, updated_at = ?3 WHERE id = ?1",
-            params![id, effort, now_seconds()],
-        )?;
-        if changed == 0 {
-            return Err(StoreError::SessionNotFound(id.to_owned()));
-        }
-        Ok(())
+        self.set_field(id, "effort", effort)
     }
 
     pub fn set_session_cwd(&self, id: &str, cwd: &str) -> Result<(), StoreError> {
-        let conn = self.conn()?;
-        let changed = conn.execute(
-            "UPDATE sessions SET cwd = ?2, updated_at = ?3 WHERE id = ?1",
-            params![id, cwd, now_seconds()],
-        )?;
-        if changed == 0 {
-            return Err(StoreError::SessionNotFound(id.to_owned()));
-        }
-        Ok(())
+        self.set_field(id, "cwd", cwd)
     }
 
     pub fn set_session_model(&self, id: &str, model: &str) -> Result<(), StoreError> {
-        let conn = self.conn()?;
-        let changed = conn.execute(
-            "UPDATE sessions SET model = ?2, updated_at = ?3 WHERE id = ?1",
-            params![id, model, now_seconds()],
-        )?;
-        if changed == 0 {
-            return Err(StoreError::SessionNotFound(id.to_owned()));
-        }
-        Ok(())
+        self.set_field(id, "model", model)
     }
 
     // ---- events ------------------------------------------------------
@@ -273,6 +249,22 @@ impl Store {
         kind: &str,
         payload: &Value,
     ) -> Result<u64, StoreError> {
+        self.append_event_stored(session_id, kind, payload)
+            .map(|(seq, _)| seq)
+    }
+
+    /// the same append, handing back the payload as it was written.
+    ///
+    /// the payload version is stamped here, the one write path, so no caller can forget it:
+    /// it used to be stamped by the daemon, which left every other writer to this table
+    /// writing a payload a reader could not version. a caller that pushes the event onward
+    /// gets back exactly what the log holds, rather than what it handed in.
+    pub fn append_event_stored(
+        &self,
+        session_id: &str,
+        kind: &str,
+        payload: &Value,
+    ) -> Result<(u64, Value), StoreError> {
         let mut conn = self.conn()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
 
@@ -282,26 +274,31 @@ impl Store {
             |row| row.get(0),
         )?;
 
-        let mut stored = payload.clone();
-        spill(&tx, &mut stored)?;
+        let mut payload = payload.clone();
+        if let Value::Object(map) = &mut payload {
+            map.entry("v").or_insert(json!(PAYLOAD_VERSION));
+        }
+        // only a payload with something large in it is copied again to be spilled: the common
+        // one is stored exactly as it is handed back.
+        let stored = if needs_spill(&payload) {
+            let mut spilled = payload.clone();
+            spill(&tx, &mut spilled)?;
+            serde_json::to_string(&spilled)?
+        } else {
+            serde_json::to_string(&payload)?
+        };
 
         tx.execute(
             "INSERT INTO events (session_id, seq, kind, payload, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![
-                session_id,
-                seq,
-                kind,
-                serde_json::to_string(&stored)?,
-                now_seconds()
-            ],
+            params![session_id, seq, kind, stored, now_seconds()],
         )?;
         tx.execute(
             "UPDATE sessions SET updated_at = ?2 WHERE id = ?1",
             params![session_id, now_seconds()],
         )?;
         tx.commit()?;
-        Ok(u64::try_from(seq).unwrap_or(u64::MAX))
+        Ok((u64::try_from(seq).unwrap_or(u64::MAX), payload))
     }
 
     /// events with `seq` greater than `from_seq`, in order.
@@ -397,6 +394,11 @@ impl Store {
         session_id: &str,
         kinds: &[&str],
     ) -> Result<Option<Event>, StoreError> {
+        // no kind is no event: a query built from an empty list is `IN ()`, which sqlite
+        // refuses, so the answer is given here rather than as a syntax error.
+        if kinds.is_empty() {
+            return Ok(None);
+        }
         let conn = self.conn()?;
         let placeholders = (0..kinds.len())
             .map(|i| format!("?{}", i + 2))
@@ -570,6 +572,16 @@ fn map_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<SessionRow, S
         created_at: row.get(10)?,
         updated_at: row.get(11)?,
     }))
+}
+
+/// whether anything in this payload is large enough to move to the blob table.
+fn needs_spill(value: &Value) -> bool {
+    match value {
+        Value::String(text) => text.len() > BLOB_THRESHOLD,
+        Value::Array(items) => items.iter().any(needs_spill),
+        Value::Object(map) => map.values().any(needs_spill),
+        _ => false,
+    }
 }
 
 /// replaces oversized strings with blob references (spec 6.3).
