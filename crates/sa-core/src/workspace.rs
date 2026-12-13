@@ -397,6 +397,70 @@ pub struct WorkspaceLock {
     _lock: nix::fcntl::Flock<File>,
 }
 
+use std::io::{Error, Write as _};
+use std::os::unix::fs::PermissionsExt as _;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// distinguishes two writes in flight in one process. the pid alone is the same for both, so
+/// they assembled into one temporary file and one of the renames failed.
+static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+
+/// writes `body` to `path`, atomically, keeping the mode the file already had.
+///
+/// the temporary sits beside the target because a rename is only atomic within a filesystem,
+/// and the target's own directory is the one that is already being written to.
+///
+/// # Errors
+///
+/// Returns the io error from creating or writing the temporary, or from the rename. a failed
+/// write leaves no temporary behind to look like source.
+pub fn write(path: &Path, body: &[u8]) -> std::io::Result<()> {
+    // the mode the file already had: a rename replaces the inode, and the new one is created
+    // with the default, so the executable bit would be lost by writing at all.
+    let existing = std::fs::metadata(path).ok();
+    let mut name = path.file_name().map_or_else(
+        || std::ffi::OsString::from("out"),
+        std::ffi::OsStr::to_os_string,
+    );
+    name.push(format!(
+        ".{}.{}.tmp",
+        std::process::id(),
+        NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+    ));
+    let temp = path.with_file_name(name);
+
+    let written = (|| {
+        let mut file = std::fs::File::create(&temp)?;
+        file.write_all(body)?;
+        if let Some(meta) = &existing {
+            file.set_permissions(std::fs::Permissions::from_mode(meta.permissions().mode()))?;
+        }
+        // the bytes reach the disk before the name does, so a crash between the two leaves
+        // the old file rather than a new one that is empty.
+        file.sync_all()
+    })();
+    if let Err(err) = written {
+        let _ = std::fs::remove_file(&temp);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&temp, path) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// writes `body` to `path` and then sets its mode, for the callers whose mode comes from the
+/// thing being restored rather than from the file that happens to be there now.
+///
+/// # Errors
+///
+/// The same as [`write`], plus a failure to set the mode.
+pub fn write_with_mode(path: &Path, body: &[u8], mode: u32) -> std::io::Result<()> {
+    write(path, body)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).map_err(Error::other)
+}
+
 /// the git directory of the repository `workspace` belongs to.
 ///
 /// asked of gix rather than worked out here: a `.git` directory, a `.git` file and a linked
@@ -430,25 +494,35 @@ fn refs(store: &Path) -> RefStore {
     refs
 }
 
-/// takes the workspace lock, creating the lock directory if needed.
-pub fn lock(workspace: &Path, lock_dir: &Path) -> Result<WorkspaceLock, WorkspaceError> {
-    use nix::fcntl::{Flock, FlockArg};
+/// a stable name for what a workspace is part of: its repository's common git directory when
+/// it has one, its own path when it does not.
+///
+/// two things key on this — the lock a turn takes and the store its checkpoints go in — and
+/// they have to agree: if they did not, two sessions in one repository would serialise against
+/// different locks while writing into the same store.
+fn identity(workspace: &Path) -> String {
     use sha2::{Digest, Sha256};
 
-    // a repository is locked by its common git directory, so every worktree of it shares the
-    // lock. anywhere else is locked by its own path: two sessions in one directory must not
-    // write over each other just because that directory is not a repository.
-    let identity = git_common_dir(workspace).unwrap_or_else(|_| workspace.to_path_buf());
-    std::fs::create_dir_all(lock_dir)?;
-
+    let path = git_common_dir(workspace).unwrap_or_else(|_| workspace.to_path_buf());
     let mut hasher = Sha256::new();
-    hasher.update(identity.display().to_string().as_bytes());
+    hasher.update(path.display().to_string().as_bytes());
     let mut name = String::new();
     for byte in hasher.finalize() {
         let _ = write!(name, "{byte:02x}");
     }
+    name
+}
 
-    let file = File::create(lock_dir.join(format!("{name}.lock")))?;
+/// takes the workspace lock, creating the lock directory if needed.
+pub fn lock(workspace: &Path, lock_dir: &Path) -> Result<WorkspaceLock, WorkspaceError> {
+    use nix::fcntl::{Flock, FlockArg};
+
+    // a repository is locked by its common git directory, so every worktree of it shares the
+    // lock. anywhere else is locked by its own path: two sessions in one directory must not
+    // write over each other just because that directory is not a repository.
+    std::fs::create_dir_all(lock_dir)?;
+
+    let file = File::create(lock_dir.join(format!("{}.lock", identity(workspace))))?;
     let lock = Flock::lock(file, FlockArg::LockExclusive)
         .map_err(|(_, err)| WorkspaceError::Io(std::io::Error::from_raw_os_error(err as i32)))?;
     Ok(WorkspaceLock { _lock: lock })
@@ -481,19 +555,8 @@ const SA_EMAIL: &str = "sa@localhost";
 /// it is deliberately outside the workspace. the workspace's own `.git` is the user's, and a
 /// turn must not add a ref or an object to it (spec 6.1).
 fn checkpoint_store(workspace: &Path, root: &Path) -> PathBuf {
-    use sha2::{Digest, Sha256};
-
-    // a repository is identified by its common git directory, so every worktree of it shares
-    // one store. a directory that is not a repository has no common git directory, and its
-    // own path identifies it just as well: the store is ours.
-    let identity = git_common_dir(workspace).unwrap_or_else(|_| workspace.to_path_buf());
-    let mut hasher = Sha256::new();
-    hasher.update(identity.display().to_string().as_bytes());
-    let mut name = String::new();
-    for byte in hasher.finalize() {
-        let _ = write!(name, "{byte:02x}");
-    }
-    root.join(name)
+    // the same identity the lock uses, so a repository's store and its lock cannot diverge.
+    root.join(identity(workspace))
 }
 
 /// gix speaks in its own errors; the daemon speaks in one.
@@ -941,13 +1004,15 @@ pub fn list_checkpoints(
         let Some(tail) = name.strip_prefix("refs/sa/checkpoints/") else {
             continue;
         };
-        let Some((session_id, seq)) = tail.rsplit_once('/') else {
+        let Some((session_id, _seq)) = tail.rsplit_once('/') else {
             continue;
         };
         out.push(CheckpointEntry {
             id,
             session_id: session_id.to_owned(),
-            seq: seq.parse().unwrap_or_default(),
+            // the same reader the pruner uses: two parses of one reference name is two
+            // answers to how a seq is spelled.
+            seq: seq_of(&name).unwrap_or_default(),
             at,
         });
     }
@@ -983,11 +1048,17 @@ fn restore_tree(
                 let Some((_, blob)) = objects.read(entry.oid.to_owned())? else {
                     return Err(WorkspaceError::Git(format!("missing blob {}", entry.oid)));
                 };
-                std::fs::write(&path, blob)?;
-                if matches!(entry.mode.kind(), EntryKind::BlobExecutable) {
-                    use std::os::unix::fs::PermissionsExt as _;
-                    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
-                }
+                // the checkpoint's own mode, both ways round: a file that was executable comes
+                // back executable, and one that was not stops being executable. preserving
+                // whatever happened to be on disk did the first and never the second.
+                let mode = if matches!(entry.mode.kind(), EntryKind::BlobExecutable) {
+                    0o755
+                } else {
+                    0o644
+                };
+                // atomically, so a crash part way through a rewind leaves whole files rather
+                // than one that is neither version.
+                write_with_mode(&path, &blob, mode)?;
                 *files += 1;
             }
             EntryKind::Link => {
@@ -1347,15 +1418,62 @@ mod tests {
     }
 
     #[test]
+    fn a_write_replaces_the_file_and_keeps_its_mode() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("run.sh");
+        std::fs::write(&path, "one").expect("write");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+
+        write(&path, b"two").expect("atomic write");
+
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), "two");
+        let mode = std::fs::metadata(&path).expect("stat").permissions().mode();
+        assert_eq!(mode & 0o777, 0o755, "the executable bit survived");
+    }
+
+    #[test]
+    fn a_write_leaves_no_temporary_behind() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("file");
+        write(&path, b"body").expect("write");
+
+        let names: Vec<String> = std::fs::read_dir(dir.path())
+            .expect("read dir")
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["file"], "nothing else is left in the directory");
+    }
+
+    /// a checkpoint whose entry is not executable must come back not executable: preserving
+    /// whatever mode happened to be on disk did the first half and never the second.
+    #[test]
+    fn a_restored_mode_can_clear_an_executable_bit() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("file");
+        std::fs::write(&path, "one").expect("write");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+
+        write_with_mode(&path, b"two", 0o644).expect("write with mode");
+
+        let mode = std::fs::metadata(&path).expect("stat").permissions().mode();
+        assert_eq!(mode & 0o777, 0o644, "the exec bit is gone");
+    }
+
+    #[test]
     fn slug_matches_the_pi_contexts_scheme() {
-        assert_eq!(
-            slug(Path::new("/home/chrisaw/.dotfiles")),
-            "home-chrisaw-.dotfiles"
-        );
-        assert_eq!(
-            slug(Path::new("/home/chrisaw/Projects/treble_restlessos")),
-            "home-chrisaw-Projects-treble_restlessos"
-        );
+        // a table, because two hand-written assertions of one shape is the shape waiting to be
+        // copied a third time.
+        let cases = [
+            ("/home/chrisaw/.dotfiles", "home-chrisaw-.dotfiles"),
+            (
+                "/home/chrisaw/Projects/treble_restlessos",
+                "home-chrisaw-Projects-treble_restlessos",
+            ),
+        ];
+        for (path, expected) in cases {
+            assert_eq!(slug(Path::new(path)), expected, "{path}");
+        }
     }
 
     #[test]
