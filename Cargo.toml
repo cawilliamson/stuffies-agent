@@ -79,9 +79,11 @@ tokio-util = { version = "0.7", features = ["codec"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tui-markdown = "0.3"
+# parsed rather than sliced: a host is not the text between two slashes.
+url = "2"
 uuid = { version = "1", features = ["v4"] }
 # a real chrome fingerprint: boringssl, ja3/ja4 and http2 settings, not a bare client.
-wreq = { version = "0.16", default-features = false, features = ["brotli", "charset", "cookies", "deflate", "gzip", "json", "query", "tokio-rt", "webpki-roots", "zstd"] }
+wreq = { version = "0.16", default-features = false, features = ["brotli", "charset", "cookies", "deflate", "gzip", "json", "query", "stream", "tokio-rt", "webpki-roots", "zstd"] }
 wreq-util = { version = "0.2", default-features = false, features = ["emulation", "tokio-rt"] }
 
 [workspace.lints.rust]

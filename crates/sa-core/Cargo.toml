@@ -43,6 +43,7 @@ similar.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+url.workspace = true
 uuid.workspace = true
 wreq.workspace = true
 wreq-util.workspace = true

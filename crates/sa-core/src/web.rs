@@ -51,15 +51,80 @@ fn client() -> Result<&'static wreq::Client, ToolError> {
     Ok(CLIENT.get_or_init(|| built))
 }
 
-/// only http and https are fetched: `file:` in a tool would make the workspace rule a lie.
+/// only http and https are fetched, and only from the public internet.
+///
+/// `file:` would make the workspace rule a lie, and a private address would make this tool a
+/// way into networks the model cannot otherwise reach: the daemon's own loopback, a cloud
+/// metadata endpoint, a router's admin page. what the tool speaks for is a browser on the
+/// public web, so that is what it may reach.
 fn checked(url: &str) -> Result<&str, ToolError> {
+    check(url, local_fetch_allowed())
+}
+
+/// whether this process may reach a host on its own machine or network.
+///
+/// off unless the operator says otherwise: a model that can reach loopback can reach
+/// everything the operator never exposed. `SA_ALLOW_LOCAL_FETCH` is for a machine whose
+/// private network is the point, and for the tests that serve a page on loopback.
+///
+/// read per call rather than remembered: a cached permission is one that cannot be withdrawn,
+/// and it made the first refused fetch in a process decide the answer for every later one.
+fn local_fetch_allowed() -> bool {
+    std::env::var("SA_ALLOW_LOCAL_FETCH").is_ok_and(|value| !value.trim().is_empty())
+}
+
+/// the rule itself, with the decision passed in so it can be tested without the environment.
+fn check(url: &str, allow_local: bool) -> Result<&str, ToolError> {
     let url = url.trim();
-    if url.starts_with("https://") || url.starts_with("http://") {
-        Ok(url)
-    } else {
-        Err(ToolError::Args(format!(
+    if !url.starts_with("https://") && !url.starts_with("http://") {
+        return Err(ToolError::Args(format!(
             "{url}: only http and https are fetched"
-        )))
+        )));
+    }
+    let host = url::Url::parse(url)
+        .map_err(|err| ToolError::Args(format!("{url}: {err}")))?
+        .host_str()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    // the brackets an ipv6 literal is written in are addressing, not part of the address.
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    if !allow_local && is_local_name(bare) {
+        return Err(ToolError::Args(format!(
+            "{url}: {bare} is this machine or a network only it can reach, and web_fetch \
+             reaches the public internet"
+        )));
+    }
+    Ok(url)
+}
+
+/// whether a host names this machine or a network connected to it.
+fn is_local_name(host: &str) -> bool {
+    if host.is_empty() || host == "localhost" || host.ends_with(".localhost") {
+        return true;
+    }
+    host.parse::<std::net::IpAddr>().is_ok_and(is_local_address)
+}
+
+/// whether an address is one only this machine or its local network can reach.
+fn is_local_address(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                // carrier-grade nat is not routable from outside either.
+                || (v4.octets()[0] == 100 && (64..128).contains(&v4.octets()[1]))
+        }
+        std::net::IpAddr::V6(v6) => {
+            let head = v6.segments()[0];
+            v6.is_loopback()
+                || v6.is_unspecified()
+                // unique local (fc00::/7) and link local (fe80::/10).
+                || (head & 0xfe00) == 0xfc00
+                || (head & 0xffc0) == 0xfe80
+        }
     }
 }
 
@@ -78,12 +143,9 @@ pub async fn fetch(url: &str) -> Result<String, ToolError> {
         .and_then(|value| value.to_str().ok())
         .unwrap_or_default()
         .to_owned();
-    let body = response
-        .text()
+    let body = body_capped(response)
         .await
         .map_err(|e| ToolError::Args(format!("{url}: {e}")))?;
-    let body = cap(body);
-
     // anything that is not markup is handed over as it came: a json api or a plain text
     // file has no article to extract.
     let markdown = if content_type.contains("html") || looks_like_html(&body) {
@@ -220,6 +282,27 @@ fn cap(body: String) -> String {
     format!("{}\n[truncated]", &body[..end])
 }
 
+/// reads a body up to the cap and stops.
+///
+/// the length of a response is the server's to choose, so buffering it whole and truncating
+/// afterwards meant a page advertising a gigabyte was a gigabyte of memory before the cap was
+/// ever consulted. reading is stopped past the cap and the mark is added to what was read.
+async fn body_capped(response: wreq::Response) -> Result<String, ToolError> {
+    use futures_util::StreamExt as _;
+
+    let mut stream = response.bytes_stream();
+    let mut raw: Vec<u8> = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| ToolError::Args(e.to_string()))?;
+        raw.extend_from_slice(&chunk);
+        // one chunk past the cap is what tells `cap` that the body was longer than the cap.
+        if raw.len() > MAX_BYTES {
+            break;
+        }
+    }
+    Ok(cap(String::from_utf8_lossy(&raw).into_owned()))
+}
+
 fn looks_like_html(body: &str) -> bool {
     let head: String = body.chars().take(512).collect();
     let head = head.to_ascii_lowercase();
@@ -282,10 +365,35 @@ mod tests {
 
     #[test]
     fn only_http_urls_are_fetched() {
-        assert!(checked("https://example.com").is_ok());
-        assert!(checked("http://example.com").is_ok());
-        assert!(checked("ftp://example.com").is_err());
-        assert!(checked("file:///etc/passwd").is_err());
+        assert!(check("https://example.com", false).is_ok());
+        assert!(check("http://example.com", false).is_ok());
+        assert!(check("ftp://example.com", false).is_err());
+        assert!(check("file:///etc/passwd", false).is_err());
+    }
+
+    /// the tool speaks for a browser on the public web. a model that can reach 169.254.169.254
+    /// or the daemon's own loopback can reach things the operator never exposed.
+    #[test]
+    fn a_private_or_local_host_is_refused() {
+        for url in [
+            "http://127.0.0.1:8080/rpc",
+            "http://localhost/rpc",
+            "http://[::1]:8080/",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://10.0.0.5/",
+            "http://192.168.1.1/admin",
+            "http://172.16.0.1/",
+            "http://100.64.0.1/",
+            "http://0.0.0.0/",
+            "http://[fd00::1]/",
+            "http://thing.localhost/",
+        ] {
+            assert!(check(url, false).is_err(), "{url} must be refused");
+        }
+        // and a public address is not.
+        assert!(check("https://93.184.216.34/", false).is_ok());
+        // a machine whose private network is the point may say so.
+        assert!(check("http://127.0.0.1:8080/", true).is_ok());
     }
 
     #[test]
