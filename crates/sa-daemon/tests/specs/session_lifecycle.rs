@@ -73,7 +73,8 @@ pub(crate) fn a_turn_on_an_interrupted_session(world: &mut Spec) {
 }
 
 pub(crate) fn the_session_returns_to_active(world: &mut Spec) {
-    std::thread::sleep(std::time::Duration::from_millis(200));
+    // the state event is appended by `turn.start` itself, before the turn's task starts, so
+    // the record is there by the time the call returned.
     let states = world.of_kind(sa_proto::session::kinds::SESSION_STATE);
     assert!(
         states.iter().any(|event| event["state"] == json!("active")),

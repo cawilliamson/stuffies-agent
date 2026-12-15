@@ -60,7 +60,7 @@ pub(crate) fn no_turn_runs(world: &mut Spec) {
     );
 }
 
-pub(crate) fn a_cancelled_turn_under_a_goal(world: &mut Spec) {
+pub(crate) async fn a_cancelled_turn_under_a_goal(world: &mut Spec) {
     let id = world.ensure_session();
     world
         .ensure_manager()
@@ -75,7 +75,7 @@ pub(crate) fn a_cancelled_turn_under_a_goal(world: &mut Spec) {
         })
         .expect("start");
     manager.cancel_turn(&id).expect("cancel");
-    std::thread::sleep(std::time::Duration::from_millis(300));
+    world.wait_for_idle().await;
 }
 
 pub(crate) fn no_nudge_after_a_cancel(world: &mut Spec) {
@@ -100,7 +100,9 @@ pub(crate) async fn a_turn_without_goal_done(world: &mut Spec) {
         .expect("goal");
     world.script = vec![says("still going")];
     world.run_turn("go").await;
-    std::thread::sleep(std::time::Duration::from_millis(200));
+    // the nudge starts a turn of its own as the first settles, so the chain is only over
+    // when that one is too.
+    world.wait_for_idle().await;
 }
 
 pub(crate) fn the_nudge_is_queued(world: &mut Spec) {
@@ -114,47 +116,35 @@ pub(crate) fn the_nudge_is_queued(world: &mut Spec) {
     assert!(prompt.contains("Keep working on the goal"), "{prompt}");
 }
 
-pub(crate) fn the_first_nudge(world: &mut Spec) {
-    a_turn_without_goal_done_sync(world);
+pub(crate) async fn the_first_nudge(world: &mut Spec) {
+    a_turn_without_goal_done_sync(world).await;
 }
 
-fn a_turn_without_goal_done_sync(world: &mut Spec) {
+async fn a_turn_without_goal_done_sync(world: &mut Spec) {
     let id = world.ensure_session();
     world
         .ensure_manager()
         .set_goal(&id, "ship the thing", 5)
         .expect("goal");
     world.script = vec![says("still going")];
-    futures_block(world, "go");
+    futures_block(world, "go").await;
 }
 
-/// runs a turn to its end without an async step body, for the scenarios that only need the
-/// nudge text.
-fn futures_block(world: &mut Spec, prompt: &str) {
+/// runs a turn to its end, for the scenarios that only need the nudge text.
+///
+/// the poll this replaced slept on the calling thread, which is the thread the runtime runs
+/// the turn on: the scenario was blocking the work it was waiting for.
+async fn futures_block(world: &mut Spec, prompt: &str) {
     let id = world.session.clone().expect("a session");
     let manager = world.ensure_manager();
     world.feed_script();
-    let before = manager.store().last_seq(&id).unwrap_or_default();
     manager
         .start_turn(&sa_core::manager::NewTurn {
             detach: true,
             ..sa_core::manager::NewTurn::new(&id, prompt)
         })
         .expect("start");
-    for _ in 0..300 {
-        let (events, _) = manager
-            .store()
-            .events_since(&id, before, 1_000)
-            .expect("events");
-        if events
-            .iter()
-            .any(|event| sa_proto::session::kinds::TURN_TERMINAL.contains(&event.kind.as_str()))
-        {
-            std::thread::sleep(std::time::Duration::from_millis(100));
-            return;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    world.wait_for_idle().await;
 }
 
 pub(crate) fn the_first_nudge_has_no_count(world: &mut Spec) {
@@ -166,14 +156,17 @@ pub(crate) fn the_first_nudge_has_no_count(world: &mut Spec) {
     assert!(!prompt.contains("Nudge 1 of"), "{prompt}");
 }
 
-pub(crate) fn a_second_nudge(world: &mut Spec) {
+pub(crate) async fn a_second_nudge(world: &mut Spec) {
     let id = world.ensure_session();
     world
         .ensure_manager()
         .set_goal(&id, "ship the thing", 5)
         .expect("goal");
     world.script = vec![says("a"), says("b"), says("c")];
-    futures_block(world, "go");
+    futures_block(world, "go").await;
+    // the nudge is what this scenario is about, so that is what it waits for rather than for
+    // a quiet session, which is a moment that exists between one turn and the next.
+    world.wait_for_prompt("Nudge 2 of").await;
 }
 
 pub(crate) fn the_second_nudge_has_a_count(world: &mut Spec) {
@@ -189,14 +182,15 @@ pub(crate) fn the_second_nudge_has_a_count(world: &mut Spec) {
     );
 }
 
-pub(crate) fn the_last_nudges(world: &mut Spec) {
+pub(crate) async fn the_last_nudges(world: &mut Spec) {
     let id = world.ensure_session();
     world
         .ensure_manager()
         .set_goal(&id, "ship the thing", 2)
         .expect("goal");
     world.script = vec![says("a"), says("b"), says("c")];
-    futures_block(world, "go");
+    futures_block(world, "go").await;
+    world.wait_for_prompt("one of the last").await;
 }
 
 pub(crate) fn the_nudge_warns(world: &mut Spec) {
@@ -209,15 +203,18 @@ pub(crate) fn the_nudge_warns(world: &mut Spec) {
     assert!(prompt.contains("one of the last"), "{prompt}");
 }
 
-pub(crate) fn the_cap_is_reached(world: &mut Spec) {
+pub(crate) async fn the_cap_is_reached(world: &mut Spec) {
     let id = world.ensure_session();
     world
         .ensure_manager()
         .set_goal(&id, "ship the thing", 1)
         .expect("goal");
     world.script = vec![says("a"), says("b")];
-    futures_block(world, "go");
-    futures_block(world, "again");
+    futures_block(world, "go").await;
+    futures_block(world, "again").await;
+    world
+        .wait_for_event(sa_proto::session::kinds::GOAL_STOPPED)
+        .await;
 }
 
 pub(crate) fn the_goal_is_exhausted(world: &mut Spec) {
@@ -398,7 +395,7 @@ async fn a_goal_does_not_start_work() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cancelled_turn_spends_no_nudge() {
     let mut world = crate::world::Spec::default();
-    crate::goal_mode::a_cancelled_turn_under_a_goal(&mut world);
+    crate::goal_mode::a_cancelled_turn_under_a_goal(&mut world).await;
     crate::goal_mode::no_nudge_after_a_cancel(&mut world);
 }
 
@@ -424,7 +421,7 @@ async fn a_completed_turn_earns_a_nudge() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_first_nudge_is_plain() {
     let mut world = crate::world::Spec::default();
-    crate::goal_mode::the_first_nudge(&mut world);
+    crate::goal_mode::the_first_nudge(&mut world).await;
     crate::goal_mode::the_first_nudge_has_no_count(&mut world);
 }
 
@@ -438,7 +435,7 @@ async fn the_first_nudge_is_plain() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_repeated_approach_is_called_out() {
     let mut world = crate::world::Spec::default();
-    crate::goal_mode::a_second_nudge(&mut world);
+    crate::goal_mode::a_second_nudge(&mut world).await;
     crate::goal_mode::the_second_nudge_has_a_count(&mut world);
 }
 
@@ -452,7 +449,7 @@ async fn a_repeated_approach_is_called_out() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_end_is_signposted() {
     let mut world = crate::world::Spec::default();
-    crate::goal_mode::the_last_nudges(&mut world);
+    crate::goal_mode::the_last_nudges(&mut world).await;
     crate::goal_mode::the_nudge_warns(&mut world);
 }
 
@@ -464,7 +461,7 @@ async fn the_end_is_signposted() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_exhausted_loop_stops_rather_than_circling() {
     let mut world = crate::world::Spec::default();
-    crate::goal_mode::the_cap_is_reached(&mut world);
+    crate::goal_mode::the_cap_is_reached(&mut world).await;
     crate::goal_mode::the_goal_is_exhausted(&mut world);
 }
 

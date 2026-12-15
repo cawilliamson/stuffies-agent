@@ -143,7 +143,7 @@ pub(crate) fn reasoning_is_separate(world: &mut Spec) {
     );
 }
 
-pub(crate) fn escape_during_a_turn(world: &mut Spec) {
+pub(crate) async fn escape_during_a_turn(world: &mut Spec) {
     let id = world.ensure_session();
     world.script = Vec::new();
     let manager = world.ensure_manager();
@@ -154,7 +154,7 @@ pub(crate) fn escape_during_a_turn(world: &mut Spec) {
         })
         .expect("start");
     manager.cancel_turn(&id).expect("cancel");
-    std::thread::sleep(std::time::Duration::from_millis(200));
+    world.wait_for_idle().await;
 }
 
 pub(crate) fn the_turn_is_cancelled(world: &mut Spec) {
@@ -163,7 +163,7 @@ pub(crate) fn the_turn_is_cancelled(world: &mut Spec) {
         .is_empty());
 }
 
-pub(crate) fn quit_is_pressed(world: &mut Spec) {
+pub(crate) async fn quit_is_pressed(world: &mut Spec) {
     let id = world.ensure_session();
     world.script = vec![crate::world::says("done")];
     world
@@ -173,7 +173,7 @@ pub(crate) fn quit_is_pressed(world: &mut Spec) {
             ..sa_core::manager::NewTurn::new(&id, "go")
         })
         .expect("start");
-    std::thread::sleep(std::time::Duration::from_millis(200));
+    world.wait_for_idle().await;
 }
 
 pub(crate) fn the_detached_turn_continues(world: &mut Spec) {
@@ -207,7 +207,7 @@ pub(crate) fn the_text_is_in_the_composer(world: &mut Spec) {
     assert!(queue.steering.is_empty(), "the message was not taken back");
 }
 
-pub(crate) fn messages_are_queued(world: &mut Spec) {
+pub(crate) async fn messages_are_queued(world: &mut Spec) {
     let id = world.ensure_session();
     world.script = Vec::new();
     let manager = world.ensure_manager();
@@ -219,7 +219,7 @@ pub(crate) fn messages_are_queued(world: &mut Spec) {
         .expect("start");
     manager.steer(&id, "one").expect("steer");
     manager.follow_up(&id, "two").expect("follow");
-    std::thread::sleep(std::time::Duration::from_millis(150));
+    world.wait_for_idle().await;
 }
 
 pub(crate) fn the_count_is_reported(world: &mut Spec) {
@@ -502,7 +502,7 @@ async fn reasoning_is_dimmed() {
 #[tokio::test(flavor = "multi_thread")]
 async fn escape_stops_the_turn_not_the_client() {
     let mut world = crate::world::Spec::default();
-    crate::terminal_front_end::escape_during_a_turn(&mut world);
+    crate::terminal_front_end::escape_during_a_turn(&mut world).await;
     crate::terminal_front_end::the_turn_is_cancelled(&mut world);
 }
 
@@ -514,7 +514,7 @@ async fn escape_stops_the_turn_not_the_client() {
 #[tokio::test(flavor = "multi_thread")]
 async fn quitting_does_not_stop_the_daemon() {
     let mut world = crate::world::Spec::default();
-    crate::terminal_front_end::quit_is_pressed(&mut world);
+    crate::terminal_front_end::quit_is_pressed(&mut world).await;
     crate::terminal_front_end::the_detached_turn_continues(&mut world);
 }
 
@@ -540,7 +540,7 @@ async fn a_queued_message_can_be_edited() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_pending_count_is_visible() {
     let mut world = crate::world::Spec::default();
-    crate::terminal_front_end::messages_are_queued(&mut world);
+    crate::terminal_front_end::messages_are_queued(&mut world).await;
     crate::terminal_front_end::the_count_is_reported(&mut world);
 }
 

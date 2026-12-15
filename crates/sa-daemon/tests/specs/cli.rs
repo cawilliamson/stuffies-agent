@@ -78,7 +78,7 @@ pub(crate) async fn the_turn_fails(world: &mut Spec) {
             ..sa_core::manager::NewTurn::new(&id, "go")
         })
         .expect("start");
-    world.wait_for_turn().await;
+    world.wait_for_idle().await;
 }
 
 pub(crate) fn the_cause_is_printed(world: &mut Spec) {

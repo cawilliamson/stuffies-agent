@@ -368,12 +368,14 @@ pub(crate) fn the_oldest_is_gone(world: &mut Spec) {
     assert!(kept <= 10, "the prune kept {kept} checkpoints");
 }
 
-pub(crate) fn an_expired_checkpoint(world: &mut Spec) {
+pub(crate) async fn an_expired_checkpoint(world: &mut Spec) {
     repository(world);
     let root = world.root();
     let store = world.store_root();
     sa_core::workspace::checkpoint(&root, &store, "s1", 1).expect("checkpoint");
-    std::thread::sleep(std::time::Duration::from_secs(1));
+    // a real delay — the checkpoint has to age past the clock's second — but an awaited one,
+    // so it yields the runtime instead of blocking the thread the turn would run on.
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     let removed = sa_core::workspace::expire_checkpoints(&store, std::time::Duration::from_secs(0));
     world.rendered = Some(removed.to_string());
 }
@@ -721,7 +723,7 @@ async fn old_checkpoints_are_pruned_by_count() {
 #[tokio::test(flavor = "multi_thread")]
 async fn old_checkpoints_are_pruned_by_age() {
     let mut world = crate::world::Spec::default();
-    crate::workspace::an_expired_checkpoint(&mut world);
+    crate::workspace::an_expired_checkpoint(&mut world).await;
     crate::workspace::the_expired_checkpoint_is_removed(&mut world);
 }
 

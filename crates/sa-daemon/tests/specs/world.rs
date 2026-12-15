@@ -296,56 +296,97 @@ impl Spec {
         let id = self.ensure_session();
         let manager = self.ensure_manager();
         self.feed_script();
-        let before = manager.store().last_seq(&id).unwrap_or_default();
         manager
             .start_turn(&NewTurn {
                 detach: true,
                 ..NewTurn::new(&id, prompt)
             })
             .expect("start");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        self.wait_for_idle().await;
+    }
+
+    /// how long a scenario waits for the background before calling that a hang.
+    ///
+    /// a poll with a deadline, not a sleep: the difference is the whole point. a fixed sleep
+    /// passed on an idle machine and failed in a full parallel run, and it blocked the
+    /// runtime it was waiting on.
+    const SETTLE: std::time::Duration = std::time::Duration::from_secs(10);
+
+    /// waits until the session has no turn in flight and its newest turn event is terminal.
+    ///
+    /// both halves are needed. a turn runs in the background, and a queued message starts the
+    /// next one as the last settles, so the slot can be busy again the instant the previous
+    /// turn finished: `turn_status` alone reads as settled in that gap.
+    pub async fn wait_for_idle(&mut self) {
+        let id = self.ensure_session();
+        let manager = self.ensure_manager();
+        let deadline = std::time::Instant::now() + Self::SETTLE;
         loop {
-            let (events, _) = manager
-                .store()
-                .events_since(&id, before, 1_000)
-                .expect("events");
-            if events
-                .iter()
-                .any(|event| sa_proto::session::kinds::TURN_TERMINAL.contains(&event.kind.as_str()))
-            {
-                break;
+            let running = manager.turn_status(&id).state == "running";
+            if !running && turn_is_terminal(&manager, &id) {
+                return;
             }
             assert!(
                 std::time::Instant::now() < deadline,
-                "the turn never finished"
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        // the terminal event is appended before the manager releases the turn's slot, so a
-        // scenario that starts its next turn immediately would be refused as busy. wait for
-        // the slot too, which is what a caller polling the log would not have to know about.
-        while manager.turn_status(&id).state == "running" {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the turn's slot was never released"
+                "the session never went idle"
             );
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
     }
 
-    /// waits for the session's turn to settle.
+    /// waits until a turn has started with a prompt containing `needle`.
     ///
-    /// a turn runs in the background, so a scenario that looked at the log straight after
-    /// starting one was racing it: the fixed sleeps that stood in for this passed on a quiet
-    /// machine and failed in a full parallel run.
-    pub async fn wait_for_turn(&mut self) {
+    /// the observable a chained turn offers is its own prompt. the manager releases the turn's
+    /// slot and takes the next one in two steps, so "nothing is running" is a moment that
+    /// genuinely exists between them and says nothing about whether the chain has finished.
+    pub async fn wait_for_prompt(&mut self, needle: &str) {
         let id = self.ensure_session();
         let manager = self.ensure_manager();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while manager.turn_status(&id).state == "running" {
+        let deadline = std::time::Instant::now() + Self::SETTLE;
+        loop {
+            let seen = manager
+                .store()
+                .events_since(&id, 0, 10_000)
+                .expect("events")
+                .0
+                .iter()
+                .any(|event| {
+                    event.kind == sa_proto::session::kinds::TURN_STARTED
+                        && event
+                            .payload
+                            .get("prompt")
+                            .and_then(serde_json::Value::as_str)
+                            .is_some_and(|prompt| prompt.contains(needle))
+                });
+            if seen {
+                return;
+            }
             assert!(
                 std::time::Instant::now() < deadline,
-                "the turn never settled"
+                "no turn started with {needle:?}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
+
+    /// waits until an event of `kind` is in the log, for a step that has to act mid-turn.
+    ///
+    /// "the turn is running" is not observable on its own: the slot is taken before the task
+    /// starts. an event the turn produced is.
+    pub async fn wait_for_event(&mut self, kind: &str) {
+        let id = self.ensure_session();
+        let manager = self.ensure_manager();
+        let deadline = std::time::Instant::now() + Self::SETTLE;
+        while manager
+            .store()
+            .last_event_of_kind(&id, &[kind])
+            .ok()
+            .flatten()
+            .is_none()
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no {kind} was ever recorded"
             );
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
@@ -458,6 +499,22 @@ pub async fn serve(body: Vec<u8>) -> String {
         }
     });
     format!("http://{addr}/")
+}
+
+/// whether the newest turn event in the session's log is a terminal one.
+///
+/// the log is the record of what happened; the manager's slot is the record of what is
+/// running now. settling needs both, because they change at different moments.
+fn turn_is_terminal(manager: &Manager, id: &str) -> bool {
+    let mut kinds = vec![sa_proto::session::kinds::TURN_STARTED];
+    kinds.extend_from_slice(sa_proto::session::kinds::TURN_TERMINAL);
+    manager
+        .store()
+        .last_event_of_kind(id, &kinds)
+        .ok()
+        .flatten()
+        // no turn at all is a session with nothing in flight, which is idle.
+        .is_none_or(|event| event.kind != sa_proto::session::kinds::TURN_STARTED)
 }
 
 /// a scripted stream that answers with one sentence and stops.

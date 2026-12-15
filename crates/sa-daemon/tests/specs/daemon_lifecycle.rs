@@ -151,7 +151,7 @@ pub(crate) fn a_turn_after_recovery(world: &mut Spec) {
     world.set_state(sa_proto::session::SessionState::Interrupted);
     world.script = vec![crate::world::says("carried on")];
     world.rpc("turn.start", json!({"session_id": id, "prompt": "go"}));
-    std::thread::sleep(std::time::Duration::from_millis(200));
+    // the state event comes from the call, not from the turn.
 }
 
 pub(crate) fn the_state_moves_back(world: &mut Spec) {
@@ -209,7 +209,7 @@ pub(crate) async fn the_detached_turn_completes(world: &mut Spec) {
     panic!("the detached turn never finished");
 }
 
-pub(crate) fn a_client_disconnects(world: &mut Spec) {
+pub(crate) async fn a_client_disconnects(world: &mut Spec) {
     let id = world.ensure_session();
     world.script = vec![crate::world::says("done")];
     world
@@ -219,7 +219,7 @@ pub(crate) fn a_client_disconnects(world: &mut Spec) {
             ..sa_core::manager::NewTurn::new(&id, "go")
         })
         .expect("start");
-    std::thread::sleep(std::time::Duration::from_millis(200));
+    world.wait_for_idle().await;
 }
 
 pub(crate) fn the_turn_continues(world: &mut Spec) {
@@ -420,7 +420,7 @@ async fn a_detached_turn_finishes_with_nobody_watching() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_closed_connection_leaves_the_session_alone() {
     let mut world = crate::world::Spec::default();
-    crate::daemon_lifecycle::a_client_disconnects(&mut world);
+    crate::daemon_lifecycle::a_client_disconnects(&mut world).await;
     crate::daemon_lifecycle::the_turn_continues(&mut world);
 }
 
