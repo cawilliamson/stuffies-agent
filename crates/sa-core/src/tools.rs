@@ -69,6 +69,13 @@ pub struct ToolRegistry {
     mcp: Option<std::sync::Arc<crate::mcp::Hub>>,
     /// the language servers this daemon started, if any. they answer about the code.
     lsp: Option<std::sync::Arc<crate::lsp::Hub>>,
+    /// the tool list, built on first use.
+    ///
+    /// every tool call checks itself against this list and every round-trip sends it, and
+    /// rebuilding eleven schemas — each with a `format!` description and a `json!` parameter
+    /// block — for a value that cannot change after construction was the waste. the mcp hub is
+    /// fixed by the time a registry is built, so the first answer is the answer.
+    specs: std::sync::OnceLock<Vec<ToolSpec>>,
 }
 
 impl ToolRegistry {
@@ -79,6 +86,7 @@ impl ToolRegistry {
             command_timeout: std::time::Duration::from_secs(COMMAND_TIMEOUT_SECS),
             mcp: None,
             lsp: None,
+            specs: std::sync::OnceLock::new(),
         }
     }
 
@@ -95,6 +103,7 @@ impl ToolRegistry {
             command_timeout: std::time::Duration::from_secs(COMMAND_TIMEOUT_SECS),
             mcp: Some(mcp),
             lsp: Some(lsp),
+            specs: std::sync::OnceLock::new(),
         }
     }
 
@@ -805,9 +814,12 @@ impl ToolRegistry {
     }
 }
 
-impl ToolExecutor for ToolRegistry {
-    fn specs(&self) -> Vec<ToolSpec> {
-        let mut tools = vec![
+/// the tools a registry offers, rendered from its parts.
+///
+/// a free function because the list depends on the mcp hub rather than on the registry, which
+/// leaves the cache as the only state involved.
+fn build_specs(mcp: Option<&crate::mcp::Hub>) -> Vec<ToolSpec> {
+    let mut tools = vec![
             spec(
                 "bash",
                 &format!(
@@ -919,11 +931,18 @@ impl ToolExecutor for ToolRegistry {
                 json!({"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}, "required": ["path", "content"]}),
             ),
         ];
-        // every connected server's tools, named so they cannot shadow a built-in.
-        if let Some(hub) = &self.mcp {
-            tools.extend(hub.specs());
-        }
-        tools
+    // every connected server's tools, named so they cannot shadow a built-in.
+    if let Some(hub) = mcp {
+        tools.extend(hub.specs());
+    }
+    tools
+}
+
+impl ToolExecutor for ToolRegistry {
+    fn specs(&self) -> Vec<ToolSpec> {
+        self.specs
+            .get_or_init(|| build_specs(self.mcp.as_deref()))
+            .clone()
     }
 
     fn execute(&self, call: ToolCall) -> BoxFuture<'_, Result<ToolOutcome, String>> {
