@@ -1,4 +1,4 @@
-//! the MCP servers whose tools join the built-ins (spec 12).
+//! the MCP servers whose tools join the built-ins.
 
 use sa_core::agent::ToolExecutor as _;
 use serde_json::json;

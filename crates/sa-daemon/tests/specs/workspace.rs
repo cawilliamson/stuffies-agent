@@ -1,4 +1,4 @@
-//! the workspace is the user's: nothing of ours is written into it (spec 8).
+//! the workspace is the user's: nothing of ours is written into it.
 
 use serde_json::json;
 

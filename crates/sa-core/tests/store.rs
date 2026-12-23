@@ -1,4 +1,4 @@
-//! behaviour tests for the event log (spec 14, v1.0 task 2).
+//! behaviour tests for the event log.
 #![allow(clippy::expect_used, clippy::panic)]
 
 use sa_core::store::{NewSession, Store, BLOB_THRESHOLD};
@@ -283,7 +283,7 @@ fn concurrent_appends_never_collide_on_seq() {
 
 #[test]
 fn a_replay_window_stops_at_the_seq_it_was_given() {
-    // spec 3.2: events.replay takes a to_seq, so a caller can read a bounded range rather
+    // events.replay takes a to_seq, so a caller can read a bounded range rather
     // than everything after a cursor.
     let store = Store::open_in_memory().expect("store");
     session(&store, "s1");

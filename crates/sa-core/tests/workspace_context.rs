@@ -1,4 +1,4 @@
-//! pi-contexts parity: read from several roots, never write (spec 6.1).
+//! pi-contexts parity: read from several roots, never write.
 #![allow(clippy::expect_used, clippy::panic)]
 
 use std::path::PathBuf;

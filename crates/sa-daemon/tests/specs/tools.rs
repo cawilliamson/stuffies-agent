@@ -1,4 +1,4 @@
-//! the built-in tools: what each does and the bounds every one of them keeps (spec 9).
+//! the built-in tools: what each does and the bounds every one of them keeps.
 
 use std::fmt::Write as _;
 

@@ -1,4 +1,4 @@
-//! the constraints the build itself enforces (spec 2).
+//! the constraints the build itself enforces.
 
 use crate::world::Spec;
 

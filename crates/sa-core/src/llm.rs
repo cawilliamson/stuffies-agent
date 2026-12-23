@@ -1,4 +1,4 @@
-//! openai-compatible model client (spec 10.2).
+//! openai-compatible model client.
 //!
 //! one `Provider` implementation on the wire, behind a trait so the agent loop can be driven
 //! by a scripted provider in tests without touching the network.

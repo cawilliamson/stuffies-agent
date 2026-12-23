@@ -1,6 +1,6 @@
 //! sessions, event log, llm client, tools, policy.
 //!
-//! must not depend on a terminal crate and must never write to stdout (spec 2.2).
+//! must not depend on a terminal crate and must never write to stdout.
 
 /// the message model the transcript is built in, re-exported so nothing has to depend on
 /// rig directly to read one.

@@ -142,7 +142,7 @@ async fn ping(standalone: bool) -> Result<(), String> {
 }
 
 /// dumb byte relay between the daemon socket and stdio. no protocol awareness: the daemon
-/// sees the proxy's own uid, which is the point (spec 4.2).
+/// sees the proxy's own uid, which is the point.
 async fn proxy_stdio(standalone: bool) -> Result<(), String> {
     let stream = commands::stream(standalone).await?;
 

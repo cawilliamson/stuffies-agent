@@ -1,4 +1,4 @@
-//! tool execution against a real filesystem (spec 9).
+//! tool execution against a real filesystem.
 #![allow(clippy::expect_used, clippy::panic)]
 
 use std::path::PathBuf;

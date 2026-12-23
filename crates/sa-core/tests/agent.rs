@@ -1,4 +1,4 @@
-//! the turn loop must speak the openai tool-calling protocol (spec 10.2).
+//! the turn loop must speak the openai tool-calling protocol.
 #![allow(clippy::expect_used, clippy::panic)]
 
 use std::sync::{Arc, Mutex};
@@ -333,7 +333,7 @@ async fn the_system_prompt_names_the_tools_the_rules_and_the_workspace() {
 }
 
 /// a tool result larger than the cap is cut on a char boundary, marked, and recorded in
-/// the event, so one flooding command cannot consume the context (spec 9).
+/// the event, so one flooding command cannot consume the context.
 #[tokio::test]
 async fn a_flooding_tool_result_is_capped_and_marked() {
     struct Flood;

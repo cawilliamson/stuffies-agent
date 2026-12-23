@@ -1,4 +1,4 @@
-//! the wire: framing, codes and what a frame does (spec 3).
+//! the wire: framing, codes and what a frame does.
 
 use serde_json::json;
 

@@ -1,4 +1,4 @@
-//! a turn: what starts it, what bounds it, and what it records (spec 5).
+//! a turn: what starts it, what bounds it, and what it records.
 
 use serde_json::json;
 

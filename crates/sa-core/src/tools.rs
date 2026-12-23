@@ -1,7 +1,9 @@
-//! tool execution (spec 9).
+//! tool execution.
 //!
 //! tools run without asking. the only guard is that a path must resolve inside the
-//! workspace.
+//! workspace. there is no permission system: no autonomy levels, no allowlist, no policy file,
+//! no approval prompts. the earlier design had all three and each was removed because it was a
+//! second place to state what the checkpoint already protects.
 
 use std::fmt::Write as _;
 use std::path::{Component, Path, PathBuf};
@@ -18,7 +20,7 @@ use crate::llm::{ToolCall, ToolSpec};
 /// tool output above this is capped, with `truncated: true` recorded in the event.
 pub const MAX_TOOL_OUTPUT: usize = 256 * 1024;
 
-/// default command timeout (spec 9).
+/// default command timeout.
 pub const COMMAND_TIMEOUT_SECS: u64 = 600;
 
 /// how many lines a read returns when the caller does not say.

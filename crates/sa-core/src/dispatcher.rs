@@ -1,7 +1,8 @@
-//! the single implementation of every protocol method (spec 2.3).
+//! the single implementation of every protocol method.
 //!
 //! transports are carriers around this type. adding a transport must not add a code path
-//! here, and adding a method must not require touching a transport.
+//! here, and adding a method must not require touching a transport. that is what keeps a unix
+//! socket, a stdio proxy, an in-process pair and an HTTP carrier from drifting apart.
 
 use std::sync::Arc;
 use std::time::Instant;

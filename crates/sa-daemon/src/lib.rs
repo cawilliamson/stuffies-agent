@@ -43,7 +43,7 @@ impl Config {
     pub fn from_env() -> Self {
         let runtime_dir = socket::default_runtime_dir();
         // never a relative path: an unset XDG_STATE_HOME must not drop `.sa/` into the
-        // daemon's cwd, which is usually a workspace (spec 6.1).
+        // daemon's cwd, which is usually a workspace.
         let state_dir = state_dir();
         let socket_path = std::env::var_os("SA_SOCKET")
             .map_or_else(|| runtime_dir.join(socket::SOCKET_FILE), PathBuf::from);
@@ -85,7 +85,7 @@ impl Config {
 /// the daemon's state directory: the session store, the effort cache and the client log.
 ///
 /// never a relative path: an unset `XDG_STATE_HOME` must not drop state into whatever
-/// directory the process was started in, which is usually a workspace (spec 6.1).
+/// directory the process was started in, which is usually a workspace.
 /// `SA_STATE_DIR` overrides it, which is what lets a second daemon run beside the first.
 #[must_use]
 pub fn state_dir() -> PathBuf {
@@ -100,7 +100,7 @@ pub fn state_dir() -> PathBuf {
     )
 }
 
-/// stable local identifier, never a hostname or address (spec 5.3).
+/// stable local identifier, never a hostname or address.
 #[must_use]
 pub fn host_fingerprint(state_dir: &Path) -> String {
     use sha2::{Digest, Sha256};
@@ -383,7 +383,7 @@ async fn host(
 /// nothing is bound: no socket file, no port, no listener. a daemon already running on this
 /// machine is never contacted and never disturbed, and because the store is in memory the
 /// run leaves no session behind. this is a way to exercise one build end to end, not a
-/// second daemon (spec 4.4).
+/// second daemon.
 pub async fn standalone(
     cfg: Config,
     provider: Arc<dyn Provider>,

@@ -1,4 +1,10 @@
-//! sqlite event log, the sole source of truth for live sessions (spec 6.1).
+//! sqlite event log, the sole source of truth for live sessions.
+//!
+//! sqlite at rest and a bundle in transit. a daemon with several sessions writing concurrently
+//! needs atomic commit and crash safety: an append-only text file needs hand-rolled locking and
+//! torn-tail repair, and a `kill -9` mid-tool-call must not require a repair pass. the bundle
+//! is the transit format and is written atomically, so there is exactly one write path for each
+//! and neither is a second live store.
 //!
 //! ponytail: one connection behind a mutex. every call is a local write measured in
 //! microseconds, and turns are sequential per session. if contention ever shows up, move to
@@ -13,7 +19,7 @@ use sa_proto::session::{Event, SessionState, SessionSummary};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-/// payload fields larger than this are spilled to the blob table (spec 6.3).
+/// payload fields larger than this are spilled to the blob table.
 pub const BLOB_THRESHOLD: usize = 64 * 1024;
 
 const SCHEMA_VERSION: i64 = 3;
@@ -360,7 +366,7 @@ impl Store {
         self.events_between(session_id, from_seq, None, limit)
     }
 
-    /// the same, bounded above by `to_seq` when the caller asked for a window (spec 3.2).
+    /// the same, bounded above by `to_seq` when the caller asked for a window.
     pub fn events_between(
         &self,
         session_id: &str,
@@ -534,7 +540,7 @@ impl Store {
         Ok(pending)
     }
 
-    /// sessions whose last turn event is a start, not a terminal (spec 5.6). the state a
+    /// sessions whose last turn event is a start, not a terminal. the state a
     /// session is in says nothing about whether a turn of it is still open: a daemon that
     /// died mid-turn leaves one behind whatever state the session was last set to, and a
     /// sweep that only looked at active sessions would never clean it up. the one exception
@@ -636,7 +642,7 @@ fn needs_spill(value: &Value) -> bool {
     }
 }
 
-/// replaces oversized strings with blob references (spec 6.3).
+/// replaces oversized strings with blob references.
 fn spill(conn: &Connection, value: &mut Value) -> Result<(), StoreError> {
     match value {
         Value::String(text) if text.len() > BLOB_THRESHOLD => {

@@ -1,4 +1,4 @@
-//! unix socket binding, permissions and liveness (spec 4.1).
+//! unix socket binding, permissions and liveness.
 
 use std::io;
 use std::os::unix::fs::PermissionsExt;
@@ -26,7 +26,7 @@ pub fn default_socket_path() -> PathBuf {
     default_runtime_dir().join(SOCKET_FILE)
 }
 
-/// creates the runtime directory at mode 0700 (spec 4.1).
+/// creates the runtime directory at mode 0700.
 pub fn prepare_runtime_dir(dir: &Path) -> io::Result<()> {
     std::fs::create_dir_all(dir)?;
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))

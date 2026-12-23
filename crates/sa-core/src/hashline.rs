@@ -1,4 +1,4 @@
-//! hashline editing: addressing a line by a hash of its own content (spec 9).
+//! hashline editing: addressing a line by a hash of its own content.
 //!
 //! a model that edits by line number edits a line it has not seen the moment anything above
 //! it shifts, and a model that edits by quoting text gets the quoting slightly wrong. a hash

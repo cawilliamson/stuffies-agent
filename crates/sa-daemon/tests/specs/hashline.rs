@@ -1,4 +1,4 @@
-//! addressing a line by the hash of its own text (spec 7).
+//! addressing a line by the hash of its own text.
 
 use serde_json::json;
 

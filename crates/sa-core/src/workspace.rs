@@ -1,4 +1,23 @@
-//! workspace locking and the unattended checkpoint (spec 7.4, 8.4).
+//! workspace locking and the unattended checkpoint.
+//!
+//! the checkpoint is the one guard a turn has: the user's defence against a bad turn is that
+//! their directory is exactly as they left it, plus the edits they wanted. a turn leaves no
+//! trace in the directory it works on — everything the agent writes for its own bookkeeping
+//! lives under `$XDG_STATE_HOME/stuffies-agent` and `$XDG_RUNTIME_DIR`.
+//!
+//! why a shadow store and not the workspace's `.git`: a ref and its objects there are a trace
+//! in the user's repository — they survive pruning until a `git gc`, grow the object store on
+//! every detached turn, and make `git fsck` and `git log --all` say things about `sa`. a
+//! shadow store is one directory, removed with `rm -rf`.
+//!
+//! why not `git stash`: `push` cleans the worktree, which is the opposite of what a checkpoint
+//! wants, and mutates a shared list; `create` avoids the list but silently ignores untracked
+//! files, which is exactly what an agent writes. a commit over a tree built from the worktree
+//! captures tracked and untracked files, changes nothing in place, and is removed by deleting
+//! a ref.
+//!
+//! retention: ten per session, pruned automatically, and anything older than seven days
+//! deleted with its objects. a checkpoint nothing will restore is a leak.
 
 use std::fmt::Write as _;
 use std::fs::File;
@@ -23,7 +42,7 @@ const HASH: HashKind = HashKind::Sha1;
 const REF_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// the config root. everything sa reads about a workspace lives here, never in the
-/// workspace itself (see spec 6.1).
+/// workspace itself.
 #[must_use]
 pub fn config_dir() -> PathBuf {
     directories::BaseDirs::new()
@@ -352,7 +371,7 @@ pub fn skills_in(roots: &[PathBuf]) -> Vec<SkillRef> {
 /// persona and project context for a workspace, assembled for the system prompt.
 ///
 /// read only: files are read from the config dir, the workspace and the daemon's own
-/// directory, and never created or modified (spec 6.1).
+/// directory, and never created or modified.
 #[must_use]
 pub fn context(workspace: &Path, cwd: Option<&Path>) -> Option<String> {
     let mut parts: Vec<String> = context_files(workspace, cwd)
@@ -545,7 +564,7 @@ pub fn lock(workspace: &Path, lock_dir: &Path) -> Result<WorkspaceLock, Workspac
 }
 
 /// a checkpoint commit built against a temporary index, so neither the worktree nor the real
-/// index is touched (spec 8.4).
+/// index is touched.
 pub struct Checkpoint {
     /// the commit's own id: what a user types to rewind to it.
     pub commit: String,
@@ -560,7 +579,7 @@ pub struct Checkpoint {
 }
 
 /// how long a checkpoint is kept after the turn that made it. past this it is deleted, and
-/// the objects behind it are pruned with it (spec 8.4).
+/// the objects behind it are pruned with it.
 pub const CHECKPOINT_MAX_AGE: std::time::Duration = std::time::Duration::from_hours(7 * 24);
 
 /// the identity a checkpoint is committed under: sa's own, so a user who sets `user.name` per
@@ -572,7 +591,7 @@ const SA_EMAIL: &str = "sa@localhost";
 /// named for the repository's common git directory so worktrees share it.
 ///
 /// it is deliberately outside the workspace. the workspace's own `.git` is the user's, and a
-/// turn must not add a ref or an object to it (spec 6.1).
+/// turn must not add a ref or an object to it.
 fn checkpoint_store(workspace: &Path, root: &Path) -> PathBuf {
     // the same identity the lock uses, so a repository's store and its lock cannot diverge.
     root.join(identity(workspace))
@@ -932,7 +951,7 @@ fn collect(store: &Path) -> Result<(), WorkspaceError> {
     Ok(())
 }
 
-/// keeps only the `keep` most recent checkpoint refs for a session (spec 8.4).
+/// keeps only the `keep` most recent checkpoint refs for a session.
 pub fn prune_checkpoints(
     workspace: &Path,
     root: &Path,

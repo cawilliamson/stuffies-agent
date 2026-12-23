@@ -1,4 +1,4 @@
-//! web fetch and search (spec 9).
+//! web fetch and search.
 //!
 //! nothing here is a bare http client. the daemon speaks chrome's tls hello, http/2
 //! settings, header order and header values, so a site that fingerprints the connection

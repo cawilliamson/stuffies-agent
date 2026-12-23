@@ -1,11 +1,11 @@
-//! session, turn and event wire types (spec 3.2, 5.2).
+//! session, turn and event wire types.
 //!
 //! every type here is a wire shape: field names and order are the protocol.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// session lifecycle state (spec 5.4).
+/// session lifecycle state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum SessionState {
@@ -58,7 +58,7 @@ impl SessionState {
     }
 }
 
-/// an append-only log record (spec 5.2).
+/// an append-only log record.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Event {
     /// the session the event belongs to.

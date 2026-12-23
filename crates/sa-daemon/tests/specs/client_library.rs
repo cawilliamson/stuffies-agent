@@ -1,4 +1,4 @@
-//! the client library's protocol contract (spec 13).
+//! the client library's protocol contract.
 
 use serde_json::json;
 

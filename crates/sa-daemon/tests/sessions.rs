@@ -1,4 +1,4 @@
-//! session, turn and recovery behaviour (spec 14, v1.0 tasks 2-3).
+//! session, turn and recovery behaviour.
 #![allow(clippy::expect_used, clippy::panic)]
 
 use std::path::PathBuf;
@@ -405,7 +405,7 @@ async fn a_restart_appends_an_interruption_for_the_open_turn() {
 
 #[tokio::test]
 async fn sa_writes_nothing_into_the_workspace() {
-    // spec 6.1: `git status` after any sa operation is byte-identical to before it.
+    // `git status` after any sa operation is byte-identical to before it.
     let script = vec![vec![
         Delta::Text("noted".to_owned()),
         Delta::Done {

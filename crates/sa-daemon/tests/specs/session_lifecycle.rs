@@ -1,4 +1,4 @@
-//! a session's life: creation, listing, attach, rename, delete, restore (spec 5).
+//! a session's life: creation, listing, attach, rename, delete, restore.
 
 use serde_json::json;
 

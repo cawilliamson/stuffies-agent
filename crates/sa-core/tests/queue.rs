@@ -1,4 +1,4 @@
-//! messages queued while a turn runs (spec 4.1).
+//! messages queued while a turn runs.
 #![allow(clippy::expect_used, clippy::panic)]
 
 use std::sync::{Arc, Mutex};

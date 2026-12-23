@@ -1,4 +1,4 @@
-//! the protocol surface: what a frame without an id does (spec 3.2).
+//! the protocol surface: what a frame without an id does.
 #![allow(clippy::expect_used, clippy::panic)]
 
 use std::sync::{Arc, Mutex};

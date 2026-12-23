@@ -1,4 +1,4 @@
-//! the turn loop (spec 9, 10).
+//! the turn loop.
 //!
 //! ponytail: cross-turn history is rebuilt from `turn.started` prompts and `llm.completed`
 //! final text only. tool calls are live inside a turn but not replayed across turn
@@ -706,7 +706,7 @@ fn parse_args(raw: &str) -> Value {
     serde_json::from_str(raw).unwrap_or_else(|_| Value::String(raw.to_owned()))
 }
 
-/// bounds a tool result so one flooding command cannot eat the context (spec 9). the cut
+/// bounds a tool result so one flooding command cannot eat the context. the cut
 /// lands on a char boundary and is marked, and the event records it.
 pub(crate) fn cap_tool_output(output: String) -> (String, bool) {
     if output.len() <= crate::tools::MAX_TOOL_OUTPUT {

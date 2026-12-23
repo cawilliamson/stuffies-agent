@@ -1,4 +1,4 @@
-//! end-to-end tests for the v1.0 cli client (spec 14).
+//! end-to-end tests for the v1.0 cli client.
 #![allow(clippy::expect_used, clippy::panic)]
 
 use std::io::{BufRead, BufReader, Write};
@@ -110,7 +110,7 @@ fn ping_cli_fails_when_the_daemon_is_absent() {
 }
 
 /// standalone builds the backend into this process, so it works with no daemon at all and
-/// never contacts the socket it is pointed at (spec 4.4).
+/// never contacts the socket it is pointed at.
 #[test]
 fn standalone_ping_needs_no_daemon() {
     let dir = tempfile::tempdir().expect("tempdir");

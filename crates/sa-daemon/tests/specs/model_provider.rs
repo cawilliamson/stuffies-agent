@@ -1,4 +1,4 @@
-//! the model client: the wire, the credentials, discovery and what is recorded (spec 11).
+//! the model client: the wire, the credentials, discovery and what is recorded.
 
 use serde_json::json;
 

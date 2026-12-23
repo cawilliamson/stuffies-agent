@@ -1,6 +1,6 @@
 //! typed client library: connect, handshake, call.
 //!
-//! this is the only thing a client needs. it holds no authority (spec 2.4): it is a cache
+//! this is the only thing a client needs. it holds no authority: it is a cache
 //! with a cursor.
 
 use std::path::Path;
@@ -93,7 +93,7 @@ impl Client {
         self
     }
 
-    /// performs the mandatory `hello` handshake (spec 3.1).
+    /// performs the mandatory `hello` handshake.
     pub async fn handshake(&mut self, client: &str) -> Result<HelloResult, ClientError> {
         let params = HelloParams {
             protocol: PROTOCOL_VERSION,

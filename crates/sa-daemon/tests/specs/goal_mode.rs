@@ -1,4 +1,4 @@
-//! the goal loop: a session is nudged until `goal_done`, and stops when it should (spec 5.7).
+//! the goal loop: a session is nudged until `goal_done`, and stops when it should.
 
 use serde_json::json;
 

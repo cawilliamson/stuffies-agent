@@ -3,7 +3,7 @@
 #
 # cargo-mutants rewrites the source in small ways and fails when no test notices, which is the
 # only check that a scenario actually verifies what it names. scoping it to the diff keeps it
-# bounded; the gate itself runs `cargo test`, so the spec suite has already executed by the
+# bounded; the gate itself runs `cargo test`, so the suite has already executed by the
 # time this runs.
 #
 # usage:

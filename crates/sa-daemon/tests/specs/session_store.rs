@@ -1,4 +1,4 @@
-//! the event log: where it lives, how it is versioned, and what a reader gets back (spec 6).
+//! the event log: where it lives, how it is versioned, and what a reader gets back.
 
 use serde_json::json;
 

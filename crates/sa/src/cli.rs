@@ -47,7 +47,7 @@ pub enum Command {
     Mcp,
     /// handshake and ping the daemon
     Ping,
-    /// relay the daemon socket over stdin/stdout (spec 4.2)
+    /// relay the daemon socket over stdin/stdout
     Rpc {
         /// newline-delimited json-rpc on stdin/stdout
         #[arg(long)]

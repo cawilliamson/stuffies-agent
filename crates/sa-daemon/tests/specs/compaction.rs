@@ -1,4 +1,4 @@
-//! compaction: summarising the oldest turns when the view approaches the window (spec 10.4).
+//! compaction: summarising the oldest turns when the view approaches the window.
 
 use serde_json::json;
 

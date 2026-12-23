@@ -1,4 +1,4 @@
-//! the language servers the daemon fronts (spec 12).
+//! the language servers the daemon fronts.
 
 use serde_json::json;
 

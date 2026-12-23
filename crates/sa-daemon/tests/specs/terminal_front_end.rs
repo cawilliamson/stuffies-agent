@@ -1,4 +1,4 @@
-//! the terminal front end (spec 15). the steps drive the daemon side, because that is what
+//! the terminal front end. the steps drive the daemon side, because that is what
 //! the front end is a view of; the rendering itself is the tui crate's own tests.
 
 use serde_json::json;

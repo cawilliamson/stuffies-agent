@@ -1,4 +1,4 @@
-# dependency policy. `cargo deny check` is a mandatory pre-commit gate (spec 15).
+# dependency policy. `cargo deny check` is a mandatory pre-commit gate.
 
 [advisories]
 version = 2

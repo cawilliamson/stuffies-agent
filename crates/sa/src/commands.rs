@@ -1,4 +1,4 @@
-//! the user-facing commands: run, attach, sessions (spec 14, v1.1).
+//! the user-facing commands: run, attach, sessions.
 
 use std::io::{BufRead, IsTerminal, Write};
 
@@ -30,7 +30,7 @@ pub fn provider() -> Result<std::sync::Arc<dyn Provider>> {
 }
 
 /// the byte stream to the backend: a socket to the daemon, or one end of a socketpair whose
-/// other end is this same process (spec 4.4).
+/// other end is this same process.
 pub async fn stream(standalone: bool) -> Result<tokio::net::UnixStream> {
     if standalone {
         return sa_daemon::standalone(sa_daemon::Config::from_env(), provider()?)
@@ -847,7 +847,7 @@ pub async fn attach(
                 }
                 if turn_running {
                     // a prompt sent while a turn runs redirects it rather than being
-                    // refused (spec 3.7): the operator is not made to wait.
+                    // refused: the operator is not made to wait.
                     client
                         .call(
                             "turn.steer",

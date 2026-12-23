@@ -1,4 +1,4 @@
-//! the daemon's life: binding, permissions, recovery and standalone (spec 4).
+//! the daemon's life: binding, permissions, recovery and standalone.
 
 use serde_json::json;
 

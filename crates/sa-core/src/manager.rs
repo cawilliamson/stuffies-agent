@@ -1,4 +1,8 @@
-//! session manager: the only writer of session state (spec 2.4).
+//! session manager: the only writer of session state.
+//!
+//! ownership fencing uses an integer epoch counter, never wall-clock time: clock skew between
+//! a laptop and a server must not be load-bearing, and a lease that expires is a lease that
+//! can expire early.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -20,11 +24,11 @@ use crate::store::{NewSession, SessionRow, Store, StoreError};
 use crate::tools::ToolRegistry;
 use std::fmt::Write as _;
 
-/// live queue bound for one client (spec 3.3).
+/// live queue bound for one client.
 pub const CLIENT_QUEUE: usize = 4096;
-/// compaction fires at this fraction of the model context limit (spec 10.4).
+/// compaction fires at this fraction of the model context limit.
 pub const COMPACTION_TRIGGER: f64 = 0.80;
-/// turns kept verbatim across a compaction, whatever the size of them (spec 10.4).
+/// turns kept verbatim across a compaction, whatever the size of them.
 pub const COMPACTION_RETAIN_TURNS: usize = 4;
 /// what the retained turns may add up to, as a fraction of the window.
 ///
@@ -83,7 +87,7 @@ pub struct ManagerConfig {
     pub max_tokens: Option<u64>,
     /// the directory holding the per-workspace lock files.
     pub lock_dir: PathBuf,
-    /// where checkpoints live. outside the workspace, always (spec 8.4).
+    /// where checkpoints live. outside the workspace, always.
     pub checkpoint_dir: PathBuf,
     /// the deadline in seconds for one turn.
     pub turn_timeout_secs: u64,
@@ -128,7 +132,7 @@ struct RunningTurn {
     since: i64,
 }
 
-/// what the operator queued while a session was running a turn (spec 3.7).
+/// what the operator queued while a session was running a turn.
 ///
 /// the queue belongs to the session, not to one turn: a follow-up outlives the turn that
 /// was running when it was typed, and continues the session as the next one.
@@ -187,7 +191,7 @@ pub struct NewTurn<'a> {
     pub detach: bool,
     /// the client that asked, when one did.
     pub client: Option<&'a str>,
-    /// the interrupted turn this one carries on from, when it does (spec 5.6).
+    /// the interrupted turn this one carries on from, when it does.
     pub resumed_from: Option<&'a str>,
     /// continue the last assistant message rather than answering a new prompt.
     pub continue_final: bool,
@@ -824,7 +828,7 @@ impl Manager {
         let Some(row) = self.store.get_session(session_id)? else {
             return Err(ManagerError::Rpc(not_found(session_id)));
         };
-        // `interrupted` is resumable by definition (spec 5.4): a turn died with the daemon
+        // `interrupted` is resumable by definition: a turn died with the daemon
         // and the operator may simply carry on.
         if row.state == SessionState::Interrupted {
             self.store
@@ -953,7 +957,7 @@ impl Manager {
         } = run;
         let budget = std::time::Duration::from_secs(self.config.aux_budget_secs.max(1));
 
-        // the workspace lock serialises sessions that share a repository (spec 7.4).
+        // the workspace lock serialises sessions that share a repository.
         let workspace = PathBuf::from(&row.cwd);
         let _lock = match crate::workspace::lock(&workspace, &self.config.lock_dir) {
             Ok(guard) => Some(guard),
@@ -963,7 +967,7 @@ impl Manager {
             }
         };
 
-        // an unattended turn never starts without a checkpoint (spec 8.4).
+        // an unattended turn never starts without a checkpoint.
         if detach {
             let seq = self.store.last_seq(&session_id).unwrap_or(0);
             match crate::workspace::checkpoint(
@@ -1009,7 +1013,7 @@ impl Manager {
             Arc::clone(&self.config.lsp),
         ));
 
-        // compaction is checked before the turn, and only ever appends (spec 10.4).
+        // compaction is checked before the turn, and only ever appends.
         match tokio::time::timeout(budget, self.maybe_compact(&session_id, &model)).await {
             Ok(Err(err)) => tracing::warn!(%err, "compaction skipped"),
             Err(_) => tracing::warn!(%session_id, "compaction timed out"),
@@ -1046,7 +1050,7 @@ impl Manager {
             continue_final,
         };
 
-        // a stalled model stream must not hang the session forever (spec 14, v1.1).
+        // a stalled model stream must not hang the session forever.
         let Ok(outcome) = tokio::time::timeout(
             std::time::Duration::from_secs(self.config.turn_timeout_secs.max(1)),
             agent.run_turn(request),
@@ -1085,7 +1089,7 @@ impl Manager {
                     payload["context"]["limit"] = json!(limit);
                 }
                 let _ = self.append(&session_id, kinds::TURN_COMPLETED, &payload);
-                // a queued follow-up continues the session as its next turn (spec 3.7).
+                // a queued follow-up continues the session as its next turn.
                 self.continue_with_follow_up(&session_id, detach, true);
             }
             Err(err) => {
@@ -1124,7 +1128,7 @@ impl Manager {
         self.enqueue(session_id, prompt, false)
     }
 
-    /// queues a message for after the running turn finishes (spec 3.7).
+    /// queues a message for after the running turn finishes.
     pub fn follow_up(&self, session_id: &str, prompt: &str) -> Result<(), ManagerError> {
         self.enqueue(session_id, prompt, true)
     }
@@ -1134,7 +1138,7 @@ impl Manager {
             let mut inner = self.lock()?;
             if !inner.turns.contains_key(session_id) {
                 return Err(ManagerError::Rpc(RpcError::new(
-                    // the code is the spec's, not this function's: an idle session is not found
+                    // the code is the protocol's, not this function's: an idle session is not found
                     // as far as a steer is concerned, and a client resets what it thought was
                     // running on it.
                     code::SESSION_NOT_FOUND,
@@ -1153,7 +1157,7 @@ impl Manager {
         Ok(())
     }
 
-    /// takes back everything queued, so a client can put it back in the editor (spec 3.7).
+    /// takes back everything queued, so a client can put it back in the editor.
     pub fn dequeue(&self, session_id: &str) -> Result<sa_proto::session::QueueState, ManagerError> {
         let taken = {
             let mut inner = self.lock()?;
@@ -1176,7 +1180,7 @@ impl Manager {
         Ok(taken)
     }
 
-    /// takes one queued message back out, so a client can edit it or drop it (spec 3.7).
+    /// takes one queued message back out, so a client can edit it or drop it.
     ///
     /// `queue` names which of the two the index refers to. an index past the end is not an
     /// error: a message may have been delivered between the client drawing it and the
@@ -1232,7 +1236,7 @@ impl Manager {
         Some(prompt)
     }
 
-    /// removes the finished turn and hands back the next queued message (spec 3.7).
+    /// removes the finished turn and hands back the next queued message.
     fn settle_turn(&self, session_id: &str) -> Option<String> {
         let (next, state) = {
             let mut inner = self.lock().ok()?;
@@ -1529,7 +1533,7 @@ impl Manager {
         events.iter().map(replayed_tokens).sum()
     }
 
-    /// summarises the oldest turns when the session approaches the context limit (spec 10.4).
+    /// summarises the oldest turns when the session approaches the context limit.
     ///
     /// the log keeps every original event; only the model's view changes.
     pub async fn maybe_compact(
@@ -1718,7 +1722,7 @@ impl Manager {
             &json!({
                 // what this compaction folded, not the whole log: a second one starts where
                 // the last reached, so the event has to say so or a reader cannot tell them
-                // apart (spec 10.4).
+                // apart.
                 "from_seq": done_to.saturating_add(1),
                 "to_seq": to_seq,
                 "summary": summary,
@@ -1732,7 +1736,7 @@ impl Manager {
         Ok(Some(summary))
     }
 
-    /// re-drives the most recent interrupted turn (spec 5.6).
+    /// re-drives the most recent interrupted turn.
     pub fn resume_turn(
         self: &Arc<Self>,
         session_id: &str,
@@ -1811,7 +1815,7 @@ impl Manager {
     // ---- recovery ----------------------------------------------------
 
     /// appends `tool.failed` for every call the turn announced and never closed, so a turn
-    /// abandoned mid-call still pairs every request with a terminal event (spec 9.7).
+    /// abandoned mid-call still pairs every request with a terminal event.
     fn close_pending_calls(&self, session_id: &str, after_seq: u64, turn_id: &str, reason: &str) {
         let Ok(pending) = self.store.unmatched_tool_calls(session_id, after_seq) else {
             return;
@@ -1830,7 +1834,7 @@ impl Manager {
         }
     }
 
-    /// appends a terminal event for every turn that died with the daemon (spec 5.6).
+    /// appends a terminal event for every turn that died with the daemon.
     pub fn recover(&self) -> Result<usize, ManagerError> {
         let open = self.store.open_turns()?;
         let count = open.len();

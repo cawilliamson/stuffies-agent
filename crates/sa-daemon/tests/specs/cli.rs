@@ -1,4 +1,4 @@
-//! the one-shot client's surface (spec 14). the steps drive the daemon side, because that is
+//! the one-shot client's surface. the steps drive the daemon side, because that is
 //! what the client is a view of: a listing is the daemon's answer, not the client's shape.
 
 use serde_json::json;

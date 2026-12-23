@@ -1,4 +1,4 @@
-//! the goal loop (spec 9): a session is nudged until `goal_done`, and stops when it should.
+//! the goal loop: a session is nudged until `goal_done`, and stops when it should.
 #![allow(clippy::expect_used, clippy::panic)]
 
 use std::sync::atomic::{AtomicBool, Ordering};

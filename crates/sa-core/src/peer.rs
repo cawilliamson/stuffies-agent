@@ -1,4 +1,4 @@
-//! peer credential checks (spec 4.1).
+//! peer credential checks.
 //!
 //! the daemon trusts exactly one identity: its own unix user. everything else is refused
 //! before a single frame is read.

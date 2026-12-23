@@ -1,4 +1,4 @@
-//! behaviour tests for the v1.0 daemon skeleton (spec 14, appendix A).
+//! behaviour tests for the v1.0 daemon skeleton.
 #![allow(clippy::expect_used, clippy::panic)]
 
 use std::os::unix::fs::PermissionsExt;
@@ -285,7 +285,7 @@ fn the_default_state_dir_is_absolute_and_outside_the_cwd() {
     );
 }
 
-// ---- standalone (spec 4.4) ------------------------------------------------
+// ---- standalone ------------------------------------------------
 
 /// a standalone run serves the protocol over a socketpair and touches neither the daemon's
 /// socket nor its database: the whole point is testing one build without disturbing a

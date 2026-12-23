@@ -1,4 +1,4 @@
-//! the loose object store a checkpoint lives in (spec 8.4).
+//! the loose object store a checkpoint lives in.
 //!
 //! a checkpoint is written into a bare git directory of our own, and that directory only ever
 //! holds objects we put there: no packs, no deltas, no alternates, and never a fetch. that
@@ -8,6 +8,16 @@
 //! what is *not* re-derived is the object format. encoding a tree or a commit, and naming the
 //! result, is `gix-object`'s; the store here is only the placement and the compression, which
 //! is why what lands on disk is what git reads back.
+//!
+//! the git binary was the alternative. it decides what a worktree holds — ignore rules, file
+//! modes, symlinks — but it is a runtime dependency the daemon should not have and costs a
+//! process per snapshot, and the risk is now covered by tests rather than by the choice of
+//! implementation: the scenarios read every checkpoint back with real git, so a store we write
+//! and git cannot read is a red build rather than a surprise at restore time. the walk uses
+//! the `ignore` crate for git's ignore semantics; the tree and the commit use `gix-object`,
+//! `gix-hash`, `gix-discover` and `gix-ref`. the `gix` facade is not used: it carries the
+//! network protocol, the transport, revspec parsing, the diff engine and the index, none of
+//! which a store of loose objects we wrote ourselves ever reaches.
 
 use std::fs;
 use std::io::{Read as _, Write as _};

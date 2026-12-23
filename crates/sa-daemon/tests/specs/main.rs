@@ -1,4 +1,4 @@
-//! the spec tree, executed (spec 9).
+//! the scenario suite, executed.
 //!
 //! every scenario is a `#[tokio::test]` in the module named for the feature it came from, and
 //! its doc comment carries the requirement it checks. a scenario is a claim the build makes
