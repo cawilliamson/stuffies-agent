@@ -14,7 +14,7 @@ else
 fi
 
 export OPENAI_API_ENDPOINT=https://clankers.chrisaw.io/v1
-export SA_MODEL=deepseek-v4-1-flash-1017-ablit
+export SA_MODEL=deepseek-v4-1-flash-1214
 
 echo "sa env: ${SA_MODEL:-unset} @ ${OPENAI_API_ENDPOINT:-unset}"
 echo "  ./target/debug/sa-daemon &"

@@ -1,4 +1,6 @@
 //! session, turn and event wire types (spec 3.2, 5.2).
+//!
+//! every type here is a wire shape: field names and order are the protocol.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -7,15 +9,22 @@ use serde_json::Value;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum SessionState {
+    /// accepts turns.
     Active,
+    /// a move has asked it to stop at the next turn boundary.
     Quiescing,
+    /// being moved to another host.
     Relocating,
+    /// moved away; refuses turns until moved back.
     Relocated,
+    /// a turn was interrupted and the session is settling.
     Interrupted,
+    /// removed; only listed with `include_deleted`.
     Deleted,
 }
 
 impl SessionState {
+    /// the kebab-case wire name.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -28,6 +37,7 @@ impl SessionState {
         }
     }
 
+    /// parses the wire name, or `None` when unknown.
     #[must_use]
     pub fn parse(raw: &str) -> Option<Self> {
         Some(match raw {
@@ -51,93 +61,135 @@ impl SessionState {
 /// an append-only log record (spec 5.2).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Event {
+    /// the session the event belongs to.
     pub session_id: String,
+    /// position in the session's log, contiguous from 1.
     pub seq: u64,
+    /// the event kind, one of [`kinds`].
     pub kind: String,
+    /// unix time in seconds when it was appended.
     pub at: i64,
+    /// the event's json payload.
     pub payload: Value,
 }
 
 /// a session as listed to a client.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionSummary {
+    /// the session id.
     pub id: String,
+    /// the session title.
     pub title: String,
+    /// the session's lifecycle state.
     pub state: SessionState,
     /// the directory the session works in, so a client can find the tab for where it is.
     pub cwd: String,
+    /// the epoch of the owner that may write to it.
     pub owner_epoch: u64,
+    /// the model pinned for this session.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// the reasoning effort pinned for this session.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
     /// when the session was made. a client orders its tabs by this so they never shuffle.
     pub created_at: i64,
+    /// unix time of the last event.
     pub updated_at: i64,
 }
 
+/// token figures for a model call or a session.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Usage {
+    /// input tokens the endpoint billed, including cached ones.
     pub prompt_tokens: u64,
+    /// output tokens generated.
     pub completion_tokens: u64,
     /// the part of `prompt_tokens` the endpoint served from its own cache. it is billed
     /// differently from the rest, so a total that hides it cannot say what a turn cost.
     #[serde(default)]
     pub cached_tokens: u64,
+    /// the cost in millionths of a currency unit, when the endpoint reports it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cost_micros: Option<u64>,
 }
 
+/// params of `session.create`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreateSessionParams {
+    /// the directory the session works in.
     pub cwd: String,
+    /// an optional title; the daemon names it when absent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
 }
 
+/// result of `session.create`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreateSessionResult {
+    /// the new session's id.
     pub session_id: String,
+    /// the seq of `session.created`.
     pub seq: u64,
 }
 
+/// params of `session.list`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ListSessionsParams {
+    /// also list deleted sessions.
     #[serde(default)]
     pub include_deleted: bool,
 }
 
+/// params of `session.attach`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AttachParams {
+    /// the session to attach to.
     pub session_id: String,
+    /// the first seq to return; 0 for everything.
     #[serde(default)]
     pub from_seq: u64,
+    /// the most events to return in one page.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub limit: Option<usize>,
 }
 
+/// result of `session.attach`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AttachResult {
+    /// the session's summary.
     pub session: SessionSummary,
+    /// the events from `from_seq` onward.
     pub events: Vec<Event>,
+    /// whether more events remain.
     pub more: bool,
+    /// the seq to pass as `from_seq` when asking again.
     pub next_seq: u64,
 }
 
+/// params of `session.replay`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReplayParams {
+    /// the session to replay.
     pub session_id: String,
+    /// the first seq to return.
     pub from_seq: u64,
+    /// the last seq to return, inclusive; the tail when absent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub to_seq: Option<u64>,
+    /// the most events to return.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub limit: Option<usize>,
 }
 
+/// result of `session.replay`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReplayResult {
+    /// the events in the range.
     pub events: Vec<Event>,
+    /// whether more events remain.
     pub more: bool,
+    /// the seq to continue from.
     pub next_seq: u64,
 }
 
@@ -147,6 +199,7 @@ pub struct ReplayResult {
 pub struct ImageAttachment {
     /// e.g. `image/png`.
     pub media_type: String,
+    /// the base64-encoded bytes.
     pub data: String,
     /// the file name as the operator typed it, so the transcript can label the picture.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -161,10 +214,14 @@ impl ImageAttachment {
     }
 }
 
+/// params of `turn.start`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TurnStartParams {
+    /// the session to run in.
     pub session_id: String,
+    /// the operator's prompt.
     pub prompt: String,
+    /// run without holding a client connection open.
     #[serde(default)]
     pub detach: bool,
     /// continue the last assistant message instead of answering a new prompt, so an
@@ -179,7 +236,9 @@ pub struct TurnStartParams {
 /// a message handed to a turn that is already running.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SteerParams {
+    /// the session that is running a turn.
     pub session_id: String,
+    /// the message to hand to the running turn.
     pub prompt: String,
 }
 
@@ -192,53 +251,82 @@ pub struct QueueState {
     pub follow_up: Vec<String>,
 }
 
+/// result of `turn.start`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TurnStartResult {
+    /// the id of the new turn.
     pub turn_id: String,
+    /// the seq of `turn.started`.
     pub seq: u64,
 }
 
+/// what the daemon is doing in a session right now.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TurnStatus {
+    /// the running turn's id, absent when idle.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub turn_id: Option<String>,
+    /// the turn's state as a word.
     pub state: String,
+    /// unix time when it entered that state.
     pub since: i64,
 }
 
 /// event kind names, so the daemon and clients cannot drift on spelling.
 pub mod kinds {
+    /// a recovery point was written before a detached turn.
     pub const CHECKPOINT: &str = "checkpoint";
+    /// a compaction replaced part of what the model sees.
     pub const COMPACTION_APPLIED: &str = "compaction.applied";
     /// the context files the session's working directory provides.
     pub const CONTEXT_LOADED: &str = "context.loaded";
+    /// an event the daemon could not classify.
     pub const ERROR: &str = "error";
     /// the goal loop: what was asked for, each nudge, and how it ended.
     pub const GOAL_DONE: &str = "goal.done";
+    /// the goal loop sent another turn.
     pub const GOAL_NUDGED: &str = "goal.nudged";
+    /// a goal was set on the session.
     pub const GOAL_SET: &str = "goal.set";
+    /// the goal loop was stopped.
     pub const GOAL_STOPPED: &str = "goal.stopped";
+    /// a model round-trip finished.
     pub const LLM_COMPLETED: &str = "llm.completed";
+    /// a chunk of streamed assistant text.
     pub const LLM_DELTA: &str = "llm.delta";
+    /// a chunk of streamed reasoning.
     pub const LLM_REASONING: &str = "llm.reasoning";
+    /// the session's pinned model changed.
     pub const MODEL_CHANGED: &str = "model.changed";
+    /// a background knowledge review finished.
     pub const REVIEW_COMPLETED: &str = "review.completed";
+    /// a session was created.
     pub const SESSION_CREATED: &str = "session.created";
+    /// the working directory changed.
     pub const SESSION_CWD: &str = "session.cwd";
+    /// the session title changed.
     pub const SESSION_RENAMED: &str = "session.renamed";
+    /// the session changed state.
     pub const SESSION_STATE: &str = "session.state";
+    /// a tool call returned its result.
     pub const TOOL_COMPLETED: &str = "tool.completed";
     /// a chunk of a tool's output, as it arrives.
     pub const TOOL_DELTA: &str = "tool.delta";
+    /// a tool call failed.
     pub const TOOL_FAILED: &str = "tool.failed";
+    /// the model asked for a tool call.
     pub const TOOL_REQUESTED: &str = "tool.requested";
+    /// the turn finished normally.
     pub const TURN_COMPLETED: &str = "turn.completed";
     /// the context the model is holding, reported as each round-trip completes.
     pub const TURN_CONTEXT: &str = "turn.context";
+    /// the turn was interrupted.
     pub const TURN_INTERRUPTED: &str = "turn.interrupted";
     /// the pending queue changed. carries the complete queue, as pi's `queue_update` does.
     pub const TURN_QUEUED: &str = "turn.queued";
+    /// a turn began.
     pub const TURN_STARTED: &str = "turn.started";
+    /// a queued message was handed to the turn.
     pub const TURN_STEERED: &str = "turn.steered";
 
     /// kinds that terminate a turn.

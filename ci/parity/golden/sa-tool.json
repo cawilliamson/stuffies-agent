@@ -1,0 +1,638 @@
+[
+  {
+    "messages": [
+      {
+        "content": [
+          {
+            "text": "You are stuffies-agent, a coding agent working in the workspace at <workspace>. Tool paths resolve inside it; a path outside it is an error.\n\n<tools>\n- bash: Run a shell command with `sh -c` in the workspace. Returns combined stdout and stderr plus the exit code. Times out after 600 seconds. Output is capped at 256 KiB and marked when cut.\n- edit: Change a file in place, addressed one of three ways. `mode: hash` (the default) takes `edits: [{hash, content}]`, where hash is the `hhhhhh` prefix `read` returned: it names the text itself, so a line that has moved is still found and a line that has changed is refused. `mode: line` takes `edits: [{line, content}]` and is for a file read a moment ago. `mode: string` takes `old`/`new` exact text and is for a change you already know verbatim. Give `content` as the replacement lines, or an empty string to delete them.\n- find: Find files whose name contains the pattern. Reach for this when you know a name or want to see what a subsystem is called; reach for `grep` when you know a string, and `lsp` when you want the code that defines or uses a symbol. Walks at most 5000 entries and returns at most 500 paths.\n- goal_done: Signal that the active goal is genuinely achieved, or that impossibility is confirmed. Give an honest one-line summary: exploratory progress (\"investigated\", \"explored as far as possible\") is not completion. A blocker is a result too, so say exactly what blocks it.\n- grep: Search file contents with a regular expression. `path` scopes the search to a file or directory, `glob` narrows it to matching names (`src/**/*.rs`) and `exclude` drops them; `ignore_case` and `context` do what they say. `files_only` returns just the paths. Anchors are per line and a literal newline in the pattern crosses them. Walks at most 5000 files and returns at most 500 lines.\n- lsp: Ask the project's language server about the code, the way an editor does. `action` is one of: `diagnostics` (what is wrong with a file), `definition`, `references`, `hover`, `symbols` (the declarations a file makes), `rename` (applies the rename across the project and reports the diff), or `status` (which servers are configured, installed and running). `line` and `character` are 0-based and default to the start of the file. `new_name` is the replacement for `rename`. `path` is required except for `status`. Every `edit` and `write` also reports the findings for the file it changed.\n- read: Read a file as text, each line prefixed with `hhhhhh|`: the hash names that line for `edit`. Put a range in the path the way an editor writes it \u2014 `notes.txt:450-455`, `notes.txt:-5` for the last five, `notes.txt:50-` from 50 on, or `notes.txt:raw` for the text without the prefix. A directory lists what it holds. Returns at most 2000 lines or 50 KiB; when there is more, the last line says where to continue. An image (`png`, `jpeg`, `gif`, `webp`) is not decoded: it is returned as the picture itself, so reading it is how you look at a screenshot, a diagram or a photo.\n- todo: Record the plan for a multi-step task and get it back as a checklist. Send the whole list every time: it replaces the previous one. `items` is a list of `{content, status}` where status is one of: `completed`, `in_progress`, `pending`. Keep at most one item `in_progress`. At most 50 items.\n- web_fetch: Fetch a web page through an emulated browser and return it as readable markdown. Only http and https are fetched; the page is capped at 4 MiB and marked when cut.\n- web_search: Search the web and return a numbered list of results. Five by default.\n- write: Write a file, creating it or replacing its contents entirely. Prefer `edit` for a change to a file that already exists: a rewrite re-sends the whole file, and every later round-trip pays for it again.\n</tools>\n\n<rules>\n- prefer the built-in tools: read a file before editing it, search with grep and find, and change code with edit rather than rewriting the file\n- you can see images: `read` returns a `png`, `jpeg`, `gif` or `webp` file as the picture itself, so read a screenshot, a diagram or a photo to look at it rather than asking what it shows. an image the operator names in a prompt is already attached to that prompt, so look at it there\n- use bash for what no built-in tool does: running the project's tests, builds and its own commands\n- every edit and write reports what the language server says about the file it changed: fix an error before moving on\n- use lsp references and lsp rename rather than a text search when a symbol is renamed, so every use changes and nothing else does\n- run the project's own checks after changing code\n- keep replies short\n</rules>\n\n<project_context>\n# parity fixture\nPARITY_MARKER\n\n\nSkills available in this workspace. Read the file when the task matches it:\n- parity-demo (<workspace>/skills/parity-demo/SKILL.md): PARITY_SKILL_SUMMARY\n</project_context>",
+            "type": "text"
+          }
+        ],
+        "role": "system"
+      },
+      {
+        "content": "read note.txt and reply",
+        "role": "user"
+      }
+    ],
+    "model": "parity-model",
+    "stream": true,
+    "stream_options": {
+      "include_usage": true
+    },
+    "tools": [
+      {
+        "function": {
+          "description": "Run a shell command with `sh -c` in the workspace. Returns combined stdout and stderr plus the exit code. Times out after 600 seconds. Output is capped at 256 KiB and marked when cut.",
+          "name": "bash",
+          "parameters": {
+            "properties": {
+              "command": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "command"
+            ],
+            "type": "object"
+          }
+        },
+        "type": "function"
+      },
+      {
+        "function": {
+          "description": "Change a file in place, addressed one of three ways. `mode: hash` (the default) takes `edits: [{hash, content}]`, where hash is the `hhhhhh` prefix `read` returned: it names the text itself, so a line that has moved is still found and a line that has changed is refused. `mode: line` takes `edits: [{line, content}]` and is for a file read a moment ago. `mode: string` takes `old`/`new` exact text and is for a change you already know verbatim. Give `content` as the replacement lines, or an empty string to delete them.",
+          "name": "edit",
+          "parameters": {
+            "properties": {
+              "edits": {
+                "items": {
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              "mode": {
+                "enum": [
+                  "hash",
+                  "line",
+                  "string"
+                ],
+                "type": "string"
+              },
+              "new": {
+                "type": "string"
+              },
+              "old": {
+                "type": "string"
+              },
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "path"
+            ],
+            "type": "object"
+          }
+        },
+        "type": "function"
+      },
+      {
+        "function": {
+          "description": "Find files whose name contains the pattern. Reach for this when you know a name or want to see what a subsystem is called; reach for `grep` when you know a string, and `lsp` when you want the code that defines or uses a symbol. Walks at most 5000 entries and returns at most 500 paths.",
+          "name": "find",
+          "parameters": {
+            "properties": {
+              "pattern": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "pattern"
+            ],
+            "type": "object"
+          }
+        },
+        "type": "function"
+      },
+      {
+        "function": {
+          "description": "Signal that the active goal is genuinely achieved, or that impossibility is confirmed. Give an honest one-line summary: exploratory progress (\"investigated\", \"explored as far as possible\") is not completion. A blocker is a result too, so say exactly what blocks it.",
+          "name": "goal_done",
+          "parameters": {
+            "properties": {
+              "summary": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "summary"
+            ],
+            "type": "object"
+          }
+        },
+        "type": "function"
+      },
+      {
+        "function": {
+          "description": "Search file contents with a regular expression. `path` scopes the search to a file or directory, `glob` narrows it to matching names (`src/**/*.rs`) and `exclude` drops them; `ignore_case` and `context` do what they say. `files_only` returns just the paths. Anchors are per line and a literal newline in the pattern crosses them. Walks at most 5000 files and returns at most 500 lines.",
+          "name": "grep",
+          "parameters": {
+            "properties": {
+              "context": {
+                "type": "integer"
+              },
+              "exclude": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "files_only": {
+                "type": "boolean"
+              },
+              "glob": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "ignore_case": {
+                "type": "boolean"
+              },
+              "path": {
+                "type": "string"
+              },
+              "pattern": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "pattern"
+            ],
+            "type": "object"
+          }
+        },
+        "type": "function"
+      },
+      {
+        "function": {
+          "description": "Ask the project's language server about the code, the way an editor does. `action` is one of: `diagnostics` (what is wrong with a file), `definition`, `references`, `hover`, `symbols` (the declarations a file makes), `rename` (applies the rename across the project and reports the diff), or `status` (which servers are configured, installed and running). `line` and `character` are 0-based and default to the start of the file. `new_name` is the replacement for `rename`. `path` is required except for `status`. Every `edit` and `write` also reports the findings for the file it changed.",
+          "name": "lsp",
+          "parameters": {
+            "properties": {
+              "action": {
+                "type": "string"
+              },
+              "character": {
+                "type": "integer"
+              },
+              "line": {
+                "type": "integer"
+              },
+              "new_name": {
+                "type": "string"
+              },
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "action"
+            ],
+            "type": "object"
+          }
+        },
+        "type": "function"
+      },
+      {
+        "function": {
+          "description": "Read a file as text, each line prefixed with `hhhhhh|`: the hash names that line for `edit`. Put a range in the path the way an editor writes it \u2014 `notes.txt:450-455`, `notes.txt:-5` for the last five, `notes.txt:50-` from 50 on, or `notes.txt:raw` for the text without the prefix. A directory lists what it holds. Returns at most 2000 lines or 50 KiB; when there is more, the last line says where to continue. An image (`png`, `jpeg`, `gif`, `webp`) is not decoded: it is returned as the picture itself, so reading it is how you look at a screenshot, a diagram or a photo.",
+          "name": "read",
+          "parameters": {
+            "properties": {
+              "hashline": {
+                "type": "boolean"
+              },
+              "limit": {
+                "type": "integer"
+              },
+              "offset": {
+                "type": "integer"
+              },
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "path"
+            ],
+            "type": "object"
+          }
+        },
+        "type": "function"
+      },
+      {
+        "function": {
+          "description": "Record the plan for a multi-step task and get it back as a checklist. Send the whole list every time: it replaces the previous one. `items` is a list of `{content, status}` where status is one of: `completed`, `in_progress`, `pending`. Keep at most one item `in_progress`. At most 50 items.",
+          "name": "todo",
+          "parameters": {
+            "properties": {
+              "items": {
+                "items": {
+                  "properties": {
+                    "content": {
+                      "type": "string"
+                    },
+                    "status": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "content",
+                    "status"
+                  ],
+                  "type": "object"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "items"
+            ],
+            "type": "object"
+          }
+        },
+        "type": "function"
+      },
+      {
+        "function": {
+          "description": "Fetch a web page through an emulated browser and return it as readable markdown. Only http and https are fetched; the page is capped at 4 MiB and marked when cut.",
+          "name": "web_fetch",
+          "parameters": {
+            "properties": {
+              "url": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "url"
+            ],
+            "type": "object"
+          }
+        },
+        "type": "function"
+      },
+      {
+        "function": {
+          "description": "Search the web and return a numbered list of results. Five by default.",
+          "name": "web_search",
+          "parameters": {
+            "properties": {
+              "limit": {
+                "type": "integer"
+              },
+              "query": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "query"
+            ],
+            "type": "object"
+          }
+        },
+        "type": "function"
+      },
+      {
+        "function": {
+          "description": "Write a file, creating it or replacing its contents entirely. Prefer `edit` for a change to a file that already exists: a rewrite re-sends the whole file, and every later round-trip pays for it again.",
+          "name": "write",
+          "parameters": {
+            "properties": {
+              "content": {
+                "type": "string"
+              },
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "path",
+              "content"
+            ],
+            "type": "object"
+          }
+        },
+        "type": "function"
+      }
+    ]
+  },
+  {
+    "messages": [
+      {
+        "content": [
+          {
+            "text": "You are stuffies-agent, a coding agent working in the workspace at <workspace>. Tool paths resolve inside it; a path outside it is an error.\n\n<tools>\n- bash: Run a shell command with `sh -c` in the workspace. Returns combined stdout and stderr plus the exit code. Times out after 600 seconds. Output is capped at 256 KiB and marked when cut.\n- edit: Change a file in place, addressed one of three ways. `mode: hash` (the default) takes `edits: [{hash, content}]`, where hash is the `hhhhhh` prefix `read` returned: it names the text itself, so a line that has moved is still found and a line that has changed is refused. `mode: line` takes `edits: [{line, content}]` and is for a file read a moment ago. `mode: string` takes `old`/`new` exact text and is for a change you already know verbatim. Give `content` as the replacement lines, or an empty string to delete them.\n- find: Find files whose name contains the pattern. Reach for this when you know a name or want to see what a subsystem is called; reach for `grep` when you know a string, and `lsp` when you want the code that defines or uses a symbol. Walks at most 5000 entries and returns at most 500 paths.\n- goal_done: Signal that the active goal is genuinely achieved, or that impossibility is confirmed. Give an honest one-line summary: exploratory progress (\"investigated\", \"explored as far as possible\") is not completion. A blocker is a result too, so say exactly what blocks it.\n- grep: Search file contents with a regular expression. `path` scopes the search to a file or directory, `glob` narrows it to matching names (`src/**/*.rs`) and `exclude` drops them; `ignore_case` and `context` do what they say. `files_only` returns just the paths. Anchors are per line and a literal newline in the pattern crosses them. Walks at most 5000 files and returns at most 500 lines.\n- lsp: Ask the project's language server about the code, the way an editor does. `action` is one of: `diagnostics` (what is wrong with a file), `definition`, `references`, `hover`, `symbols` (the declarations a file makes), `rename` (applies the rename across the project and reports the diff), or `status` (which servers are configured, installed and running). `line` and `character` are 0-based and default to the start of the file. `new_name` is the replacement for `rename`. `path` is required except for `status`. Every `edit` and `write` also reports the findings for the file it changed.\n- read: Read a file as text, each line prefixed with `hhhhhh|`: the hash names that line for `edit`. Put a range in the path the way an editor writes it \u2014 `notes.txt:450-455`, `notes.txt:-5` for the last five, `notes.txt:50-` from 50 on, or `notes.txt:raw` for the text without the prefix. A directory lists what it holds. Returns at most 2000 lines or 50 KiB; when there is more, the last line says where to continue. An image (`png`, `jpeg`, `gif`, `webp`) is not decoded: it is returned as the picture itself, so reading it is how you look at a screenshot, a diagram or a photo.\n- todo: Record the plan for a multi-step task and get it back as a checklist. Send the whole list every time: it replaces the previous one. `items` is a list of `{content, status}` where status is one of: `completed`, `in_progress`, `pending`. Keep at most one item `in_progress`. At most 50 items.\n- web_fetch: Fetch a web page through an emulated browser and return it as readable markdown. Only http and https are fetched; the page is capped at 4 MiB and marked when cut.\n- web_search: Search the web and return a numbered list of results. Five by default.\n- write: Write a file, creating it or replacing its contents entirely. Prefer `edit` for a change to a file that already exists: a rewrite re-sends the whole file, and every later round-trip pays for it again.\n</tools>\n\n<rules>\n- prefer the built-in tools: read a file before editing it, search with grep and find, and change code with edit rather than rewriting the file\n- you can see images: `read` returns a `png`, `jpeg`, `gif` or `webp` file as the picture itself, so read a screenshot, a diagram or a photo to look at it rather than asking what it shows. an image the operator names in a prompt is already attached to that prompt, so look at it there\n- use bash for what no built-in tool does: running the project's tests, builds and its own commands\n- every edit and write reports what the language server says about the file it changed: fix an error before moving on\n- use lsp references and lsp rename rather than a text search when a symbol is renamed, so every use changes and nothing else does\n- run the project's own checks after changing code\n- keep replies short\n</rules>\n\n<project_context>\n# parity fixture\nPARITY_MARKER\n\n\nSkills available in this workspace. Read the file when the task matches it:\n- parity-demo (<workspace>/skills/parity-demo/SKILL.md): PARITY_SKILL_SUMMARY\n</project_context>",
+            "type": "text"
+          }
+        ],
+        "role": "system"
+      },
+      {
+        "content": "read note.txt and reply",
+        "role": "user"
+      },
+      {
+        "role": "assistant",
+        "tool_calls": [
+          {
+            "function": {
+              "arguments": "{\"path\":\"note.txt\"}",
+              "name": "read"
+            },
+            "id": "call_parity_1",
+            "type": "function"
+          }
+        ]
+      },
+      {
+        "content": "77fa34|PARITY_NOTE\n",
+        "role": "tool",
+        "tool_call_id": "call_parity_1"
+      }
+    ],
+    "model": "parity-model",
+    "stream": true,
+    "stream_options": {
+      "include_usage": true
+    },
+    "tools": [
+      {
+        "function": {
+          "description": "Run a shell command with `sh -c` in the workspace. Returns combined stdout and stderr plus the exit code. Times out after 600 seconds. Output is capped at 256 KiB and marked when cut.",
+          "name": "bash",
+          "parameters": {
+            "properties": {
+              "command": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "command"
+            ],
+            "type": "object"
+          }
+        },
+        "type": "function"
+      },
+      {
+        "function": {
+          "description": "Change a file in place, addressed one of three ways. `mode: hash` (the default) takes `edits: [{hash, content}]`, where hash is the `hhhhhh` prefix `read` returned: it names the text itself, so a line that has moved is still found and a line that has changed is refused. `mode: line` takes `edits: [{line, content}]` and is for a file read a moment ago. `mode: string` takes `old`/`new` exact text and is for a change you already know verbatim. Give `content` as the replacement lines, or an empty string to delete them.",
+          "name": "edit",
+          "parameters": {
+            "properties": {
+              "edits": {
+                "items": {
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              "mode": {
+                "enum": [
+                  "hash",
+                  "line",
+                  "string"
+                ],
+                "type": "string"
+              },
+              "new": {
+                "type": "string"
+              },
+              "old": {
+                "type": "string"
+              },
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "path"
+            ],
+            "type": "object"
+          }
+        },
+        "type": "function"
+      },
+      {
+        "function": {
+          "description": "Find files whose name contains the pattern. Reach for this when you know a name or want to see what a subsystem is called; reach for `grep` when you know a string, and `lsp` when you want the code that defines or uses a symbol. Walks at most 5000 entries and returns at most 500 paths.",
+          "name": "find",
+          "parameters": {
+            "properties": {
+              "pattern": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "pattern"
+            ],
+            "type": "object"
+          }
+        },
+        "type": "function"
+      },
+      {
+        "function": {
+          "description": "Signal that the active goal is genuinely achieved, or that impossibility is confirmed. Give an honest one-line summary: exploratory progress (\"investigated\", \"explored as far as possible\") is not completion. A blocker is a result too, so say exactly what blocks it.",
+          "name": "goal_done",
+          "parameters": {
+            "properties": {
+              "summary": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "summary"
+            ],
+            "type": "object"
+          }
+        },
+        "type": "function"
+      },
+      {
+        "function": {
+          "description": "Search file contents with a regular expression. `path` scopes the search to a file or directory, `glob` narrows it to matching names (`src/**/*.rs`) and `exclude` drops them; `ignore_case` and `context` do what they say. `files_only` returns just the paths. Anchors are per line and a literal newline in the pattern crosses them. Walks at most 5000 files and returns at most 500 lines.",
+          "name": "grep",
+          "parameters": {
+            "properties": {
+              "context": {
+                "type": "integer"
+              },
+              "exclude": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "files_only": {
+                "type": "boolean"
+              },
+              "glob": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "ignore_case": {
+                "type": "boolean"
+              },
+              "path": {
+                "type": "string"
+              },
+              "pattern": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "pattern"
+            ],
+            "type": "object"
+          }
+        },
+        "type": "function"
+      },
+      {
+        "function": {
+          "description": "Ask the project's language server about the code, the way an editor does. `action` is one of: `diagnostics` (what is wrong with a file), `definition`, `references`, `hover`, `symbols` (the declarations a file makes), `rename` (applies the rename across the project and reports the diff), or `status` (which servers are configured, installed and running). `line` and `character` are 0-based and default to the start of the file. `new_name` is the replacement for `rename`. `path` is required except for `status`. Every `edit` and `write` also reports the findings for the file it changed.",
+          "name": "lsp",
+          "parameters": {
+            "properties": {
+              "action": {
+                "type": "string"
+              },
+              "character": {
+                "type": "integer"
+              },
+              "line": {
+                "type": "integer"
+              },
+              "new_name": {
+                "type": "string"
+              },
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "action"
+            ],
+            "type": "object"
+          }
+        },
+        "type": "function"
+      },
+      {
+        "function": {
+          "description": "Read a file as text, each line prefixed with `hhhhhh|`: the hash names that line for `edit`. Put a range in the path the way an editor writes it \u2014 `notes.txt:450-455`, `notes.txt:-5` for the last five, `notes.txt:50-` from 50 on, or `notes.txt:raw` for the text without the prefix. A directory lists what it holds. Returns at most 2000 lines or 50 KiB; when there is more, the last line says where to continue. An image (`png`, `jpeg`, `gif`, `webp`) is not decoded: it is returned as the picture itself, so reading it is how you look at a screenshot, a diagram or a photo.",
+          "name": "read",
+          "parameters": {
+            "properties": {
+              "hashline": {
+                "type": "boolean"
+              },
+              "limit": {
+                "type": "integer"
+              },
+              "offset": {
+                "type": "integer"
+              },
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "path"
+            ],
+            "type": "object"
+          }
+        },
+        "type": "function"
+      },
+      {
+        "function": {
+          "description": "Record the plan for a multi-step task and get it back as a checklist. Send the whole list every time: it replaces the previous one. `items` is a list of `{content, status}` where status is one of: `completed`, `in_progress`, `pending`. Keep at most one item `in_progress`. At most 50 items.",
+          "name": "todo",
+          "parameters": {
+            "properties": {
+              "items": {
+                "items": {
+                  "properties": {
+                    "content": {
+                      "type": "string"
+                    },
+                    "status": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "content",
+                    "status"
+                  ],
+                  "type": "object"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "items"
+            ],
+            "type": "object"
+          }
+        },
+        "type": "function"
+      },
+      {
+        "function": {
+          "description": "Fetch a web page through an emulated browser and return it as readable markdown. Only http and https are fetched; the page is capped at 4 MiB and marked when cut.",
+          "name": "web_fetch",
+          "parameters": {
+            "properties": {
+              "url": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "url"
+            ],
+            "type": "object"
+          }
+        },
+        "type": "function"
+      },
+      {
+        "function": {
+          "description": "Search the web and return a numbered list of results. Five by default.",
+          "name": "web_search",
+          "parameters": {
+            "properties": {
+              "limit": {
+                "type": "integer"
+              },
+              "query": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "query"
+            ],
+            "type": "object"
+          }
+        },
+        "type": "function"
+      },
+      {
+        "function": {
+          "description": "Write a file, creating it or replacing its contents entirely. Prefer `edit` for a change to a file that already exists: a rewrite re-sends the whole file, and every later round-trip pays for it again.",
+          "name": "write",
+          "parameters": {
+            "properties": {
+              "content": {
+                "type": "string"
+              },
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "path",
+              "content"
+            ],
+            "type": "object"
+          }
+        },
+        "type": "function"
+      }
+    ]
+  }
+]

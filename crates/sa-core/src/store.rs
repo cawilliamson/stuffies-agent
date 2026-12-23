@@ -23,33 +23,47 @@ const SCHEMA_VERSION: i64 = 3;
 /// field that has moved.
 pub const PAYLOAD_VERSION: u64 = 1;
 
+/// why a store operation failed.
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
+    /// the database refused the statement.
     #[error("sqlite: {0}")]
     Sqlite(#[from] rusqlite::Error),
+    /// a payload could not be serialised or parsed.
     #[error("json: {0}")]
     Json(#[from] serde_json::Error),
+    /// the store path could not be created or read.
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
+    /// the connection mutex was poisoned by an earlier panic.
     #[error("store lock poisoned")]
     Lock,
+    /// no session with that id.
     #[error("session not found: {0}")]
     SessionNotFound(String),
+    /// the stored state word is not one this build knows.
     #[error("unknown session state: {0}")]
     UnknownState(String),
+    /// an event was written by a payload version this build cannot read.
     #[error(
         "{kind} event {seq} was written by payload version {version}; this build reads {expected}"
     )]
     PayloadVersion {
+        /// the event kind.
         kind: String,
+        /// the event's seq.
         seq: u64,
+        /// the version it was written with.
         version: u64,
+        /// the version this build reads.
         expected: u64,
     },
+    /// a blob the payload references is not in the table.
     #[error("blob missing: {0}")]
     MissingBlob(String),
 }
 
+/// the sqlite event log and blob table, behind one connection.
 #[derive(Clone)]
 pub struct Store {
     conn: Arc<Mutex<Connection>>,
@@ -58,34 +72,55 @@ pub struct Store {
 /// the fields needed to create a session row.
 #[derive(Debug, Clone)]
 pub struct NewSession {
+    /// the session id.
     pub id: String,
+    /// the session title.
     pub title: String,
+    /// the directory the session works in.
     pub cwd: String,
+    /// the workspace repository's id, when it is a git repository.
     pub repo_id: Option<String>,
+    /// the pinned model.
     pub model: Option<String>,
+    /// the pinned reasoning effort.
     pub effort: Option<String>,
+    /// the host that owns the session.
     pub owner_host: String,
+    /// the owner's epoch.
     pub owner_epoch: u64,
 }
 
 /// a full session row, as the daemon sees it.
 #[derive(Debug, Clone)]
 pub struct SessionRow {
+    /// the session id.
     pub id: String,
+    /// the session title.
     pub title: String,
+    /// the session this one was forked from.
     pub parent_id: Option<String>,
+    /// the lifecycle state.
     pub state: SessionState,
+    /// the host that owns the session.
     pub owner_host: String,
+    /// the owner's epoch.
     pub owner_epoch: u64,
+    /// the working directory.
     pub cwd: String,
+    /// the workspace repository's id, when it is a git repository.
     pub repo_id: Option<String>,
+    /// the pinned model.
     pub model: Option<String>,
+    /// the pinned reasoning effort.
     pub effort: Option<String>,
+    /// unix time the session was created.
     pub created_at: i64,
+    /// unix time of the last change.
     pub updated_at: i64,
 }
 
 impl SessionRow {
+    /// the summary a client lists or attaches with.
     #[must_use]
     pub fn summary(&self) -> SessionSummary {
         SessionSummary {
@@ -105,11 +140,15 @@ impl SessionRow {
 /// a turn that never reached a terminal event.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenTurn {
+    /// the session the turn belongs to.
     pub session_id: String,
+    /// the turn's id.
     pub turn_id: String,
+    /// tool call ids that never got a terminal event.
     pub pending_calls: Vec<String>,
 }
 
+/// unix time in seconds.
 #[must_use]
 pub fn now_seconds() -> i64 {
     SystemTime::now()
@@ -118,6 +157,7 @@ pub fn now_seconds() -> i64 {
 }
 
 impl Store {
+    /// opens the database at `path`, creating the parent and the schema.
     pub fn open(path: &Path) -> Result<Self, StoreError> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -126,6 +166,7 @@ impl Store {
         Self::from_connection(conn)
     }
 
+    /// a store in memory, for tests.
     pub fn open_in_memory() -> Result<Self, StoreError> {
         Self::from_connection(Connection::open_in_memory()?)
     }
@@ -146,6 +187,7 @@ impl Store {
 
     // ---- sessions ----------------------------------------------------
 
+    /// inserts a session row and returns it.
     pub fn create_session(&self, new: &NewSession) -> Result<SessionRow, StoreError> {
         let now = now_seconds();
         let conn = self.conn()?;
@@ -170,6 +212,7 @@ impl Store {
             .ok_or_else(|| StoreError::SessionNotFound(new.id.clone()))
     }
 
+    /// the session row, or `None`.
     pub fn get_session(&self, id: &str) -> Result<Option<SessionRow>, StoreError> {
         let conn = self.conn()?;
         let row = conn
@@ -184,6 +227,7 @@ impl Store {
         row.transpose()
     }
 
+    /// every session summary, newest first.
     pub fn list_sessions(&self, include_deleted: bool) -> Result<Vec<SessionSummary>, StoreError> {
         let conn = self.conn()?;
         let sql = if include_deleted {
@@ -220,22 +264,27 @@ impl Store {
         Ok(())
     }
 
+    /// updates the session's lifecycle state.
     pub fn set_session_state(&self, id: &str, state: SessionState) -> Result<(), StoreError> {
         self.set_field(id, "state", state.as_str())
     }
 
+    /// updates the session's title.
     pub fn rename_session(&self, id: &str, title: &str) -> Result<(), StoreError> {
         self.set_field(id, "title", title)
     }
 
+    /// updates the pinned reasoning effort.
     pub fn set_session_effort(&self, id: &str, effort: &str) -> Result<(), StoreError> {
         self.set_field(id, "effort", effort)
     }
 
+    /// updates the working directory.
     pub fn set_session_cwd(&self, id: &str, cwd: &str) -> Result<(), StoreError> {
         self.set_field(id, "cwd", cwd)
     }
 
+    /// updates the pinned model.
     pub fn set_session_model(&self, id: &str, model: &str) -> Result<(), StoreError> {
         self.set_field(id, "model", model)
     }
@@ -365,6 +414,7 @@ impl Store {
         Ok((events, more))
     }
 
+    /// the newest seq in the session's log, 0 when empty.
     pub fn last_seq(&self, session_id: &str) -> Result<u64, StoreError> {
         let conn = self.conn()?;
         let seq: i64 = conn.query_row(
@@ -528,6 +578,7 @@ impl Store {
 
     // ---- blobs -------------------------------------------------------
 
+    /// the blob bytes for a hash.
     pub fn get_blob(&self, hash: &str) -> Result<Vec<u8>, StoreError> {
         let conn = self.conn()?;
         let data: Option<Vec<u8>> = conn
@@ -540,6 +591,7 @@ impl Store {
         data.ok_or_else(|| StoreError::MissingBlob(hash.to_owned()))
     }
 
+    /// how many blobs the table holds.
     #[must_use]
     pub fn blob_count(&self) -> usize {
         self.conn()

@@ -15,15 +15,24 @@ use sa_core::store::Store;
 use sa_proto::error::{code, RpcError};
 use tokio::net::UnixStream;
 
+/// what the daemon needs to start: where it binds, stores and how it calls the model.
 #[derive(Debug, Clone)]
 pub struct Config {
+    /// the directory holding the socket, `$XDG_RUNTIME_DIR/stuffies-agent`.
     pub runtime_dir: PathBuf,
+    /// the socket path, `SA_SOCKET` overriding it.
     pub socket_path: PathBuf,
+    /// the state directory, `$XDG_STATE_HOME/stuffies-agent`.
     pub state_dir: PathBuf,
+    /// the sqlite database path under the state directory.
     pub db_path: PathBuf,
+    /// the model turns run on by default.
     pub model: String,
+    /// a stable fingerprint of this host, for owner fencing.
     pub host_fingerprint: String,
+    /// the deadline in seconds for one turn.
     pub turn_timeout_secs: u64,
+    /// the deadline in seconds for an auxiliary model call.
     pub aux_budget_secs: u64,
 }
 
@@ -134,12 +143,16 @@ fn gate_from_env() -> Option<sa_core::manager::Gate> {
     })
 }
 
+/// why the daemon could not start or serve.
 #[derive(Debug, thiserror::Error)]
 pub enum DaemonError {
+    /// the socket or a state path could not be opened.
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
+    /// the store could not be opened.
     #[error("store: {0}")]
     Store(#[from] sa_core::store::StoreError),
+    /// the manager refused the operation.
     #[error("manager: {0}")]
     Manager(#[from] sa_core::manager::ManagerError),
 }
@@ -170,9 +183,10 @@ async fn host(
             match provider.list_models().await {
                 Ok(models) if !models.is_empty() => {
                     tracing::info!(
+                        models = models.len(),
                         model = %models[0].id,
                         context_limit = ?models[0].context_limit,
-                        "resolved model from the endpoint"
+                        "resolved models from the endpoint"
                     );
                     discovered = models;
                     break;
@@ -183,24 +197,40 @@ async fn host(
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         }
     } else {
-        // a pinned model is still described by the endpoint: the pin says which model to
-        // use, not what its window is.
+        // a pinned model is the default, not the whole catalog: the endpoint's other models
+        // stay selectable. keep the pin first and, when the endpoint does not list it, keep
+        // it as the only known entry rather than inventing a window for it.
         let pinned = cfg.model.clone();
         let catalog = provider.list_models().await.unwrap_or_default();
-        discovered = catalog
-            .into_iter()
-            .find(|model| model.id == pinned)
-            .map_or_else(
-                || {
-                    vec![sa_core::llm::ModelInfo {
+        if catalog.is_empty() {
+            discovered.push(sa_core::llm::ModelInfo {
+                id: pinned,
+                context_limit: None,
+                effort_levels: Vec::new(),
+                default_effort: None,
+            });
+        } else {
+            let at = catalog
+                .iter()
+                .position(|model| model.id == pinned)
+                .unwrap_or(0);
+            let mut ordered = catalog;
+            if ordered[at].id == pinned {
+                let chosen = ordered.remove(at);
+                ordered.insert(0, chosen);
+            } else {
+                ordered.insert(
+                    0,
+                    sa_core::llm::ModelInfo {
                         id: pinned,
                         context_limit: None,
                         effort_levels: Vec::new(),
                         default_effort: None,
-                    }]
-                },
-                |found| vec![found],
-            );
+                    },
+                );
+            }
+            discovered = ordered;
+        }
     }
 
     // effort levels are probed once and then remembered, so a restart costs no requests.

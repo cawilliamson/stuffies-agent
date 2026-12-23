@@ -22,21 +22,28 @@ use crate::store::StoreError;
 /// instant, long enough not to spin.
 const CANCEL_POLL: std::time::Duration = std::time::Duration::from_millis(25);
 
+/// a boxed, sendable future, so the tool trait stays object-safe without an async-trait dep.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+/// why a turn failed.
 #[derive(Debug, thiserror::Error)]
 pub enum AgentError {
+    /// the model endpoint failed.
     #[error("llm: {0}")]
     Llm(#[from] crate::llm::LlmError),
+    /// the event log refused a write.
     #[error("store: {0}")]
     Store(#[from] StoreError),
+    /// the turn was cancelled by the operator.
     #[error("cancelled")]
     Cancelled,
 }
 
 /// where the agent writes its events.
 pub trait EventSink: Send + Sync {
+    /// appends one event and returns its seq.
     fn append(&self, kind: &str, payload: &Value) -> Result<u64, StoreError>;
+    /// whether the operator has asked the turn to stop.
     fn is_cancelled(&self) -> bool;
 
     /// the next message the operator sent while this turn was running, if any. the loop
@@ -53,15 +60,20 @@ pub trait EventSink: Send + Sync {
 /// show it rather than burying it in the output text.
 #[derive(Debug, Clone)]
 pub struct ToolOutcome {
+    /// what the tool printed or returned.
     pub output: String,
+    /// the process exit code, for tools that run one.
     pub exit_code: Option<i32>,
     /// pictures the call produced. a tool that answers with an image answers with the image,
     /// not with a description of it, and the log keeps it so the next turn still has it.
     pub images: Vec<sa_proto::session::ImageAttachment>,
 }
 
+/// executes tool calls. the registry is the daemon's; tests use [`EmptyTools`].
 pub trait ToolExecutor: Send + Sync {
+    /// the tool schemas advertised to the model.
     fn specs(&self) -> Vec<ToolSpec>;
+    /// runs one call to completion.
     fn execute(&self, call: ToolCall) -> BoxFuture<'_, Result<ToolOutcome, String>>;
 
     /// the same call, reporting output as it arrives.
@@ -80,6 +92,7 @@ pub trait ToolExecutor: Send + Sync {
 /// where a tool's output goes while the tool is still running, so the operator sees a long
 /// command working rather than a blank frame until it ends.
 pub trait OutputSink: Send + Sync {
+    /// a chunk of output as it arrives.
     fn output(&self, call_id: &str, chunk: &str);
     /// a tool that has something to record beyond its output, like the end of a goal. a
     /// sink that only carries text keeps the default and loses nothing.
@@ -115,6 +128,7 @@ impl OutputSink for ToolStream<'_> {
     }
 }
 
+/// a tool set that has no tools; every call is refused as unknown.
 pub struct EmptyTools;
 
 impl ToolExecutor for EmptyTools {
@@ -127,18 +141,27 @@ impl ToolExecutor for EmptyTools {
     }
 }
 
+/// one turn's inputs, as the agent loop needs them.
 #[derive(Debug, Clone)]
 pub struct TurnRequest {
+    /// the turn's id, stamped on every event it writes.
     pub turn_id: String,
+    /// the operator's prompt for this turn.
     pub prompt: String,
+    /// the model to stream from.
     pub model: String,
     /// the session's workspace. the daemon serves many workspaces, so its own cwd is
     /// meaningless to a turn.
     pub workspace: String,
+    /// the events before this turn, as replayed from the log.
     pub history: Vec<Event>,
+    /// the summary a previous compaction left.
     pub compaction_summary: Option<String>,
+    /// the injected context for the workspace, if any.
     pub context: Option<String>,
+    /// the cap on output tokens for this turn's model calls.
     pub max_tokens: Option<u64>,
+    /// the reasoning effort to ask the endpoint for.
     pub reasoning_effort: Option<String>,
     /// continue the final assistant message instead of answering a new prompt.
     pub continue_final: bool,
@@ -146,13 +169,18 @@ pub struct TurnRequest {
     pub images: Vec<sa_proto::session::ImageAttachment>,
 }
 
+/// how a turn ended.
 #[derive(Debug, Clone)]
 pub struct TurnOutcome {
+    /// why the model stopped: `stop`, `tool_use`, `length` or `cancelled`.
     pub finish_reason: String,
+    /// token usage summed over the turn's model calls.
     pub usage: Usage,
+    /// the final assistant text.
     pub text: String,
 }
 
+/// the turn loop: transcript, model stream, tool calls and the event log.
 pub struct Agent {
     provider: Arc<dyn Provider>,
     tools: Arc<dyn ToolExecutor>,
@@ -160,6 +188,7 @@ pub struct Agent {
 }
 
 impl Agent {
+    /// an agent over a provider, a tool executor and an event sink.
     #[must_use]
     pub fn new(
         provider: Arc<dyn Provider>,
@@ -205,6 +234,7 @@ impl Agent {
             .map_or_else(|| Err(AgentError::Cancelled), Ok)
     }
 
+    /// runs one turn to completion: model calls, tool calls and events, until it ends.
     pub async fn run_turn(&self, request: TurnRequest) -> Result<TurnOutcome, AgentError> {
         let (system, mut messages) = self.build_transcript(&request)?;
         let mut usage = Usage {

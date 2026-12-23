@@ -25,8 +25,17 @@ impl Harness {
     }
 
     async fn start_with_models(script: Vec<Vec<Delta>>, models: Vec<String>) -> Self {
+        Self::start_with_models_pinned(script, models, "").await
+    }
+
+    async fn start_with_models_pinned(
+        script: Vec<Vec<Delta>>,
+        models: Vec<String>,
+        pinned: &str,
+    ) -> Self {
         let dir = tempfile::tempdir().expect("tempdir");
-        let cfg = Config::at(dir.path());
+        let mut cfg = Config::at(dir.path());
+        cfg.model = pinned.to_owned();
         let socket = cfg.socket_path.clone();
         let (stop, wait) = tokio::sync::oneshot::channel();
         let provider: Arc<dyn Provider> =
@@ -773,6 +782,60 @@ async fn the_daemon_resolves_the_real_model_from_the_endpoint() {
         models["result"][0]["id"], "deepseek-v4-1-flash-1017-ablit",
         "model.list must report what the endpoint serves: {models}"
     );
+
+    let _ = session;
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn a_pinned_model_does_not_hide_the_endpoint_catalog() {
+    let served = [
+        "deepseek-v4-1-flash-1214",
+        "deepseek-v4-1-flash-1214-ablit",
+        "deepseek-v4-1-flash-1214-derisked",
+        "deepseek-v4-1-flash-1214-lessthink",
+    ];
+    let models: Vec<String> = served.iter().map(|id| (*id).to_owned()).collect();
+    let pinned = "deepseek-v4-1-flash-1214-ablit";
+    let daemon = Harness::start_with_models_pinned(Vec::new(), models, pinned).await;
+    let mut client = daemon.connect().await;
+    let cwd = daemon.root().display().to_string();
+
+    let created = call(
+        &mut client,
+        1,
+        "session.create",
+        json!({"cwd": cwd, "title": "t"}),
+    )
+    .await;
+    let session = created["result"]["session_id"]
+        .as_str()
+        .expect("session id")
+        .to_owned();
+
+    let list = call(&mut client, 2, "session.list", json!({})).await;
+    let model = list["result"][0]["model"].as_str().unwrap_or_default();
+    assert_eq!(model, pinned, "the session must default to the pin: {list}");
+
+    let listed = call(&mut client, 3, "model.list", json!({})).await;
+    let ids: Vec<&str> = listed["result"]
+        .as_array()
+        .expect("model.list array")
+        .iter()
+        .filter_map(|entry| entry["id"].as_str())
+        .collect();
+    assert_eq!(ids[0], pinned, "the pin must lead the catalog: {listed}");
+    assert_eq!(
+        ids.len(),
+        served.len(),
+        "every served model must be listed: {listed}"
+    );
+    for id in served {
+        assert!(
+            ids.contains(&id),
+            "{id} is missing from model.list: {listed}"
+        );
+    }
 
     let _ = session;
     daemon.stop().await;

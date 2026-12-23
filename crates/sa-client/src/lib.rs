@@ -15,19 +15,27 @@ use serde_json::Value;
 use tokio::net::UnixStream;
 use tokio_util::codec::{Framed, LinesCodec};
 
+/// why a client call failed.
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
+    /// the socket could not be reached or read.
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
+    /// the daemon answered with an rpc error.
     #[error("rpc: {0}")]
     Rpc(#[from] RpcError),
+    /// the daemon's answer did not match the method's result shape.
     #[error("protocol: {0}")]
     Protocol(String),
+    /// the daemon closed the connection before answering.
     #[error("daemon closed the connection")]
     Closed,
+    /// the daemon did not answer within [`CALL_TIMEOUT`].
     #[error("no answer to {method} within {}s", after.as_secs())]
     Timeout {
+        /// the method that was waited on.
         method: String,
+        /// how long the call waited.
         after: std::time::Duration,
     },
 }
@@ -44,6 +52,7 @@ pub async fn connect_raw(path: &Path) -> Result<UnixStream, ClientError> {
     Ok(UnixStream::connect(path).await?)
 }
 
+/// a connection to the daemon: one framed socket, a request counter and a timeout.
 pub struct Client {
     framed: Framed<UnixStream, LinesCodec>,
     next_id: i64,
@@ -214,6 +223,7 @@ impl Client {
         }
     }
 
+    /// handshake and ping the daemon.
     pub async fn ping(&mut self) -> Result<PingResult, ClientError> {
         let value = self
             .call("ping", Value::Object(serde_json::Map::new()))

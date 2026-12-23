@@ -20,6 +20,7 @@ pub fn default_runtime_dir() -> PathBuf {
         })
 }
 
+/// the default socket path under the runtime directory, overridden by `SA_SOCKET`.
 #[must_use]
 pub fn default_socket_path() -> PathBuf {
     default_runtime_dir().join(SOCKET_FILE)

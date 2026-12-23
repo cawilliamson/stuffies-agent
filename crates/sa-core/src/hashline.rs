@@ -132,15 +132,18 @@ fn content_of(line: &str) -> Option<&str> {
 /// one line to replace, named by the hash of the text it must currently hold.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Edit {
+    /// the hash of the line's current text.
     pub hash: String,
     /// the line the model thinks it is on. a hint only: the hash decides.
     pub line: Option<usize>,
+    /// the text that replaces the line.
     pub content: String,
 }
 
 /// what an edit wrote.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Applied {
+    /// the file's contents after the edit.
     pub source: String,
     /// the lines it replaced, 1-based, in the file as it was written.
     pub changed: Vec<usize>,
@@ -149,6 +152,7 @@ pub struct Applied {
 /// why an edit was refused, and where to look.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Failure {
+    /// why the edit was refused.
     pub message: String,
     /// the line the model was aiming at, when it said, so the caller can show it what is
     /// there now.

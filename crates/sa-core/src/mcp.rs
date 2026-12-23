@@ -28,10 +28,13 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// the deadline for one tool call when the configuration does not set one.
 pub const DEFAULT_TIMEOUT_SECS: u64 = 60;
 
+/// why an mcp server could not be used.
 #[derive(Debug, thiserror::Error)]
 pub enum McpError {
+    /// the configuration file or an entry was malformed.
     #[error("config: {0}")]
     Config(String),
+    /// the child process or transport failed.
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -39,20 +42,28 @@ pub enum McpError {
 /// one configured server, in the shape other mcp clients use.
 #[derive(Debug, Clone, Deserialize)]
 pub struct ServerEntry {
+    /// the program to spawn for a stdio server.
     #[serde(default)]
     pub command: Option<String>,
+    /// the arguments passed to the program.
     #[serde(default)]
     pub args: Vec<String>,
+    /// extra environment for the child.
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    /// the child's working directory.
     #[serde(default)]
     pub cwd: Option<String>,
+    /// the endpoint for an http server.
     #[serde(default)]
     pub url: Option<String>,
+    /// headers sent with every http request.
     #[serde(default)]
     pub headers: BTreeMap<String, String>,
+    /// the deadline in seconds for one call.
     #[serde(default = "default_timeout")]
     pub timeout: u64,
+    /// whether the server is tried at all.
     #[serde(default = "default_enabled")]
     pub enabled: bool,
 }
@@ -68,6 +79,7 @@ const fn default_enabled() -> bool {
 /// the file, in the format every other mcp client uses.
 #[derive(Debug, Default, Deserialize)]
 pub struct Config {
+    /// the configured servers, by name.
     #[serde(rename = "mcpServers", default)]
     pub servers: BTreeMap<String, ServerEntry>,
 }
@@ -107,9 +119,12 @@ impl Config {
     }
 }
 
+/// how an mcp server is reached.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Transport {
+    /// a child process speaking mcp over stdin/stdout.
     Stdio,
+    /// a streamable http endpoint.
     Http,
 }
 
@@ -159,8 +174,11 @@ pub fn expand(value: &str) -> String {
 /// one server as the operator sees it.
 #[derive(Debug, Clone)]
 pub struct ServerStatus {
+    /// the server's configured name.
     pub name: String,
+    /// `stdio` or `http`.
     pub transport: &'static str,
+    /// the tool names it exposes.
     pub tools: Vec<String>,
     /// absent when the server connected.
     pub error: Option<String>,

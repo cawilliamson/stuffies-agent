@@ -43,17 +43,22 @@ pub const CHARS_PER_TOKEN: u64 = 4;
 /// log without holding all of it in memory at once.
 pub const USAGE_PAGE: usize = 5_000;
 
+/// why a manager operation failed.
 #[derive(Debug, thiserror::Error)]
 pub enum ManagerError {
+    /// the store refused the operation.
     #[error("store: {0}")]
     Store(#[from] StoreError),
+    /// the request itself was refused with an rpc error.
     #[error("rpc: {0}")]
     Rpc(#[from] RpcError),
+    /// the model endpoint failed.
     #[error("llm: {0}")]
     Llm(#[from] crate::llm::LlmError),
 }
 
 impl ManagerError {
+    /// folds the error into the wire shape a client sees.
     #[must_use]
     pub fn into_rpc(self) -> RpcError {
         match self {
@@ -68,13 +73,19 @@ fn not_found(id: &str) -> RpcError {
     RpcError::new(code::SESSION_NOT_FOUND, format!("session not found: {id}"))
 }
 
+/// the manager's dependencies and limits.
 pub struct ManagerConfig {
+    /// a stable fingerprint of this host, for owner fencing.
     pub host_fingerprint: String,
+    /// the model provider every turn streams from.
     pub provider: Arc<dyn Provider>,
+    /// the cap on output tokens per model call.
     pub max_tokens: Option<u64>,
+    /// the directory holding the per-workspace lock files.
     pub lock_dir: PathBuf,
     /// where checkpoints live. outside the workspace, always (spec 8.4).
     pub checkpoint_dir: PathBuf,
+    /// the deadline in seconds for one turn.
     pub turn_timeout_secs: u64,
     /// how long an auxiliary model call (title, compaction) may take before it is abandoned.
     /// without this a stalled provider blocks the turn before the agent even starts.
@@ -97,7 +108,9 @@ pub struct ManagerConfig {
 /// a workspace's own verification command, and the line it prints when it passed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Gate {
+    /// the shell command the workspace runs to prove itself.
     pub command: String,
+    /// the line the command prints when it passed.
     pub ok_line: String,
 }
 
@@ -149,19 +162,28 @@ struct Inner {
 /// what the goal loop knows about a session, read back from its own log.
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct GoalStatus {
+    /// whether the goal loop is running.
     pub active: bool,
+    /// the goal as the operator stated it.
     pub text: String,
+    /// how many nudge turns have run.
     pub iterations: u32,
+    /// the cap on nudges.
     pub max_iterations: u32,
+    /// the closing summary, once it has ended.
     pub summary: Option<String>,
 }
 
 /// what a caller asks a turn to be.
 #[derive(Debug, Clone, Copy)]
 pub struct NewTurn<'a> {
+    /// the session to run in.
     pub session_id: &'a str,
+    /// the prompt to answer.
     pub prompt: &'a str,
+    /// images attached to the prompt.
     pub images: &'a [sa_proto::session::ImageAttachment],
+    /// run without holding a client connection open.
     pub detach: bool,
     /// the client that asked, when one did.
     pub client: Option<&'a str>,
@@ -208,6 +230,10 @@ struct TurnRun {
     continue_final: bool,
 }
 
+/// the live daemon state: the store, the config and what is running now.
+///
+/// every method acquires `inner` briefly; a turn does its model call and tool work without
+/// holding it, so one stalled endpoint cannot block another session.
 pub struct Manager {
     store: Store,
     config: Arc<ManagerConfig>,
@@ -215,6 +241,7 @@ pub struct Manager {
 }
 
 impl Manager {
+    /// a manager over the store and the configuration.
     #[must_use]
     pub fn new(store: Store, config: Arc<ManagerConfig>) -> Self {
         Self {
@@ -224,6 +251,7 @@ impl Manager {
         }
     }
 
+    /// the store this manager reads and writes.
     #[must_use]
     pub const fn store(&self) -> &Store {
         &self.store
@@ -237,6 +265,7 @@ impl Manager {
 
     // ---- connections ------------------------------------------------
 
+    /// registers a connection and returns the channel its events are pushed to.
     pub fn register_connection(&self) -> Result<(u64, mpsc::Receiver<Value>), ManagerError> {
         let (tx, rx) = mpsc::channel(CLIENT_QUEUE);
         let mut inner = self.lock()?;
@@ -246,6 +275,7 @@ impl Manager {
         Ok((id, rx))
     }
 
+    /// forgets a connection and its subscriptions.
     pub fn drop_connection(&self, conn: u64) {
         if let Ok(mut inner) = self.inner.lock() {
             inner.conns.remove(&conn);
@@ -300,6 +330,7 @@ impl Manager {
 
     // ---- events -----------------------------------------------------
 
+    /// appends an event and pushes it to the session's subscribers.
     pub fn append(&self, session_id: &str, kind: &str, payload: &Value) -> Result<u64, StoreError> {
         // the store stamps the payload version and hands back what it wrote, so what is pushed
         // to a subscriber is exactly what a replay of the log will show.
@@ -310,6 +341,7 @@ impl Manager {
 
     // ---- sessions ---------------------------------------------------
 
+    /// creates a session in `cwd`, named after the title or the directory.
     pub fn create_session(
         &self,
         cwd: &str,
@@ -504,6 +536,7 @@ impl Manager {
             .map(|model| model.unwrap_or_else(|| self.default_model()))
     }
 
+    /// every session summary, with the effort a turn would actually use.
     pub fn list_sessions(
         &self,
         include_deleted: bool,
@@ -574,12 +607,14 @@ impl Manager {
         Ok(())
     }
 
+    /// renames a session and records the change.
     pub fn rename_session(&self, id: &str, title: &str) -> Result<(), ManagerError> {
         self.store.rename_session(id, title)?;
         self.append(id, kinds::SESSION_RENAMED, &json!({"title": title}))?;
         Ok(())
     }
 
+    /// deletes a session, refusing while it has a turn in flight.
     pub fn delete_session(&self, id: &str) -> Result<(), ManagerError> {
         if self.lock()?.turns.contains_key(id) {
             return Err(ManagerError::Rpc(RpcError::new(
@@ -668,6 +703,7 @@ impl Manager {
         Ok(files)
     }
 
+    /// token totals for the session, summed from the log.
     pub fn usage(&self, id: &str) -> Result<Usage, ManagerError> {
         let mut usage = Usage {
             prompt_tokens: 0,
@@ -727,6 +763,7 @@ impl Manager {
         })
     }
 
+    /// a page of the session's events, bounded by seq and count.
     pub fn replay(
         &self,
         session_id: &str,
@@ -745,6 +782,7 @@ impl Manager {
         })
     }
 
+    /// subscribes a connection to a session's events, returning the subscription id.
     pub fn subscribe(
         &self,
         conn: u64,
@@ -765,6 +803,7 @@ impl Manager {
         Ok(id)
     }
 
+    /// ends a subscription.
     pub fn unsubscribe(&self, id: u64) {
         if let Ok(mut inner) = self.inner.lock() {
             inner.subs.remove(&id);
@@ -773,6 +812,7 @@ impl Manager {
 
     // ---- turns ------------------------------------------------------
 
+    /// starts a turn, resuming an interrupted one when asked.
     pub fn start_turn(
         self: &Arc<Self>,
         request: &NewTurn<'_>,
@@ -1249,6 +1289,7 @@ impl Manager {
         }
     }
 
+    /// asks the running turn, if any, to stop.
     pub fn cancel_turn(&self, session_id: &str) -> Result<(), ManagerError> {
         let inner = self.lock()?;
         let Some(turn) = inner.turns.get(session_id) else {
@@ -1258,6 +1299,7 @@ impl Manager {
         Ok(())
     }
 
+    /// what the session is doing now: its running turn and since when.
     pub fn turn_status(&self, session_id: &str) -> TurnStatus {
         let running = self.lock().ok().and_then(|inner| {
             inner
@@ -1577,17 +1619,49 @@ impl Manager {
         if let Some(summary) = &previous {
             let _ = writeln!(transcript, "summary so far: {summary}");
         }
+        let mut tool_names: HashMap<String, String> = HashMap::new();
         for event in &folding {
             match event.kind.as_str() {
-                kinds::TURN_STARTED => {
+                kinds::TURN_STARTED | kinds::TURN_STEERED => {
                     if let Some(prompt) = event.payload.get("prompt").and_then(Value::as_str) {
                         let _ = write!(transcript, "\nuser: {prompt}\n\n");
                     }
                 }
                 kinds::LLM_COMPLETED => {
                     if let Some(text) = event.payload.get("text").and_then(Value::as_str) {
-                        let _ = writeln!(transcript, "assistant: {text}");
+                        if !text.is_empty() {
+                            let _ = writeln!(transcript, "assistant: {text}");
+                        }
                     }
+                }
+                kinds::TOOL_REQUESTED => {
+                    let id = event.payload["call_id"].as_str().unwrap_or_default();
+                    let name = event.payload["tool"].as_str().unwrap_or_default();
+                    if !id.is_empty() && !name.is_empty() {
+                        tool_names.insert(id.to_owned(), name.to_owned());
+                        let args = event.payload["args"].to_string();
+                        let _ = writeln!(transcript, "assistant called {name}({args})");
+                    }
+                }
+                kinds::TOOL_COMPLETED => {
+                    let id = event.payload["call_id"].as_str().unwrap_or_default();
+                    let name = tool_names.get(id).map_or("tool", String::as_str);
+                    let content = event.payload["output"].as_str().map_or_else(
+                        || {
+                            format!(
+                                "error: {}",
+                                event.payload["error"].as_str().unwrap_or("failed")
+                            )
+                        },
+                        str::to_owned,
+                    );
+                    let _ = writeln!(transcript, "tool {name} returned: {content}");
+                }
+                kinds::TOOL_FAILED => {
+                    let id = event.payload["call_id"].as_str().unwrap_or_default();
+                    let name = tool_names.get(id).map_or("tool", String::as_str);
+                    let error = event.payload["error"].as_str().unwrap_or("failed");
+                    let _ = writeln!(transcript, "tool {name} failed: {error}");
                 }
                 _ => {}
             }

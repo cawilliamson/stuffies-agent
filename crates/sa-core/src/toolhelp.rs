@@ -50,7 +50,9 @@ const SYNONYMS: &[(&str, &str)] = &[
 /// the arguments a call was accepted with, plus the corrections that were applied so the
 /// model can see what it should have written.
 pub struct Checked {
+    /// the arguments as they were accepted, with any corrections applied.
     pub args: Value,
+    /// what the model should have written, one line per correction.
     pub notes: Vec<String>,
 }
 

@@ -27,6 +27,7 @@ pub struct ConnState {
 }
 
 impl ConnState {
+    /// a fresh connection, not yet handshaken.
     #[must_use]
     pub const fn new(conn: u64) -> Self {
         Self {
@@ -36,28 +37,33 @@ impl ConnState {
         }
     }
 
+    /// whether `hello` has been accepted on this connection.
     #[must_use]
     pub const fn is_handshaken(&self) -> bool {
         self.handshaken
     }
 
+    /// the connection's id, as the manager registers it.
     #[must_use]
     pub const fn conn(&self) -> u64 {
         self.conn
     }
 
+    /// the client's name from `hello`, or `unknown` before it.
     #[must_use]
     pub fn client(&self) -> &str {
         self.client.as_deref().unwrap_or("unknown")
     }
 }
 
+/// the one place every protocol method is implemented.
 pub struct Dispatcher {
     started: Instant,
     manager: Arc<Manager>,
 }
 
 impl Dispatcher {
+    /// a dispatcher over the manager, with uptime starting now.
     #[must_use]
     pub fn new(manager: Arc<Manager>) -> Self {
         Self {
@@ -66,6 +72,7 @@ impl Dispatcher {
         }
     }
 
+    /// seconds since the dispatcher started.
     #[must_use]
     pub fn uptime_seconds(&self) -> u64 {
         self.started.elapsed().as_secs()

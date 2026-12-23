@@ -28,8 +28,11 @@ pub const MAX_RESULTS: usize = 20;
 /// one search hit, as the search endpoint reported it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SearchResult {
+    /// the page's title.
     pub title: String,
+    /// the page's url.
     pub url: String,
+    /// the excerpt the search endpoint returned.
     pub snippet: String,
 }
 

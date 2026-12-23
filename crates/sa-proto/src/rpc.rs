@@ -38,21 +38,29 @@ impl<'de> Deserialize<'de> for JsonRpc {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Id {
+    /// a numeric request id.
     Number(i64),
+    /// a string request id.
     String(String),
 }
 
+/// one json-rpc request or notification.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Request {
+    /// always `"2.0"`.
     pub jsonrpc: JsonRpc,
+    /// absent on a notification.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<Id>,
+    /// the method name.
     pub method: String,
+    /// the method's params, omitted when there are none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub params: Option<Value>,
 }
 
 impl Request {
+    /// a request with an id, so the daemon answers.
     #[must_use]
     pub fn new(id: Id, method: impl Into<String>, params: Option<Value>) -> Self {
         Self {
@@ -63,24 +71,31 @@ impl Request {
         }
     }
 
+    /// whether the request omits an id and is therefore a notification.
     #[must_use]
     pub const fn is_notification(&self) -> bool {
         self.id.is_none()
     }
 }
 
+/// one json-rpc response: a result or an error, never both.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Response {
+    /// always `"2.0"`.
     pub jsonrpc: JsonRpc,
+    /// the id of the request answered, absent for a parse error.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<Id>,
+    /// the result, omitted when the response is an error.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub result: Option<Value>,
+    /// the error, omitted when the response is a result.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<RpcError>,
 }
 
 impl Response {
+    /// a successful response carrying `result`.
     #[must_use]
     pub const fn ok(id: Option<Id>, result: Value) -> Self {
         Self {
@@ -91,6 +106,7 @@ impl Response {
         }
     }
 
+    /// an error response carrying `error`.
     #[must_use]
     pub const fn err(id: Option<Id>, error: RpcError) -> Self {
         Self {
@@ -122,14 +138,20 @@ impl Response {
 /// parameters of the mandatory first message on every connection.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HelloParams {
+    /// the protocol version the client speaks.
     pub protocol: u32,
+    /// the client's name, e.g. `sa` or `sa-tui`.
     pub client: String,
+    /// the client's own version string.
     pub client_version: String,
 }
 
+/// the daemon's answer to `hello`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HelloResult {
+    /// the protocol version the daemon speaks.
     pub protocol: u32,
+    /// the daemon's package version.
     pub version: String,
     /// the commit the daemon was built from.
     #[serde(default)]
@@ -139,8 +161,11 @@ pub struct HelloResult {
 /// `ping` result. `uptime_seconds` is monotonic daemon uptime, not wall clock.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PingResult {
+    /// the daemon's package version.
     pub version: String,
+    /// monotonic uptime in seconds.
     pub uptime_seconds: u64,
+    /// how many sessions the daemon holds.
     pub sessions: u64,
     /// the commit the daemon was built from.
     #[serde(default)]

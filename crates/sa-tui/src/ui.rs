@@ -312,6 +312,7 @@ fn suggestion_list(frame: &mut Frame<'_>, above: Rect, title: &str, items: Vec<S
 /// the glyph a tab's close button is drawn with, and the new-tab button's own.
 pub const CLOSE_GLYPH: &str = "\u{2715}";
 const CLOSE_CELLS: usize = 4;
+/// the glyph on the button that opens a new tab.
 pub const NEW_TAB_GLYPH: &str = "+";
 const NEW_TAB_CELLS: usize = 3;
 
@@ -415,6 +416,7 @@ fn tab_chips(app: &App, width: u16) -> Vec<Chip> {
     chips
 }
 
+/// the tab strip: every tab's chip, its close button and the new-tab button.
 #[must_use]
 pub fn tab_bar(app: &App, width: u16) -> Line<'static> {
     let spans: Vec<Span<'static>> = tab_chips(app, width)
@@ -903,11 +905,15 @@ pub fn attachment_preview(frame: &mut Frame<'_>, app: &mut App) {
 
 /// the screen's regions, so a click can be mapped to what it landed on.
 pub struct Regions {
+    /// the tab strip.
     pub tabs: Rect,
+    /// the transcript pane.
     pub transcript: Rect,
     /// the queued messages, empty when there are none.
     pub queue: Rect,
+    /// the prompt composer.
     pub composer: Rect,
+    /// the status bar.
     pub status: Rect,
 }
 
@@ -953,7 +959,9 @@ pub enum Hit {
     Scrollbar,
     /// the transcript, which scrolls.
     Transcript,
+    /// the prompt composer.
     Composer,
+    /// the status bar.
     Status,
 }
 

@@ -15,12 +15,16 @@ use tokio_util::codec::{Framed, LinesCodec};
 /// deadline for the mandatory first frame.
 pub const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// why a connection ended before serving.
 #[derive(Debug, thiserror::Error)]
 pub enum ConnError {
+    /// the socket failed to read or write.
     #[error("io: {0}")]
     Io(#[from] io::Error),
+    /// the first frame was not `hello` within [`HANDSHAKE_TIMEOUT`].
     #[error("client did not send hello within {}s", HANDSHAKE_TIMEOUT.as_secs())]
     HandshakeTimeout,
+    /// a line could not be framed or parsed.
     #[error("framing: {0}")]
     Framing(String),
 }

@@ -87,10 +87,17 @@ wreq = { version = "0.16", default-features = false, features = ["brotli", "char
 wreq-util = { version = "0.2", default-features = false, features = ["emulation", "tokio-rt"] }
 
 [workspace.lints.rust]
+# the code documents itself: every public item carries a doc comment, every module a
+# `//!` header. rustdoc is generated from the source, so it cannot drift from it.
+missing_docs = "deny"
 # rust_2018_idioms already covers trivial_casts, trivial_numeric_casts,
 # unreachable_pub, unused_qualifications and missing_debug_implementations.
 rust_2018_idioms = { level = "deny", priority = -1 }
 unsafe_code = "forbid"
+
+[workspace.lints.rustdoc]
+broken_intra_doc_links = "deny"
+private_intra_doc_links = "deny"
 
 [workspace.lints.clippy]
 all = { level = "deny", priority = -1 }

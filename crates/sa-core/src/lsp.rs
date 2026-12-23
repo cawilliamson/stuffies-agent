@@ -44,16 +44,26 @@ pub const SETTLE: Duration = Duration::from_millis(2500);
 /// how many findings a tool result carries.
 pub const MAX_FINDINGS: usize = 40;
 
+/// why a language-server operation failed.
 #[derive(Debug, thiserror::Error)]
 pub enum LspError {
+    /// the server table could not be read or was invalid.
     #[error("config: {0}")]
     Config(String),
+    /// the child process could not be started or spoken to.
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
+    /// no configured server covers the file.
     #[error("no language server covers {0}")]
     NoServer(String),
+    /// a server failed while answering.
     #[error("{server}: {error}")]
-    Server { server: String, error: String },
+    Server {
+        /// the server's name.
+        server: String,
+        /// what went wrong.
+        error: String,
+    },
 }
 
 /// asks a server what version it is, blocking.
@@ -105,8 +115,11 @@ fn version_token(text: &str) -> Option<String> {
 /// one configured language server, as the list command reports it.
 #[derive(Debug, Clone)]
 pub struct ServerStatus {
+    /// the server's configured name.
     pub name: String,
+    /// whether its command is on the path.
     pub installed: bool,
+    /// whether this daemon has it running.
     pub running: bool,
     /// what the server says its version is, when it can be asked cheaply.
     pub version: Option<String>,
@@ -115,19 +128,25 @@ pub struct ServerStatus {
 /// one language server, in the shape `oh-my-pi`'s `defaults.json` uses.
 #[derive(Debug, Clone, Deserialize)]
 pub struct ServerEntry {
+    /// the program to spawn.
     pub command: String,
+    /// the arguments passed to the program.
     #[serde(default)]
     pub args: Vec<String>,
+    /// the files it is asked about.
     #[serde(rename = "fileTypes", default)]
     pub file_types: Vec<String>,
+    /// the files that mark a workspace root for it.
     #[serde(rename = "rootMarkers", default)]
     pub root_markers: Vec<String>,
+    /// the `initializationOptions` sent at startup.
     #[serde(rename = "initOptions", default)]
     pub init_options: Value,
     /// a checker that only reports, rather than a server that also navigates. a
     /// navigator is preferred for a file both could serve.
     #[serde(rename = "isLinter", default)]
     pub is_linter: bool,
+    /// whether the server is started at all.
     #[serde(default = "default_enabled")]
     pub enabled: bool,
 }
@@ -139,6 +158,7 @@ const fn default_enabled() -> bool {
 /// the whole table, keyed by the name the model and the logs use.
 #[derive(Debug, Default, Deserialize)]
 pub struct Config {
+    /// the configured servers, by name.
     #[serde(default)]
     pub servers: BTreeMap<String, ServerEntry>,
 }
@@ -505,11 +525,16 @@ fn holds_marker(dir: &Path, marker: &str) -> bool {
     )
 }
 
+/// how serious a finding is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Severity {
+    /// a hint.
     Hint,
+    /// informational.
     Information,
+    /// a warning.
     Warning,
+    /// an error.
     Error,
 }
 
@@ -527,11 +552,17 @@ impl Severity {
 /// one problem a server reports.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Finding {
+    /// the file the finding is in.
     pub path: String,
+    /// 1-based line.
     pub line: u32,
+    /// 1-based column.
     pub column: u32,
+    /// how serious the server says it is.
     pub severity: Severity,
+    /// what the server reported.
     pub message: String,
+    /// the server or lint that produced it.
     pub source: String,
 }
 

@@ -324,11 +324,17 @@ const PROSE_PREVIEW: usize = 12;
 /// lines moved per wheel notch.
 const WHEEL_STEP: i32 = 3;
 
+/// primary text colour.
 pub const INK: Color = Color::Rgb(0xc8, 0xd0, 0xdc);
+/// secondary text colour.
 pub const DIM: Color = Color::Rgb(0x6c, 0x76, 0x86);
+/// faintest text colour, for chrome.
 pub const FAINT: Color = Color::Rgb(0x44, 0x4c, 0x58);
+/// accent colour for selected items.
 pub const ACCENT: Color = Color::Rgb(0x8a, 0xc8, 0xff);
+/// the colour of a good outcome.
 pub const OK: Color = Color::Rgb(0x7f, 0xc7, 0x9a);
+/// the colour of a failed outcome.
 pub const BAD: Color = Color::Rgb(0xe8, 0x7c, 0x7c);
 
 /// shown in the transcript while a turn runs. one is picked per turn, so it reads as the
@@ -449,21 +455,31 @@ pub fn working_word() -> String {
         .to_owned()
 }
 
+/// who a transcript entry came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
+    /// the operator's prompt.
     User,
+    /// the model's reply.
     Assistant,
+    /// a tool call, as the model asked for it.
     Tool,
+    /// what a tool returned.
     ToolOutput,
     /// the model's reasoning trace.
     Thinking,
+    /// a notice from the daemon, not the model.
     System,
+    /// an error shown in the transcript.
     Error,
 }
 
+/// one line of the transcript, with what produced it.
 #[derive(Debug, Clone)]
 pub struct Entry {
+    /// who it came from.
     pub role: Role,
+    /// the text shown.
     pub text: String,
     /// for tool entries: which tool ran.
     pub tool: Option<String>,
@@ -498,7 +514,9 @@ impl Entry {
 /// what an endpoint reports about one model it serves.
 #[derive(Debug, Clone, Default)]
 pub struct ServedModel {
+    /// the context window the endpoint reports, when it reports one.
     pub context_limit: Option<u64>,
+    /// the reasoning effort levels the endpoint accepts.
     pub effort_levels: Vec<String>,
 }
 
@@ -507,26 +525,37 @@ pub struct ServedModel {
 pub struct Cache {
     /// matches [`Tab::content_rev`]: the render is reused while these agree.
     pub content_rev: u64,
+    /// the pane width the lines were rendered at.
     pub width: u16,
+    /// the rendered lines.
     pub lines: Vec<Line<'static>>,
 }
 
+/// what the status bar shows.
 #[derive(Debug, Clone, Default)]
 pub struct Status {
+    /// the model this tab is pinned to.
     pub model: String,
+    /// the reasoning effort this tab is pinned to.
     pub effort: String,
     /// estimated tokens in the model's view, and the window it has.
     pub context_tokens: u64,
+    /// the model's context window, when known.
     pub context_limit: u64,
+    /// whether a turn is running in this tab.
     pub turn_running: bool,
+    /// input tokens billed in the session.
     pub prompt_tokens: u64,
+    /// output tokens generated in the session.
     pub completion_tokens: u64,
 }
 
 /// a message waiting for the running turn.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Queued {
+    /// which queue it is in.
     pub kind: QueuedKind,
+    /// the message text.
     pub text: String,
 }
 
@@ -562,6 +591,7 @@ impl QueuedKind {
 
 /// one session's view state.
 pub struct Tab {
+    /// the session this tab is attached to.
     pub session: String,
     /// the directory this tab works in. tools and context follow it.
     pub cwd: String,
@@ -570,9 +600,11 @@ pub struct Tab {
     pub hydrated: bool,
     /// the branch and short commit of `cwd`, for the status bar. absent outside a repository.
     pub branch: Option<String>,
+    /// the transcript entries, oldest first.
     pub transcript: Vec<Entry>,
     editor: edtui::EditorState,
     keys: edtui::EditorEventHandler,
+    /// what the status bar shows for this tab.
     pub status: Status,
     /// the word in the in-progress header. cleared when the turn ends, which is what
     /// makes the header disappear.
@@ -592,12 +624,17 @@ pub struct Tab {
     pub queue_focus: Option<usize>,
     /// images queued for the next prompt.
     pub attachments: Vec<Attachment>,
+    /// the first line drawn, in the rendered transcript.
     pub scroll: u16,
+    /// the furthest scroll the rendered transcript allows.
     pub max_scroll: u16,
     /// when the operator last scrolled. drives the scrollbar's appearance.
     pub scroll_touched: Option<std::time::Instant>,
+    /// whether the view sticks to the bottom as new lines arrive.
     pub follow: bool,
+    /// the current generation rate, in tokens per second.
     pub tok_per_sec: f32,
+    /// whether the rate should flash: it changed within the last moment.
     pub flash_highlight: bool,
     samples: std::collections::VecDeque<(std::time::Instant, f32)>,
     /// text characters seen in this turn. reasoning and tool output are not counted.
@@ -614,10 +651,12 @@ pub struct Tab {
     pub revision: u64,
     /// bumped only when transcript entries change, so scrolling can reuse the render.
     pub content_rev: u64,
+    /// the rendered transcript, kept between frames.
     pub cache: Option<Cache>,
 }
 
 impl Tab {
+    /// a fresh tab on a session, pinned to a model.
     #[must_use]
     pub fn new(session: impl Into<String>, model: impl Into<String>) -> Self {
         Self {
@@ -672,10 +711,12 @@ impl Tab {
         }
     }
 
+    /// marks the tab as changed so the next frame redraws.
     pub const fn touch(&mut self) {
         self.revision = self.revision.wrapping_add(1);
     }
 
+    /// appends a transcript entry with the given role.
     pub fn push(&mut self, role: Role, text: impl Into<String>) {
         self.push_entry(Entry::new(role, text));
     }
@@ -737,6 +778,7 @@ impl Tab {
             })
     }
 
+    /// puts `text` in the composer with the cursor at the end.
     pub fn set_input(&mut self, text: &str) {
         self.editor = edtui::EditorState::new(edtui::Lines::from(text));
         self.editor.mode = edtui::EditorMode::Insert;
@@ -1124,6 +1166,7 @@ impl Tab {
         self.touch();
     }
 
+    /// advances the animations to now.
     pub fn tick(&mut self) {
         self.tick_at(std::time::Instant::now());
     }
@@ -1148,6 +1191,7 @@ impl Tab {
         self.touch();
     }
 
+    /// advances the animations and the flash to `now`.
     pub fn tick_at(&mut self, now: std::time::Instant) {
         // the bar is transient: drop it once the operator has stopped scrolling. this runs
         // before the early return below, or a busy tab would keep the bar up forever.
@@ -1240,6 +1284,7 @@ impl Tab {
         self.apply_event(kind, payload, std::time::Instant::now(), false);
     }
 
+    /// applies one live event, stamped as arriving at `now`.
     pub fn on_event_at(&mut self, kind: &str, payload: &Value, now: std::time::Instant) {
         self.apply_event(kind, payload, now, true);
     }
@@ -1511,9 +1556,13 @@ impl Tab {
 pub struct Attachment {
     /// the path as typed, so the list can follow the composer.
     pub path: String,
+    /// the file name without its directory.
     pub name: String,
+    /// e.g. `image/png`.
     pub media_type: String,
+    /// the base64-encoded bytes.
     pub data: String,
+    /// the terminal's own encoding of the preview, once decoded.
     pub protocol: Option<ratatui_image::protocol::StatefulProtocol>,
 }
 
@@ -1521,7 +1570,9 @@ pub struct Attachment {
 /// the conversation and needs no terminal image protocol.
 #[derive(Debug, Clone)]
 pub struct Thumb {
+    /// the file name shown above the picture.
     pub name: String,
+    /// the half-block cells the picture is drawn with.
     pub lines: Vec<Line<'static>>,
 }
 
@@ -1700,7 +1751,9 @@ pub fn git_head(cwd: &str) -> Option<String> {
 /// one selectable row in a picker.
 #[derive(Debug, Clone)]
 pub struct PickerItem {
+    /// the id the chosen action carries.
     pub id: String,
+    /// the text the operator sees.
     pub label: String,
 }
 
@@ -1716,15 +1769,22 @@ pub enum PickerKind {
 /// a list the operator chooses from, drawn over the interface.
 #[derive(Debug, Clone)]
 pub struct Picker {
+    /// what is being chosen.
     pub kind: PickerKind,
+    /// the heading shown above the list.
     pub title: String,
+    /// the rows to choose from.
     pub items: Vec<PickerItem>,
+    /// the highlighted row.
     pub selected: usize,
 }
 
+/// what a key or click asked the caller to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
+    /// nothing to do.
     None,
+    /// send the composer's text as a prompt.
     Submit(String),
     /// queue for after the running turn, rather than inside it.
     FollowUp(String),
@@ -1736,12 +1796,19 @@ pub enum Action {
     QueueEdit(usize),
     /// drop one queued message.
     QueueDrop(usize),
+    /// abort the running turn.
     Cancel,
+    /// leave the terminal interface.
     Quit,
+    /// run a slash command.
     Command(String),
+    /// move to the next tab.
     NextTab,
+    /// move to the previous tab.
     PrevTab,
+    /// open a new tab.
     NewTab,
+    /// close the current tab.
     CloseTab,
     /// jump straight to a tab by index.
     SwitchTab(usize),
@@ -1751,15 +1818,21 @@ pub enum Action {
     EffortPicked(String),
 }
 
+/// the terminal interface's whole state: tabs, overlays and what the pointer is doing.
 pub struct App {
+    /// every open tab, in strip order.
     pub tabs: Vec<Tab>,
+    /// the index of the active tab.
     pub active: usize,
+    /// bumped on every visible change, so the renderer can skip clean frames.
     pub revision: u64,
     /// animation frame for the activity spinner.
     pub spinner: usize,
     /// the tab the pointer is over, and the marquee that scrolls a name too long to fit.
     pub hovered_tab: Option<usize>,
+    /// the tab the marquee is scrolling, when a name does not fit.
     pub marquee_tab: Option<usize>,
+    /// the marquee's scroll offset.
     pub marquee: usize,
     /// the open picker, if any. keys route to it while it is up.
     pub picker: Option<Picker>,
@@ -1787,6 +1860,7 @@ pub struct App {
 }
 
 impl App {
+    /// an interface with one tab on a session, pinned to a model.
     #[must_use]
     pub fn new(session: impl Into<String>, model: impl Into<String>) -> Self {
         let tab = Tab::new(session, model);
@@ -1823,6 +1897,7 @@ impl App {
         tab.scrolled();
     }
 
+    /// marks the app and its active tab as changed.
     pub fn touch(&mut self) {
         self.revision = self.revision.wrapping_add(1);
         let active = self.active.min(self.tabs.len().saturating_sub(1));
@@ -1870,6 +1945,7 @@ impl App {
         levels
     }
 
+    /// the current revision of the app and the active tab.
     #[must_use]
     pub fn revision(&self) -> u64 {
         self.revision
@@ -1877,20 +1953,24 @@ impl App {
             .wrapping_add(self.tab().revision)
     }
 
+    /// the active tab.
     #[must_use]
     pub fn tab(&self) -> &Tab {
         &self.tabs[self.active.min(self.tabs.len().saturating_sub(1))]
     }
 
+    /// the active tab, mutably.
     pub fn tab_mut(&mut self) -> &mut Tab {
         let index = self.active.min(self.tabs.len().saturating_sub(1));
         &mut self.tabs[index]
     }
 
+    /// the tab attached to a session, when one exists.
     pub fn tab_for(&mut self, session: &str) -> Option<&mut Tab> {
         self.tabs.iter_mut().find(|t| t.session == session)
     }
 
+    /// opens a tab on a session and makes it active, returning its index.
     pub fn add_tab(&mut self, session: impl Into<String>, model: impl Into<String>) -> usize {
         self.tabs.push(Tab::new(session, model));
         self.active = self.tabs.len() - 1;
@@ -1898,6 +1978,7 @@ impl App {
         self.active
     }
 
+    /// closes the active tab, returning the session it was on; `None` when it is the last.
     pub fn close_tab(&mut self) -> Option<String> {
         if self.tabs.len() <= 1 {
             return None;
@@ -1942,6 +2023,7 @@ impl App {
         }
     }
 
+    /// makes the next tab active, wrapping.
     pub fn next_tab(&mut self) {
         if self.tabs.len() > 1 {
             self.active = (self.active + 1) % self.tabs.len();
@@ -1949,6 +2031,7 @@ impl App {
         }
     }
 
+    /// makes the previous tab active, wrapping.
     pub fn prev_tab(&mut self) {
         if self.tabs.len() > 1 {
             self.active = (self.active + self.tabs.len() - 1) % self.tabs.len();
@@ -2283,6 +2366,7 @@ impl App {
         }
     }
 
+    /// routes one key press to the open overlay, the composer or the tab keys.
     pub fn on_key(&mut self, key: KeyEvent) -> Action {
         if self.confirm.is_some() {
             return self.on_confirm_key(key);
@@ -3023,6 +3107,7 @@ fn separate(out: &mut Vec<Line<'static>>) {
     }
 }
 
+/// the transcript of a tab as renderable lines, at the given pane width.
 #[must_use]
 pub fn transcript_lines(tab: &Tab, width: u16) -> Vec<Line<'static>> {
     // fill whatever width the pane has: no cap, or wide terminals leave a dead margin.

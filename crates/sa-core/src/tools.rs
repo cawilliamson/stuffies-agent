@@ -48,18 +48,24 @@ pub const MAX_TODOS: usize = 50;
 /// the states a plan item can be in.
 const TODO_STATES: [&str; 3] = ["completed", "in_progress", "pending"];
 
+/// why a tool call failed.
 #[derive(Debug, thiserror::Error)]
 pub enum ToolError {
+    /// the path resolved outside the workspace.
     #[error("path escapes the workspace: {0}")]
     Escape(String),
+    /// the filesystem refused an operation.
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
+    /// the arguments did not match the tool's schema.
     #[error("bad arguments: {0}")]
     Args(String),
+    /// no tool with that name exists.
     #[error("unknown tool: {0}")]
     Unknown(String),
 }
 
+/// the built-in tools, bound to one workspace.
 pub struct ToolRegistry {
     workspace: PathBuf,
     /// how long a command may run. the constant is the daemon's answer; a test that has to
@@ -79,6 +85,7 @@ pub struct ToolRegistry {
 }
 
 impl ToolRegistry {
+    /// a registry with no mcp or lsp servers attached.
     #[must_use]
     pub const fn new(workspace: PathBuf) -> Self {
         Self {

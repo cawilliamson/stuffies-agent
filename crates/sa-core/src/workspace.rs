@@ -66,8 +66,11 @@ pub const CONTEXT_FILES: [&str; 4] = [
 /// one context file discovered on disk.
 #[derive(Debug, Clone)]
 pub struct ContextFile {
+    /// the file's name, e.g. `AGENTS.md`.
     pub name: String,
+    /// where the file was found.
     pub path: PathBuf,
+    /// the file's text.
     pub body: String,
 }
 
@@ -176,27 +179,34 @@ pub fn context_files_in(roots: &[PathBuf]) -> Vec<ContextFile> {
 /// one file in a context listing, with what it adds to the prompt.
 #[derive(Debug, Clone)]
 pub struct ContextListing {
+    /// the path as the tree shows it.
     pub path: String,
     /// the path below the root that provided it, which is what the tree is drawn from.
     pub relative: String,
     /// the root that provided it, so a file deployed elsewhere is not shown inside a
     /// directory it does not live in.
     pub provider: String,
+    /// how many tokens the file's body is estimated at.
     pub tokens: u64,
 }
 
 /// a root that provides context, and the files under it, sorted.
 #[derive(Debug, Clone)]
 pub struct ContextGroup {
+    /// the root directory that provided the files.
     pub root: String,
+    /// the files under it.
     pub files: Vec<ContextListing>,
 }
 
 /// a skill directory discovered on disk.
 #[derive(Debug, Clone)]
 pub struct SkillRef {
+    /// the skill's name.
     pub name: String,
+    /// the directory holding `SKILL.md`.
     pub path: PathBuf,
+    /// the one-line summary from the skill's frontmatter.
     pub summary: String,
 }
 
@@ -374,16 +384,22 @@ pub fn context(workspace: &Path, cwd: Option<&Path>) -> Option<String> {
     }
 }
 
+/// why a workspace operation failed.
 #[derive(Debug, thiserror::Error)]
 pub enum WorkspaceError {
+    /// the filesystem refused an operation.
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
+    /// a git object could not be read or written.
     #[error("git: {0}")]
     Git(String),
+    /// the directory is not inside a git repository.
     #[error("not a git repository: {0}")]
     NotARepository(String),
+    /// no checkpoint matches the given id or prefix.
     #[error("no checkpoint matches {0}")]
     NoSuchCheckpoint(String),
+    /// the given prefix matches more than one checkpoint.
     #[error("{0} matches more than one checkpoint; give more of the id")]
     AmbiguousCheckpoint(String),
 }
@@ -455,7 +471,7 @@ pub fn write(path: &Path, body: &[u8]) -> std::io::Result<()> {
 ///
 /// # Errors
 ///
-/// The same as [`write`], plus a failure to set the mode.
+/// The same as [`write()`], plus a failure to set the mode.
 pub fn write_with_mode(path: &Path, body: &[u8], mode: u32) -> std::io::Result<()> {
     write(path, body)?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).map_err(Error::other)
@@ -533,8 +549,11 @@ pub fn lock(workspace: &Path, lock_dir: &Path) -> Result<WorkspaceLock, Workspac
 pub struct Checkpoint {
     /// the commit's own id: what a user types to rewind to it.
     pub commit: String,
+    /// the ref the commit is written under, under `refs/sa/checkpoints/`.
     pub reference: String,
+    /// the workspace's HEAD when the checkpoint was made, if it had one.
     pub base_commit: Option<String>,
+    /// the id of the tree the commit records.
     pub tree: String,
     /// the shadow git directory the commit lives in, which is never the workspace's `.git`.
     pub store: PathBuf,
@@ -987,7 +1006,9 @@ pub fn expire_checkpoints(root: &Path, max_age: std::time::Duration) -> usize {
 pub struct CheckpointEntry {
     /// the commit id, which is what a user types.
     pub id: String,
+    /// the session the checkpoint belongs to.
     pub session_id: String,
+    /// the sequence number within the session.
     pub seq: u64,
     /// unix seconds the checkpoint was made.
     pub at: u64,
@@ -1113,6 +1134,7 @@ pub fn rewind(workspace: &Path, root: &Path, id: &str) -> Result<usize, Workspac
     Ok(files)
 }
 
+/// the event payload a `checkpoint` event carries.
 #[must_use]
 pub fn checkpoint_payload(checkpoint: &Checkpoint) -> Value {
     let mut payload = json!({

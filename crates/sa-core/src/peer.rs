@@ -14,10 +14,17 @@ pub const fn check_uid(expected: u32, actual: u32) -> Result<(), PeerError> {
     }
 }
 
+/// why a peer was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum PeerError {
+    /// the peer's uid differs from the daemon's.
     #[error("peer uid {actual} does not match daemon uid {expected}")]
-    UidMismatch { expected: u32, actual: u32 },
+    UidMismatch {
+        /// the daemon's effective uid.
+        expected: u32,
+        /// the uid the kernel reported for the peer.
+        actual: u32,
+    },
 }
 
 #[cfg(test)]

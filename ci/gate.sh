@@ -13,8 +13,18 @@ cargo fmt --check
 step "clippy"
 cargo clippy --all-targets --all-features --locked -- -D warnings
 
+# the code documents itself: missing_docs is denied in the workspace lints and
+# rustdoc warns are errors here, so a public item without a doc comment or a broken
+# intra-doc link is a red gate.
+step "docs"
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
+
 step "test"
 cargo test --workspace --locked
+
+step "llm parity"
+cargo build -p sa --locked
+python3 ./ci/parity.py
 
 step "dependencies"
 ./ci/check-deps.sh
