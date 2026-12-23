@@ -8,8 +8,8 @@ fn small_model(world: &mut Spec) {
     world.models = vec![model_with("small", Some(4_000), &[])];
 }
 
-/// eight turns of roughly three thousand tokens each, which trips a four thousand token
-/// window several times over.
+/// turns of roughly three thousand tokens each, which trips a four thousand token window
+/// several times over: each a prompt, a tool call and a large result.
 fn many_turns(world: &mut Spec, turns: usize) {
     let id = world.ensure_session();
     for n in 0..turns {
@@ -18,11 +18,19 @@ fn many_turns(world: &mut Spec, turns: usize) {
             json!({"turn_id": format!("t{n}"), "prompt": format!("step {n}")}),
         );
         world.record(
-            sa_proto::session::kinds::TOOL_COMPLETED,
-            json!({"output": "y".repeat(3_000)}),
+            sa_proto::session::kinds::LLM_COMPLETED,
+            json!({"turn_id": format!("t{n}"), "stop_reason": "tool_calls", "text": ""}),
         );
-        let _ = id;
+        world.record(
+            sa_proto::session::kinds::TOOL_REQUESTED,
+            json!({"call_id": format!("c{n}"), "tool": "shell", "args": {"command": "echo"}}),
+        );
+        world.record(
+            sa_proto::session::kinds::TOOL_COMPLETED,
+            json!({"call_id": format!("c{n}"), "output": "y".repeat(3_000)}),
+        );
     }
+    let _ = id;
 }
 
 pub(crate) async fn the_context_reaches_the_threshold(world: &mut Spec) {
@@ -86,15 +94,34 @@ pub(crate) fn the_retained_turns_are_outside(world: &mut Spec) {
         .next()
         .expect("a compaction");
     let to_seq = applied["to_seq"].as_u64().expect("to_seq");
-    let starts = world.of_kind(sa_proto::session::kinds::TURN_STARTED);
-    assert!(!starts.is_empty());
-    // the bound is before the last four turns, so at least four start events survive it.
-    let surviving = world
+    // the newest messages stay: whatever the keep budget holds survives the folded range, and a
+    // tool result never stands alone without the call that asked for it.
+    let kept = world
         .events()
         .into_iter()
-        .filter(|event| event.kind == sa_proto::session::kinds::TURN_STARTED && event.seq > to_seq)
-        .count();
-    assert!(surviving >= 4, "only {surviving} turns were kept");
+        .filter(|event| event.seq > to_seq)
+        .collect::<Vec<_>>();
+    assert!(
+        kept.iter()
+            .any(|event| event.kind == sa_proto::session::kinds::TOOL_COMPLETED),
+        "no tool result survived the fold"
+    );
+    // a kept tool result's call came before the cut, so the call is kept with it or not at all:
+    // the earliest kept tool result must be preceded by its requested call in the kept range.
+    let first_completed = kept
+        .iter()
+        .find(|event| event.kind == sa_proto::session::kinds::TOOL_COMPLETED)
+        .expect("a kept tool result");
+    let call_id = first_completed.payload["call_id"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        kept.iter().any(|event| {
+            event.kind == sa_proto::session::kinds::TOOL_REQUESTED
+                && event.payload["call_id"].as_str() == Some(call_id)
+        }),
+        "the fold cut between a tool call and its result"
+    );
 }
 
 pub(crate) async fn four_or_fewer_turns(world: &mut Spec) {
@@ -290,8 +317,9 @@ pub(crate) fn the_window_is_exhausted(world: &mut Spec) {
 ///
 /// Requirement: Compaction is automatic before a turn
 /// The daemon SHALL check the session's context usage before a turn starts and SHALL compact when
-/// it reaches 80% of the model's advertised context limit. When the endpoint advertises no limit,
-/// compaction SHALL NOT fire on a guess.
+/// the view comes within a reserve of the model's advertised input limit (16 384 tokens by
+/// default, at most a quarter of the limit). When the endpoint advertises no limit, compaction
+/// SHALL NOT fire on a guess.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_long_session_is_compacted_before_it_overflows() {
     let mut world = crate::world::Spec::default();
@@ -303,8 +331,9 @@ async fn a_long_session_is_compacted_before_it_overflows() {
 ///
 /// Requirement: Compaction is automatic before a turn
 /// The daemon SHALL check the session's context usage before a turn starts and SHALL compact when
-/// it reaches 80% of the model's advertised context limit. When the endpoint advertises no limit,
-/// compaction SHALL NOT fire on a guess.
+/// the view comes within a reserve of the model's advertised input limit (16 384 tokens by
+/// default, at most a quarter of the limit). When the endpoint advertises no limit, compaction
+/// SHALL NOT fire on a guess.
 #[tokio::test(flavor = "multi_thread")]
 async fn no_advertised_limit_means_no_compaction() {
     let mut world = crate::world::Spec::default();
@@ -315,11 +344,11 @@ async fn no_advertised_limit_means_no_compaction() {
 /// The recent turns stay verbatim
 ///
 /// Requirement: What is retained
-/// A compaction SHALL retain at least the last 4 complete turns verbatim and SHALL summarise only
-/// events before them. A session with 4 or fewer turns SHALL NOT be compacted. It SHALL fold enough
-/// turns that what remains fits the window: a compaction that leaves the retained turns over the
-/// trigger fires again on the next turn and never gets anywhere. It SHALL fold only events the
-/// previous compaction did not already cover, and SHALL NOT summarise the same range twice.
+/// A compaction SHALL retain the newest messages that fit a keep budget verbatim (20 000 tokens by
+/// default, at most a quarter of the model's input limit) and SHALL summarise only messages before
+/// them. It SHALL never cut between a tool call and its result. It SHALL fold only messages the
+/// previous compaction did not already cover, and SHALL NOT summarise the same range twice. It
+/// SHALL track the files its tools read and changed across compactions.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_recent_turns_stay_verbatim() {
     let mut world = crate::world::Spec::default();
@@ -330,11 +359,11 @@ async fn the_recent_turns_stay_verbatim() {
 /// A short session is left alone
 ///
 /// Requirement: What is retained
-/// A compaction SHALL retain at least the last 4 complete turns verbatim and SHALL summarise only
-/// events before them. A session with 4 or fewer turns SHALL NOT be compacted. It SHALL fold enough
-/// turns that what remains fits the window: a compaction that leaves the retained turns over the
-/// trigger fires again on the next turn and never gets anywhere. It SHALL fold only events the
-/// previous compaction did not already cover, and SHALL NOT summarise the same range twice.
+/// A compaction SHALL retain the newest messages that fit a keep budget verbatim (20 000 tokens by
+/// default, at most a quarter of the model's input limit) and SHALL summarise only messages before
+/// them. It SHALL never cut between a tool call and its result. It SHALL fold only messages the
+/// previous compaction did not already cover, and SHALL NOT summarise the same range twice. It
+/// SHALL track the files its tools read and changed across compactions.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_short_session_is_left_alone() {
     let mut world = crate::world::Spec::default();
@@ -345,11 +374,11 @@ async fn a_short_session_is_left_alone() {
 /// A compaction is not repeated
 ///
 /// Requirement: What is retained
-/// A compaction SHALL retain at least the last 4 complete turns verbatim and SHALL summarise only
-/// events before them. A session with 4 or fewer turns SHALL NOT be compacted. It SHALL fold enough
-/// turns that what remains fits the window: a compaction that leaves the retained turns over the
-/// trigger fires again on the next turn and never gets anywhere. It SHALL fold only events the
-/// previous compaction did not already cover, and SHALL NOT summarise the same range twice.
+/// A compaction SHALL retain the newest messages that fit a keep budget verbatim (20 000 tokens by
+/// default, at most a quarter of the model's input limit) and SHALL summarise only messages before
+/// them. It SHALL never cut between a tool call and its result. It SHALL fold only messages the
+/// previous compaction did not already cover, and SHALL NOT summarise the same range twice. It
+/// SHALL track the files its tools read and changed across compactions.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_compaction_is_not_repeated() {
     let mut world = crate::world::Spec::default();
@@ -360,11 +389,11 @@ async fn a_compaction_is_not_repeated() {
 /// The folded range advances
 ///
 /// Requirement: What is retained
-/// A compaction SHALL retain at least the last 4 complete turns verbatim and SHALL summarise only
-/// events before them. A session with 4 or fewer turns SHALL NOT be compacted. It SHALL fold enough
-/// turns that what remains fits the window: a compaction that leaves the retained turns over the
-/// trigger fires again on the next turn and never gets anywhere. It SHALL fold only events the
-/// previous compaction did not already cover, and SHALL NOT summarise the same range twice.
+/// A compaction SHALL retain the newest messages that fit a keep budget verbatim (20 000 tokens by
+/// default, at most a quarter of the model's input limit) and SHALL summarise only messages before
+/// them. It SHALL never cut between a tool call and its result. It SHALL fold only messages the
+/// previous compaction did not already cover, and SHALL NOT summarise the same range twice. It
+/// SHALL track the files its tools read and changed across compactions.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_folded_range_advances() {
     let mut world = crate::world::Spec::default();

@@ -232,7 +232,7 @@ pub(crate) fn a_turn_died_mid_call(world: &mut Spec) {
     world.record("turn.started", json!({"turn_id": "t1", "prompt": "go"}));
     world.record(
         "tool.requested",
-        json!({"turn_id": "t1", "call_id": "c1", "name": "bash"}),
+        json!({"turn_id": "t1", "call_id": "c1", "name": "shell"}),
     );
 }
 

@@ -1,7 +1,6 @@
-//! tool execution against a real filesystem.
+//! tool execution against a real filesystem, through the rig-tools built-ins and the
+//! sa-specific additions.
 #![allow(clippy::expect_used, clippy::panic)]
-
-use std::path::PathBuf;
 
 use sa_core::agent::ToolExecutor;
 use sa_core::llm::ToolCall;
@@ -43,39 +42,27 @@ async fn run(
 async fn read_returns_file_contents() {
     let dir = workspace();
     let reg = registry(dir.path());
-
-    // the default form is addressable: every line carries the hash that names it.
-    let hashed = run(&reg, "read", json!({"path": "main.rs"}))
+    let out = run(&reg, "read", json!({"path": "main.rs"}))
         .await
         .expect("read");
-    let line = hashed.lines().next().expect("a line");
-    let (hash, content) = line.split_once('|').expect("hash|content");
-    assert_eq!(hash.len(), 6, "a six character hash: {line:?}");
-    assert!(hash.bytes().all(|b| b.is_ascii_hexdigit()), "{line:?}");
-    assert_eq!(content, "fn main() {}", "the text is untouched");
-
-    // and the raw form is one flag away.
-    let raw = run(&reg, "read", json!({"path": "main.rs", "hashline": false}))
-        .await
-        .expect("read");
-    assert_eq!(raw, "fn main() {}\n");
+    assert_eq!(out, "fn main() {}\n");
 }
 
 #[tokio::test]
-async fn write_creates_a_file_and_reports_size() {
+async fn write_creates_a_file_and_reports_it() {
     let dir = workspace();
     let reg = registry(dir.path());
     let out = run(
         &reg,
         "write",
-        json!({"path": "new.txt", "content": "hello"}),
+        json!({"path": "note.txt", "content": "five\n"}),
     )
     .await
     .expect("write");
-    assert!(out.contains('5'), "{out}");
+    assert!(out.contains("Created note.txt"), "{out}");
     assert_eq!(
-        std::fs::read_to_string(dir.path().join("new.txt")).expect("read"),
-        "hello"
+        std::fs::read_to_string(dir.path().join("note.txt")).expect("read"),
+        "five\n"
     );
 }
 
@@ -83,104 +70,125 @@ async fn write_creates_a_file_and_reports_size() {
 async fn write_creates_missing_parent_directories() {
     let dir = workspace();
     let reg = registry(dir.path());
-    run(&reg, "write", json!({"path": "a/b/c.txt", "content": "x"}))
-        .await
-        .expect("write");
-    assert!(dir.path().join("a/b/c.txt").exists());
+    run(
+        &reg,
+        "write",
+        json!({"path": "deep/nested/file.txt", "content": "x\n"}),
+    )
+    .await
+    .expect("write");
+    assert!(dir.path().join("deep/nested/file.txt").exists());
 }
 
 #[tokio::test]
-async fn edit_replaces_one_unique_occurrence() {
+async fn edit_replaces_one_occurrence() {
     let dir = workspace();
     let reg = registry(dir.path());
-    run(
+    let out = run(
         &reg,
         "edit",
-        json!({"path": "main.rs", "old": "fn main()", "new": "fn other()"}),
+        json!({"path": "main.rs", "edits": [{"old_text": "main", "new_text": "run"}]}),
     )
     .await
     .expect("edit");
-    assert_eq!(
-        std::fs::read_to_string(dir.path().join("main.rs")).expect("read"),
-        "fn other() {}\n"
-    );
+    assert!(out.contains("Edited main.rs"), "{out}");
+    let body = std::fs::read_to_string(dir.path().join("main.rs")).expect("read");
+    assert_eq!(body, "fn run() {}\n");
 }
 
 #[tokio::test]
-async fn edit_refuses_an_ambiguous_match() {
+async fn edit_refuses_text_that_is_not_there() {
     let dir = workspace();
-    std::fs::write(dir.path().join("dup.txt"), "x x").expect("write");
     let reg = registry(dir.path());
     let err = run(
         &reg,
         "edit",
-        json!({"path": "dup.txt", "old": "x", "new": "y"}),
+        json!({"path": "main.rs", "edits": [{"old_text": "nope", "new_text": "x"}]}),
     )
     .await
-    .expect_err("ambiguous edit must be refused");
-    assert!(err.contains("exactly one"), "{err}");
+    .expect_err("no match");
+    assert!(err.contains("was not found"), "{err}");
 }
 
 #[tokio::test]
-async fn find_matches_names() {
+async fn delete_removes_a_file() {
     let dir = workspace();
     let reg = registry(dir.path());
-    let out = run(&reg, "find", json!({"pattern": "lib.rs"}))
+    run(&reg, "delete", json!({"path": "main.rs"}))
         .await
-        .expect("find");
+        .expect("delete");
+    assert!(!dir.path().join("main.rs").exists());
+}
+
+#[tokio::test]
+async fn move_renames_a_file() {
+    let dir = workspace();
+    let reg = registry(dir.path());
+    run(&reg, "move", json!({"from": "main.rs", "to": "other.rs"}))
+        .await
+        .expect("move");
+    assert!(!dir.path().join("main.rs").exists());
+    assert!(dir.path().join("other.rs").exists());
+}
+
+#[tokio::test]
+async fn list_walks_the_workspace() {
+    let dir = workspace();
+    let reg = registry(dir.path());
+    let out = run(&reg, "list", json!({})).await.expect("list");
+    assert!(out.contains("main.rs"), "{out}");
     assert!(out.contains("src/lib.rs"), "{out}");
 }
 
 #[tokio::test]
-async fn grep_returns_matching_lines() {
+async fn search_returns_matching_lines() {
     let dir = workspace();
     let reg = registry(dir.path());
-    let out = run(&reg, "grep", json!({"pattern": "pub fn"}))
+    let out = run(&reg, "search", json!({"pattern": "hello"}))
         .await
-        .expect("grep");
+        .expect("search");
     assert!(out.contains("src/lib.rs:1"), "{out}");
     assert!(out.contains("pub fn hello"), "{out}");
 }
 
 #[tokio::test]
-async fn bash_runs_a_command() {
+async fn shell_runs_a_command() {
     let dir = workspace();
     let reg = registry(dir.path());
-    let out = run(&reg, "bash", json!({"command": "echo hi"}))
+    let out = run(&reg, "shell", json!({"command": "echo hi"}))
         .await
-        .expect("bash");
-    // no section headers: the output is what the command printed, and nothing else.
-    assert_eq!(out.trim(), "hi", "unexpected output: {out}");
+        .expect("shell");
+    assert!(out.contains("hi"), "unexpected output: {out}");
+    assert!(out.contains("[exit code 0]"), "{out}");
 }
 
 #[tokio::test]
-async fn bash_reports_the_exit_code_structurally() {
+async fn shell_reports_the_exit_code_structurally() {
     let dir = workspace();
     let reg = registry(dir.path());
     let outcome = reg
-        .execute(call("bash", &json!({"command": "exit 3"})))
+        .execute(call("shell", &json!({"command": "exit 3"})))
         .await
-        .expect("bash");
+        .expect("shell");
     assert_eq!(outcome.exit_code, Some(3), "the exit code must be reported");
 }
 
 #[tokio::test]
-async fn bash_merges_stdout_and_stderr() {
+async fn shell_merges_stdout_and_stderr() {
     let dir = workspace();
     let reg = registry(dir.path());
-    let out = run(&reg, "bash", json!({"command": "echo out; echo err 1>&2"}))
+    let out = run(&reg, "shell", json!({"command": "echo out; echo err 1>&2"}))
         .await
-        .expect("bash");
+        .expect("shell");
     assert!(out.contains("out"), "{out}");
     assert!(out.contains("err"), "{out}");
-    assert!(!out.contains("--- stdout ---"), "no headers: {out}");
 }
 
 #[tokio::test]
-async fn bash_reports_a_non_zero_exit_as_a_result_not_a_failure() {
+async fn shell_reports_a_non_zero_exit_as_a_result_not_a_failure() {
     let dir = workspace();
     let reg = registry(dir.path());
-    let out = run(&reg, "bash", json!({"command": "git status"})).await;
+    let out = run(&reg, "shell", json!({"command": "git status"})).await;
     // git status in a non-repo exits non-zero; that is a result, not a tool error
     assert!(out.is_ok(), "{out:?}");
 }
@@ -192,17 +200,17 @@ async fn a_path_escaping_the_workspace_is_refused() {
     let err = run(&reg, "read", json!({"path": "../outside.txt"}))
         .await
         .expect_err("escape must be refused");
-    assert!(err.contains("escapes"), "{err}");
+    assert!(err.contains("is outside"), "{err}");
 }
 
 #[tokio::test]
-async fn bash_runs_in_the_workspace() {
+async fn shell_runs_in_the_workspace() {
     let dir = workspace();
     let reg = registry(dir.path());
-    let out = run(&reg, "bash", json!({"command": "pwd"}))
+    let out = run(&reg, "shell", json!({"command": "pwd"}))
         .await
-        .expect("bash");
-    let expected: PathBuf = std::fs::canonicalize(dir.path()).expect("canonical");
+        .expect("shell");
+    let expected: std::path::PathBuf = std::fs::canonicalize(dir.path()).expect("canonical");
     assert!(out.contains(expected.to_str().expect("utf8")), "{out}");
 }
 
@@ -217,35 +225,35 @@ async fn an_unknown_tool_is_refused() {
 }
 
 #[tokio::test]
-async fn bash_inherits_the_environment_it_was_started_with() {
+async fn shell_inherits_the_environment_it_was_started_with() {
     let dir = workspace();
     let reg = registry(dir.path());
     let inherited = std::env::var("PATH").expect("PATH in the test process");
 
     let out = reg
-        .execute(call("bash", &json!({"command": "printf '%s' \"$PATH\""})))
+        .execute(call("shell", &json!({"command": "printf '%s' \"$PATH\""})))
         .await
-        .expect("bash");
+        .expect("shell");
 
-    assert_eq!(
-        out.output.trim(),
-        inherited.trim(),
-        "a command must see the daemon's PATH, not one rebuilt for it"
+    assert!(
+        out.output.contains(inherited.trim()),
+        "a command must see the daemon's PATH, not one rebuilt for it: {}",
+        out.output
     );
 }
 
 #[tokio::test]
-async fn bash_inherits_variables_beyond_path() {
+async fn shell_inherits_variables_beyond_path() {
     let dir = workspace();
     let reg = registry(dir.path());
     let expected = std::env::var("HOME").expect("HOME in the test process");
 
     let out = reg
-        .execute(call("bash", &json!({"command": "printf '%s' \"$HOME\""})))
+        .execute(call("shell", &json!({"command": "printf '%s' \"$HOME\""})))
         .await
-        .expect("bash");
+        .expect("shell");
 
-    assert_eq!(out.output.trim(), expected.trim());
+    assert!(out.output.contains(expected.trim()), "{}", out.output);
 }
 
 #[tokio::test]
@@ -293,9 +301,9 @@ async fn a_search_respects_the_projects_own_ignore_files() {
     std::fs::write(dir.path().join("kept.rs"), "needle\n").expect("write");
 
     let registry = registry(dir.path());
-    let hits = run(&registry, "grep", json!({"pattern": "needle"}))
+    let hits = run(&registry, "search", json!({"pattern": "needle"}))
         .await
-        .expect("grep");
+        .expect("search");
 
     assert!(hits.contains("kept.rs"), "the source is searched: {hits}");
     assert!(
@@ -307,12 +315,12 @@ async fn a_search_respects_the_projects_own_ignore_files() {
         "the git directory is not searched: {hits}"
     );
 
-    let found = run(&registry, "find", json!({"pattern": "generated"}))
+    let found = run(&registry, "list", json!({"glob": "*.rs"}))
         .await
-        .expect("find");
+        .expect("list");
     assert!(
-        found.is_empty(),
-        "a find does not report an ignored file: {found}"
+        !found.contains("generated"),
+        "a list does not report an ignored file: {found}"
     );
 }
 
@@ -338,7 +346,7 @@ async fn a_running_command_reports_its_output_as_it_arrives() {
     let sink = Record(Mutex::new(Vec::new()));
     let outcome = registry
         .execute_streaming(
-            call("bash", &json!({"command": "echo one; echo two"})),
+            call("shell", &json!({"command": "echo one; echo two"})),
             &sink,
         )
         .await
@@ -368,214 +376,8 @@ fn numbered(count: usize) -> String {
     body
 }
 
-/// the hash a rendered read gives a line, so an edit can name it.
-fn hash_for(rendered: &str, needle: &str) -> String {
-    rendered
-        .lines()
-        .find(|line| line.ends_with(needle))
-        .and_then(|line| line.split_once('|'))
-        .map_or_else(
-            || panic!("{needle} is not in the read output"),
-            |(hash, _)| hash.to_owned(),
-        )
-}
-
-#[tokio::test]
-async fn an_edit_can_name_a_line_by_the_hash_read_gave_it() {
-    let dir = workspace();
-    let reg = registry(dir.path());
-    let rendered = run(&reg, "read", json!({"path": "main.rs"}))
-        .await
-        .expect("read");
-    let hash = hash_for(&rendered, "fn main() {}");
-
-    let out = run(
-        &reg,
-        "edit",
-        json!({"path": "main.rs", "edits": [{"hash": hash, "content": "fn main() { run(); }"}]}),
-    )
-    .await
-    .expect("edit by hash");
-    assert!(out.contains("edited main.rs"), "{out}");
-
-    let written = std::fs::read_to_string(dir.path().join("main.rs")).expect("read back");
-    assert_eq!(written, "fn main() { run(); }\n");
-}
-
-#[tokio::test]
-async fn an_edit_by_hash_refuses_a_line_that_changed_underneath_it() {
-    // the whole point: a hash that no longer matches is refused rather than overwriting
-    // text the model has not seen.
-    let dir = workspace();
-    let reg = registry(dir.path());
-    let rendered = run(&reg, "read", json!({"path": "main.rs"}))
-        .await
-        .expect("read");
-    let stale = hash_for(&rendered, "fn main() {}");
-
-    // something else edits the file first.
-    std::fs::write(dir.path().join("main.rs"), "fn main() { other(); }\n").expect("write");
-
-    let refused = run(
-        &reg,
-        "edit",
-        json!({"path": "main.rs", "edits": [{"hash": stale, "content": "fn main() {}"}]}),
-    )
-    .await
-    .expect_err("a stale hash must be refused");
-    assert!(refused.contains(&stale), "it names the hash: {refused}");
-    assert!(
-        refused.contains("changed since it was read"),
-        "it says why: {refused}"
-    );
-    assert!(
-        refused.contains("send one of these hashes"),
-        "and hands back what to retry with: {refused}"
-    );
-
-    // the file is untouched.
-    let written = std::fs::read_to_string(dir.path().join("main.rs")).expect("read back");
-    assert_eq!(written, "fn main() { other(); }\n");
-}
-
-#[tokio::test]
-async fn hashed_text_copied_into_old_still_edits() {
-    // a model that pastes the whole `hhhhhh|line` back must not be punished for it.
-    let dir = workspace();
-    let reg = registry(dir.path());
-    let rendered = run(&reg, "read", json!({"path": "main.rs"}))
-        .await
-        .expect("read");
-    let line = rendered.lines().next().expect("a line").to_owned();
-
-    run(
-        &reg,
-        "edit",
-        json!({"path": "main.rs", "old": line, "new": "fn main() { run(); }"}),
-    )
-    .await
-    .expect("the hash prefix is addressing, not content");
-
-    let written = std::fs::read_to_string(dir.path().join("main.rs")).expect("read back");
-    assert_eq!(written, "fn main() { run(); }\n");
-}
-
-#[tokio::test]
-async fn an_edit_reports_the_change_as_a_diff_with_context() {
-    // a byte count says something was written; a diff says what, and the lines around it
-    // say whether it landed where it was meant to.
-    let dir = workspace();
-    std::fs::write(
-        dir.path().join("main.rs"),
-        "fn one() {}\nfn two() {}\nfn three() {}\nfn four() {}\nfn five() {}\n",
-    )
-    .expect("write");
-    let reg = registry(dir.path());
-    run(&reg, "read", json!({"path": "main.rs"}))
-        .await
-        .expect("read");
-
-    let out = run(
-        &reg,
-        "edit",
-        json!({"path": "main.rs", "old": "fn three() {}", "new": "fn three() { run(); }"}),
-    )
-    .await
-    .expect("edit");
-
-    assert!(out.contains("--- a/main.rs"), "a diff header: {out}");
-    assert!(out.contains("+++ b/main.rs"), "{out}");
-    assert!(out.contains("-fn three() {}"), "the line removed: {out}");
-    assert!(out.contains("+fn three() { run(); }"), "and added: {out}");
-    // context either side, so the change can be read in place.
-    assert!(out.contains(" fn two() {}"), "a line before: {out}");
-    assert!(out.contains(" fn four() {}"), "a line after: {out}");
-}
-
-#[tokio::test]
-async fn a_refused_edit_hands_back_the_hashes_to_retry_with() {
-    // the model is not left to work out what changed: the tool shows it, so the retry is
-    // one call rather than a read and a guess.
-    let dir = workspace();
-    let reg = registry(dir.path());
-    let rendered = run(&reg, "read", json!({"path": "main.rs"}))
-        .await
-        .expect("read");
-    let stale = hash_for(&rendered, "fn main() {}");
-
-    std::fs::write(dir.path().join("main.rs"), "fn main() { other(); }\n").expect("write");
-
-    let refused = run(
-        &reg,
-        "edit",
-        json!({"path": "main.rs", "edits": [{"hash": stale, "content": "x"}]}),
-    )
-    .await
-    .expect_err("a stale hash is refused");
-
-    let current = sa_core::hashline::hash_line("fn main() { other(); }");
-    assert!(
-        refused.contains(&current),
-        "the current hash is returned: {refused}"
-    );
-    assert!(
-        refused.contains("send one of these hashes"),
-        "and it says what to do with it: {refused}"
-    );
-}
-
-#[tokio::test]
-async fn a_successful_edit_returns_the_hashes_it_wrote() {
-    // so a follow-up edit needs no read of its own.
-    let dir = workspace();
-    let reg = registry(dir.path());
-    let rendered = run(&reg, "read", json!({"path": "main.rs"}))
-        .await
-        .expect("read");
-    let hash = hash_for(&rendered, "fn main() {}");
-
-    let out = run(
-        &reg,
-        "edit",
-        json!({"path": "main.rs", "edits": [{"hash": hash, "content": "fn main() { run(); }"}]}),
-    )
-    .await
-    .expect("edit");
-
-    let fresh = sa_core::hashline::hash_line("fn main() { run(); }");
-    assert!(out.contains("hashes as written"), "{out}");
-    assert!(out.contains(&fresh), "the new hash is returned: {out}");
-}
-
-#[tokio::test]
-async fn an_edit_that_matches_nothing_points_at_where_the_text_went() {
-    let dir = workspace();
-    let reg = registry(dir.path());
-    run(&reg, "read", json!({"path": "main.rs"}))
-        .await
-        .expect("read");
-
-    // the first line of the quote is still there; the rest is not.
-    let refused = run(
-        &reg,
-        "edit",
-        json!({"path": "main.rs", "old": "fn main() {}\nfn gone() {}", "new": "x"}),
-    )
-    .await
-    .expect_err("no match");
-
-    assert!(
-        refused.contains("edit by hash instead"),
-        "it points at hashline editing: {refused}"
-    );
-    let hash = sa_core::hashline::hash_line("fn main() {}");
-    assert!(refused.contains(&hash), "with the hash to use: {refused}");
-}
-
 #[tokio::test]
 async fn a_read_returns_one_window_and_says_where_to_continue() {
-    // a read is bounded so a long file is paid for a window at a time, and the footer is
-    // what keeps a cut visible: an unseen cut is an edit made blind.
     let dir = workspace();
     let body = numbered(50);
     std::fs::write(dir.path().join("long.txt"), &body).expect("write");
@@ -584,7 +386,7 @@ async fn a_read_returns_one_window_and_says_where_to_continue() {
     let window = run(
         &reg,
         "read",
-        json!({"path": "long.txt", "offset": 10, "limit": 5, "hashline": false}),
+        json!({"path": "long.txt", "offset": 10, "limit": 5}),
     )
     .await
     .expect("read");
@@ -597,7 +399,7 @@ async fn a_read_returns_one_window_and_says_where_to_continue() {
     );
     assert!(!window.contains("line 15"), "and stops at 14: {window}");
     assert!(
-        window.contains("lines 10-14 of 50; continue with offset=15"),
+        window.contains("36 more lines; read on with offset 15"),
         "the cut says where to continue: {window}"
     );
 }
@@ -607,13 +409,9 @@ async fn a_read_of_the_tail_says_nothing_about_continuing() {
     let dir = workspace();
     std::fs::write(dir.path().join("short.txt"), "one\ntwo\n").expect("write");
     let reg = registry(dir.path());
-    let out = run(
-        &reg,
-        "read",
-        json!({"path": "short.txt", "offset": 2, "hashline": false}),
-    )
-    .await
-    .expect("read");
+    let out = run(&reg, "read", json!({"path": "short.txt", "offset": 2}))
+        .await
+        .expect("read");
     assert_eq!(out, "two\n", "the tail is the whole answer");
 }
 
@@ -622,15 +420,11 @@ async fn a_read_past_the_end_says_so() {
     let dir = workspace();
     std::fs::write(dir.path().join("short.txt"), "one\ntwo\n").expect("write");
     let reg = registry(dir.path());
-    let out = run(
-        &reg,
-        "read",
-        json!({"path": "short.txt", "offset": 9, "hashline": false}),
-    )
-    .await
-    .expect("read");
-    assert!(out.contains("no lines at offset 9"), "{out}");
-    assert!(out.contains("has 2"), "it says how long the file is: {out}");
+    let out = run(&reg, "read", json!({"path": "short.txt", "offset": 9}))
+        .await
+        .expect("read");
+    assert!(out.contains("past the end"), "{out}");
+    assert!(out.contains("has 2 lines"), "it says how long: {out}");
 }
 
 #[tokio::test]
@@ -640,87 +434,14 @@ async fn a_long_file_is_capped_and_points_at_the_next_window() {
     std::fs::write(dir.path().join("huge.txt"), &body).expect("write");
     let reg = registry(dir.path());
 
-    let out = run(&reg, "read", json!({"path": "huge.txt", "hashline": false}))
+    let out = run(&reg, "read", json!({"path": "huge.txt"}))
         .await
         .expect("read");
     assert!(out.contains("line 2000"), "the default window ends at 2000");
     assert!(!out.contains("line 2001"), "{out}");
     assert!(
-        out.contains("continue with offset=2001"),
+        out.contains("offset 2001"),
         "and names the next window: {out}"
-    );
-}
-
-#[tokio::test]
-async fn a_windowed_read_is_still_addressable() {
-    // the window keeps the hashes, so an edit can name a line from it.
-    let dir = workspace();
-    let body = numbered(20);
-    std::fs::write(dir.path().join("long.txt"), &body).expect("write");
-    let reg = registry(dir.path());
-
-    let window = run(
-        &reg,
-        "read",
-        json!({"path": "long.txt", "offset": 5, "limit": 3}),
-    )
-    .await
-    .expect("read");
-    let hash = hash_for(&window, "line 6");
-
-    run(
-        &reg,
-        "edit",
-        json!({"path": "long.txt", "edits": [{"hash": hash, "content": "line six"}]}),
-    )
-    .await
-    .expect("edit from a window");
-
-    let written = std::fs::read_to_string(dir.path().join("long.txt")).expect("read back");
-    assert!(written.contains("line six\n"), "{written}");
-    assert!(
-        written.contains("line 5\n"),
-        "the rest is untouched: {written}"
-    );
-}
-
-/// the whole point of asking a language server: a change comes back with what is wrong
-/// with it, without the model having to ask.
-#[tokio::test]
-async fn an_edit_reports_what_the_language_server_says() {
-    if !std::env::var_os("PATH").is_some_and(|paths| {
-        std::env::split_paths(&paths).any(|dir| dir.join("pyright-langserver").is_file())
-    }) {
-        return;
-    }
-    let dir = tempfile::tempdir().expect("tempdir");
-    std::fs::write(
-        dir.path().join("pyproject.toml"),
-        "[project]\nname = \"probe\"\n",
-    )
-    .expect("write");
-    std::fs::write(
-        dir.path().join("a.py"),
-        "def shout(text: str) -> str:\n    return text\n\n\nshout(\"hi\")\n",
-    )
-    .expect("write");
-    let mcp =
-        std::sync::Arc::new(sa_core::mcp::Hub::connect(&sa_core::mcp::Config::default()).await);
-    let lsp = std::sync::Arc::new(sa_core::lsp::Hub::new());
-    let tools = ToolRegistry::with_hubs(dir.path().to_path_buf(), mcp, std::sync::Arc::clone(&lsp));
-    let outcome = tools
-        .execute(call(
-            "edit",
-            &json!({"path": "a.py", "old": "shout(\"hi\")", "new": "shout(41)"}),
-        ))
-        .await
-        .expect("edit");
-    lsp.shutdown().await;
-    assert!(outcome.output.contains("edited a.py"), "{}", outcome.output);
-    assert!(
-        outcome.output.contains("cannot be assigned"),
-        "the edit did not carry the finding: {}",
-        outcome.output
     );
 }
 
@@ -811,12 +532,12 @@ async fn read_returns_an_image_as_a_picture() {
         .expect("read");
 
     assert_eq!(outcome.images.len(), 1, "the picture is the result");
+    assert_eq!(outcome.images[0].media_type, "image/png");
     assert!(
-        outcome.output.contains("shot.png") && outcome.output.contains("image/png"),
+        outcome.output.contains("shot.png") && outcome.output.contains("PNG image"),
         "the text names the file and its type: {:?}",
         outcome.output
     );
-    assert!(outcome.output.contains("KiB"), "{:?}", outcome.output);
 }
 
 /// the type comes from the bytes: a text file named `.png` is still text.
@@ -850,7 +571,7 @@ async fn a_binary_that_is_neither_says_so() {
         .execute(call("read", &json!({"path": "blob.bin"})))
         .await
         .expect_err("neither text nor an image");
-    assert!(err.contains("neither text nor an image"), "{err}");
+    assert!(err.contains("not a text file"), "{err}");
 }
 
 // ---- the tool teaches the call it wanted ----
@@ -900,182 +621,57 @@ async fn an_argument_of_the_wrong_type_says_which_and_what() {
     assert!(err.contains("`path` must be string"), "{err}");
 }
 
-// ---- one edit tool, three ways to address a line ----
-
-#[tokio::test]
-async fn an_edit_can_be_addressed_by_line() {
-    let dir = workspace();
-    let reg = registry(dir.path());
-    std::fs::write(dir.path().join("note.txt"), "one\ntwo\nthree\n").expect("write");
-    let out = run(
-        &reg,
-        "edit",
-        json!({"path": "note.txt", "mode": "line", "edits": [{"line": 2, "content": "TWO"}]}),
-    )
-    .await
-    .expect("edit");
-    assert!(out.contains("TWO"), "{out}");
-    let body = std::fs::read_to_string(dir.path().join("note.txt")).expect("read");
-    assert_eq!(body, "one\nTWO\nthree\n");
-}
-
-#[tokio::test]
-async fn an_edit_can_be_addressed_by_text() {
-    let dir = workspace();
-    let reg = registry(dir.path());
-    std::fs::write(dir.path().join("note.txt"), "one\ntwo\n").expect("write");
-    run(
-        &reg,
-        "edit",
-        json!({"path": "note.txt", "mode": "string", "old": "two", "new": "2"}),
-    )
-    .await
-    .expect("edit");
-    let body = std::fs::read_to_string(dir.path().join("note.txt")).expect("read");
-    assert_eq!(body, "one\n2\n");
-}
-
-#[tokio::test]
-async fn a_mode_that_contradicts_the_shape_is_named() {
-    let dir = workspace();
-    let reg = registry(dir.path());
-    std::fs::write(dir.path().join("note.txt"), "one\n").expect("write");
-    let err = run(
-        &reg,
-        "edit",
-        json!({"path": "note.txt", "mode": "string", "edits": [{"line": 1, "content": "x"}]}),
-    )
-    .await
-    .expect_err("a contradiction is not an edit");
-    assert!(err.contains("mode `string`"), "{err}");
-}
-
-#[tokio::test]
-async fn a_mode_that_is_not_one_is_listed() {
-    let dir = workspace();
-    let reg = registry(dir.path());
-    std::fs::write(dir.path().join("note.txt"), "one\n").expect("write");
-    let err = run(
-        &reg,
-        "edit",
-        json!({"path": "note.txt", "mode": "guess", "edits": []}),
-    )
-    .await
-    .expect_err("not a mode");
-    assert!(err.contains("hash, line, string"), "{err}");
-}
-
 // ---- search and read take the scope they are given ----
 
 #[tokio::test]
-async fn grep_narrows_to_a_glob() {
+async fn search_narrows_to_a_glob() {
     let dir = workspace();
     let reg = registry(dir.path());
     std::fs::write(dir.path().join("src/other.txt"), "hello\n").expect("write");
     let out = run(
         &reg,
-        "grep",
-        json!({"pattern": "hello", "glob": ["**/*.rs"]}),
+        "search",
+        json!({"pattern": "hello", "glob": "**/*.rs"}),
     )
     .await
-    .expect("grep");
+    .expect("search");
     assert!(!out.contains("other.txt"), "the glob did not narrow: {out}");
     assert!(out.contains("lib.rs"), "the scoped file is missing: {out}");
 }
 
 #[tokio::test]
-async fn grep_scopes_to_a_path() {
+async fn search_scopes_to_a_path() {
     let dir = workspace();
     let reg = registry(dir.path());
     std::fs::write(dir.path().join("outside.txt"), "needle\n").expect("write");
-    let out = run(&reg, "grep", json!({"pattern": "needle", "path": "src"}))
+    let out = run(&reg, "search", json!({"pattern": "needle", "path": "src"}))
         .await
-        .expect("grep");
+        .expect("search");
     assert!(
         !out.contains("outside.txt"),
         "the scope did not hold: {out}"
     );
 }
 
-#[tokio::test]
-async fn read_takes_a_range_in_the_path() {
-    let dir = workspace();
-    let reg = registry(dir.path());
-    std::fs::write(dir.path().join("lines.txt"), "a\nb\nc\nd\n").expect("write");
-    let out = run(&reg, "read", json!({"path": "lines.txt:2-3"}))
-        .await
-        .expect("read");
-    assert!(out.contains("|b"), "{out}");
-    assert!(out.contains("|c"), "{out}");
-    assert!(!out.contains("|d"), "the range did not stop: {out}");
-}
-
-#[tokio::test]
-async fn read_takes_the_tail_of_a_file() {
-    let dir = workspace();
-    let reg = registry(dir.path());
-    std::fs::write(dir.path().join("lines.txt"), "a\nb\nc\nd\n").expect("write");
-    let out = run(&reg, "read", json!({"path": "lines.txt:-2"}))
-        .await
-        .expect("read");
-    assert!(out.contains("|c") && out.contains("|d"), "{out}");
-    assert!(!out.contains("|a"), "the tail is not a tail: {out}");
-}
-
-#[tokio::test]
-async fn read_lists_a_directory() {
-    let dir = workspace();
-    let reg = registry(dir.path());
-    let out = run(&reg, "read", json!({"path": "src"}))
-        .await
-        .expect("read");
-    assert!(out.contains("lib.rs"), "{out}");
-}
-
-// ---- a cut result is said out loud, and a cut hash is still an address ----
+// ---- a cut result is said out loud ----
 
 #[tokio::test]
 async fn a_search_that_stopped_says_so() {
     let dir = workspace();
     let reg = registry(dir.path());
-    let body = (0..600).fold(String::new(), |mut out, n| {
+    let body = (0..300).fold(String::new(), |mut out, n| {
         use std::fmt::Write as _;
         let _ = writeln!(out, "needle {n}");
         out
     });
     std::fs::write(dir.path().join("many.txt"), body).expect("write");
-    let out = run(&reg, "grep", json!({"pattern": "needle"}))
+    let out = run(&reg, "search", json!({"pattern": "needle"}))
         .await
-        .expect("grep");
+        .expect("search");
     assert!(
         out.contains("stopped at"),
         "a stopped list reads as a complete one: {out}"
     );
-}
-
-#[tokio::test]
-async fn an_edit_accepts_a_cut_hash() {
-    let dir = workspace();
-    let reg = registry(dir.path());
-    std::fs::write(dir.path().join("note.txt"), "alpha\nbeta\n").expect("write");
-    let read = run(&reg, "read", json!({"path": "note.txt"}))
-        .await
-        .expect("read");
-    let hash = read
-        .lines()
-        .nth(1)
-        .and_then(|line| line.split('|').next())
-        .expect("a hash on the second line");
-    let short = hash.get(..4).expect("four characters");
-    run(
-        &reg,
-        "edit",
-        json!({"path": "note.txt", "edits": [{"hash": short, "content": "BETA"}]}),
-    )
-    .await
-    .expect("a cut hash still names the line");
-    let body = std::fs::read_to_string(dir.path().join("note.txt")).expect("read");
-    assert_eq!(body, "alpha\nBETA\n");
 }
 
 #[tokio::test]

@@ -137,7 +137,7 @@ fn open_turn_detection_finds_the_dangling_tool_call() {
         .append_event(
             "s1",
             "tool.requested",
-            &json!({"turn_id": "t1", "call_id": "c1", "tool": "bash"}),
+            &json!({"turn_id": "t1", "call_id": "c1", "tool": "shell"}),
         )
         .expect("append");
     store

@@ -389,6 +389,44 @@ fn summary_stream() -> Vec<Delta> {
     ]
 }
 
+/// appends one realistic turn: a prompt, a tool call and its (large) result, so the view
+/// carries enough tokens to trip the compaction threshold.
+fn append_turn(
+    manager: &std::sync::Arc<sa_core::manager::Manager>,
+    session: &str,
+    n: usize,
+    output_bytes: usize,
+) {
+    manager
+        .append(
+            session,
+            sa_proto::session::kinds::TURN_STARTED,
+            &json!({"turn_id": format!("t{n}"), "prompt": format!("step {n}")}),
+        )
+        .expect("append");
+    manager
+        .append(
+            session,
+            sa_proto::session::kinds::LLM_COMPLETED,
+            &json!({"turn_id": format!("t{n}"), "stop_reason": "tool_calls", "text": ""}),
+        )
+        .expect("append");
+    manager
+        .append(
+            session,
+            sa_proto::session::kinds::TOOL_REQUESTED,
+            &json!({"call_id": format!("c{n}"), "tool": "shell", "args": {"command": "echo"}}),
+        )
+        .expect("append");
+    manager
+        .append(
+            session,
+            sa_proto::session::kinds::TOOL_COMPLETED,
+            &json!({"call_id": format!("c{n}"), "output": "y".repeat(output_bytes)}),
+        )
+        .expect("append");
+}
+
 /// a compaction folds the old turns into a summary and then stops: the next turn finds
 /// nothing new to fold, so it does not summarise the same range again and again.
 #[tokio::test]
@@ -405,20 +443,7 @@ async fn a_compaction_folds_the_old_turns_once() {
         .expect("create")
         .session_id;
     for n in 0..8 {
-        manager
-            .append(
-                &session,
-                sa_proto::session::kinds::TURN_STARTED,
-                &json!({"prompt": format!("step {n}")}),
-            )
-            .expect("append");
-        manager
-            .append(
-                &session,
-                sa_proto::session::kinds::TOOL_COMPLETED,
-                &json!({"output": "y".repeat(3_000)}),
-            )
-            .expect("append");
+        append_turn(&manager, &session, n, 3_000);
     }
 
     let summary = manager
@@ -481,20 +506,7 @@ async fn a_second_compaction_folds_from_where_the_first_reached() {
 
     let append_turns = |from: usize, to: usize| {
         for n in from..to {
-            manager
-                .append(
-                    &session,
-                    sa_proto::session::kinds::TURN_STARTED,
-                    &json!({"prompt": format!("step {n}")}),
-                )
-                .expect("append");
-            manager
-                .append(
-                    &session,
-                    sa_proto::session::kinds::TOOL_COMPLETED,
-                    &json!({"output": "y".repeat(1_600)}),
-                )
-                .expect("append");
+            append_turn(&manager, &session, n, 8_000);
         }
     };
     append_turns(0, 9);

@@ -4,7 +4,7 @@
 //! a laptop and a server must not be load-bearing, and a lease that expires is a lease that
 //! can expire early.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -18,31 +18,47 @@ use sa_proto::session::{
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
+use rig_core::catalog::ModelSpec;
+use rig_core::conversation::{Conversation, Entry};
+use rig_core::providers::registry::ProviderId;
+use rig_memory::{summary_author, CompactReason, CompactionPolicy, SummaryState, TrackArgument};
+
 use crate::agent::{Agent, EventSink, ToolExecutor, TurnRequest};
-use crate::llm::Provider;
+use crate::llm::{message, Provider};
 use crate::store::{NewSession, SessionRow, Store, StoreError};
 use crate::tools::ToolRegistry;
 use std::fmt::Write as _;
 
+/// the arguments of a tool call that a summary keeps tracking across compactions, so the
+/// files a session read and changed survive being summarised away.
+const TRACKED: &[TrackArgument] = &[
+    TrackArgument::new("edit", "path", "modified-files"),
+    TrackArgument::new("read", "path", "read-files"),
+    TrackArgument::new("write", "path", "modified-files"),
+];
+
+/// the compaction policy: rig-memory's defaults (the pi coding agent's), tracking the files
+/// this project's tools touch.
+///
+/// the default reserve is a fraction of a large window; a small model keeps a quarter of its
+/// own window free instead rather than a reserve bigger than the window itself.
+fn compaction_policy(limit: u64) -> CompactionPolicy {
+    let mut policy = CompactionPolicy {
+        tracked: TRACKED.to_vec(),
+        ..CompactionPolicy::default()
+    };
+    policy.summarizer.limits.reserve = policy.summarizer.limits.reserve.min(limit / 4);
+    policy
+}
+
 /// live queue bound for one client.
 pub const CLIENT_QUEUE: usize = 4096;
-/// compaction fires at this fraction of the model context limit.
-pub const COMPACTION_TRIGGER: f64 = 0.80;
-/// turns kept verbatim across a compaction, whatever the size of them.
-pub const COMPACTION_RETAIN_TURNS: usize = 4;
-/// what the retained turns may add up to, as a fraction of the window.
-///
-/// a compaction that leaves a tail this size has bought many turns of headroom; one that
-/// leaves the tail over the trigger fires again on the next turn and never gets anywhere.
-pub const COMPACTION_RETAIN: f64 = 0.50;
 /// the newest events the model's view is built from.
 ///
 /// a window taken from seq 0 is the oldest events, which on a long session is the beginning
 /// of a conversation that has moved on: the model then answers with the first few turns and
 /// never sees the work in hand.
 pub const VIEW_EVENTS: usize = 100_000;
-/// rough token estimate. ponytail: four characters per token, no tokeniser dependency.
-pub const CHARS_PER_TOKEN: u64 = 4;
 /// how many events one read of the log asks for, so summing a session's cost reads the whole
 /// log without holding all of it in memory at once.
 pub const USAGE_PAGE: usize = 5_000;
@@ -161,6 +177,9 @@ struct Inner {
     subs: HashMap<u64, Subscription>,
     turns: HashMap<String, RunningTurn>,
     queues: HashMap<String, Queue>,
+    /// sessions between one turn ending and its queued successor starting: the slot is
+    /// briefly free, and treating that as idle let a caller start a turn into the gap.
+    starting: HashSet<String>,
 }
 
 /// what the goal loop knows about a session, read back from its own log.
@@ -821,6 +840,14 @@ impl Manager {
         self: &Arc<Self>,
         request: &NewTurn<'_>,
     ) -> Result<TurnStartResult, ManagerError> {
+        self.start_turn_queued(request, false)
+    }
+
+    fn start_turn_queued(
+        self: &Arc<Self>,
+        request: &NewTurn<'_>,
+        from_queue: bool,
+    ) -> Result<TurnStartResult, ManagerError> {
         let session_id = request.session_id;
         let prompt = request.prompt;
         let images = request.images;
@@ -854,12 +881,15 @@ impl Manager {
         // lock windows let two turns both find the session idle and both start.
         {
             let mut inner = self.lock()?;
-            if inner.turns.contains_key(session_id) {
+            if inner.turns.contains_key(session_id)
+                || (!from_queue && inner.starting.contains(session_id))
+            {
                 return Err(ManagerError::Rpc(RpcError::new(
                     code::SESSION_BUSY,
                     format!("session {session_id} already has a turn in flight"),
                 )));
             }
+            inner.starting.remove(session_id);
             inner.turns.insert(
                 session_id.to_owned(),
                 RunningTurn {
@@ -1026,9 +1056,9 @@ impl Manager {
             .events_tail(&session_id, VIEW_EVENTS)
             .unwrap_or_default();
         let (history, compaction_summary) = match self.last_compaction(&session_id) {
-            Some((to_seq, summary)) => (
+            Some((to_seq, state)) => (
                 all.iter().filter(|e| e.seq > to_seq).cloned().collect(),
-                Some(summary),
+                state.message(),
             ),
             None => (all, None),
         };
@@ -1260,6 +1290,9 @@ impl Manager {
             if empty {
                 inner.queues.remove(session_id);
             }
+            if next.is_some() {
+                inner.starting.insert(session_id.to_owned());
+            }
             (next, state)
         };
         // taking the message out is a queue change like any other, and the view only learns
@@ -1287,8 +1320,11 @@ impl Manager {
                 detach,
                 ..NewTurn::new(session_id, &prompt)
             };
-            if let Err(err) = self.start_turn(&turn) {
+            if let Err(err) = self.start_turn_queued(&turn, true) {
                 tracing::warn!(%err, %session_id, "queued message could not start a turn");
+                if let Ok(mut inner) = self.lock() {
+                    inner.starting.remove(session_id);
+                }
             }
         }
     }
@@ -1311,8 +1347,16 @@ impl Manager {
                 .get(session_id)
                 .map(|turn| (turn.turn_id.clone(), turn.since))
         });
+        let starting = self
+            .lock()
+            .is_ok_and(|inner| inner.starting.contains(session_id));
         TurnStatus {
-            state: if running.is_some() { "running" } else { "idle" }.to_owned(),
+            state: if running.is_some() || starting {
+                "running"
+            } else {
+                "idle"
+            }
+            .to_owned(),
             since: running
                 .as_ref()
                 .map_or_else(crate::store::now_seconds, |(_, since)| *since),
@@ -1484,56 +1528,84 @@ impl Manager {
             })
     }
 
-    /// the summary the last compaction left, and the sequence it reached.
-    fn last_compaction(&self, session_id: &str) -> Option<(u64, String)> {
-        self.store
+    /// the summary state the last compaction left, and the sequence it reached.
+    fn last_compaction(&self, session_id: &str) -> Option<(u64, SummaryState)> {
+        let event = self
+            .store
             .last_event_of_kind(session_id, &[kinds::COMPACTION_APPLIED])
             .ok()
-            .flatten()
-            .map(|event| {
-                (
-                    event
-                        .payload
-                        .get("to_seq")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0),
-                    event
-                        .payload
-                        .get("summary")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_owned(),
-                )
-            })
+            .flatten()?;
+        let to_seq = event
+            .payload
+            .get("to_seq")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let state = event
+            .payload
+            .get("state")
+            .and_then(|value| serde_json::from_value::<SummaryState>(value.clone()).ok())
+            .unwrap_or_else(|| SummaryState {
+                summary: event
+                    .payload
+                    .get("summary")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                ..SummaryState::default()
+            });
+        Some((to_seq, state))
     }
 
-    /// how far the last compaction reached, so the next one folds only what is new.
-    fn last_compaction_to(&self, session_id: &str) -> u64 {
-        self.last_compaction(session_id)
-            .map_or(0, |(to_seq, _)| to_seq)
-    }
-
-    /// the summary the model's view carries in place of the turns a compaction replaced.
-    fn compaction_summary(&self, session_id: &str) -> Option<String> {
-        self.last_compaction(session_id).map(|(_, summary)| summary)
+    /// the model's view of a session as a rig conversation: the last compaction's summary
+    /// entry, then the messages the events since it build. `starts` is the event seq each
+    /// message starts at, aligned with the conversation's entries.
+    fn model_view(
+        &self,
+        session_id: &str,
+    ) -> Result<(Conversation, Vec<u64>, SummaryState, u64), ManagerError> {
+        let events = self.store.events_tail(session_id, VIEW_EVENTS)?;
+        let last_seq = events.last().map_or(0, |event| event.seq);
+        let (compacted_to, state) = self
+            .last_compaction(session_id)
+            .unwrap_or_else(|| (0, SummaryState::default()));
+        let mut conversation = Conversation::new();
+        let mut starts = Vec::new();
+        if let Some(message) = state.message() {
+            conversation.push(Entry::new(message::user(message)).by(summary_author()));
+            starts.push(compacted_to.saturating_add(1));
+        }
+        let kept: Vec<Event> = events
+            .into_iter()
+            .filter(|event| event.seq > compacted_to)
+            .collect();
+        for built in crate::agent::messages_from_events(&kept, None)? {
+            conversation.push(built.message);
+            starts.push(built.start_seq);
+        }
+        Ok((conversation, starts, state, last_seq))
     }
 
     /// estimates the token cost of the model's view, for the case where the endpoint has not
-    /// counted a prompt yet.
-    ///
-    /// only what the transcript rebuild replays is counted: prompts, the text of each answer,
-    /// the calls and their results. reasoning is streamed to the operator and never replayed,
-    /// and it is most of the log, so counting it made a session read as many times its real
-    /// size and tripped compaction on every turn.
+    /// counted a prompt yet: what the view carries now, a compaction's summary included.
     #[must_use]
     pub fn estimate_tokens(&self, session_id: &str) -> u64 {
-        let Ok(events) = self.store.events_tail(session_id, VIEW_EVENTS) else {
+        let Ok((conversation, ..)) = self.model_view(session_id) else {
             return 0;
         };
-        events.iter().map(replayed_tokens).sum()
+        rig_memory::estimate_tokens(conversation.messages())
     }
 
-    /// summarises the oldest turns when the session approaches the context limit.
+    /// the model spec for a model, from what the endpoint advertised: compaction measures
+    /// against its input limit.
+    fn model_spec(&self, model: &str) -> Option<ModelSpec> {
+        let limit = self.context_limit(model)?;
+        let window = u32::try_from(limit).unwrap_or(u32::MAX);
+        let provider = ProviderId::declare("openai").ok()?;
+        Some(ModelSpec::new(provider, model).with_context_window(window))
+    }
+
+    /// summarises the older messages when the session approaches the model's input limit, to
+    /// rig-memory's pi-derived policy.
     ///
     /// the log keeps every original event; only the model's view changes.
     pub async fn maybe_compact(
@@ -1541,45 +1613,22 @@ impl Manager {
         session_id: &str,
         model: &str,
     ) -> Result<Option<String>, ManagerError> {
-        // without an advertised window there is nothing honest to compare against, so
-        // compaction waits rather than firing on a guess.
-        let Some(limit) = self.context_limit(model) else {
+        let Some(spec) = self.model_spec(model) else {
             return Ok(None);
         };
-        let threshold = (limit as f64 * COMPACTION_TRIGGER) as u64;
-        // the provider's own count of the prompt it was sent is the only figure that
-        // measures the model's view; an estimate stands in only where the endpoint has not
-        // counted one yet. taking the larger of the two let an estimate over the whole log —
-        // which never shrinks — outvote the real number for the life of the session.
-        let before = self
-            .context_used(session_id)
-            .unwrap_or_else(|| self.estimate_tokens(session_id));
-        if before < threshold {
-            return Ok(None);
-        }
+        let limit = self.context_limit(model).unwrap_or(0);
+        let policy = compaction_policy(limit);
+        let (mut conversation, starts, state, last_seq) = self.model_view(session_id)?;
+        let compacted_to = self
+            .last_compaction(session_id)
+            .map_or(0, |(to_seq, _)| to_seq);
 
-        // where the last compaction reached, so a second one folds what is new rather than
-        // the same turns again.
-        let done_to = self.last_compaction_to(session_id);
-        let events = self.store.events_tail(session_id, VIEW_EVENTS)?;
-        let starts: Vec<usize> = events
-            .iter()
-            .enumerate()
-            .filter(|(_, e)| e.kind == kinds::TURN_STARTED)
-            .map(|(index, _)| index)
-            .collect();
-        // what each event costs the model's view, so the tail a candidate keeps is one
-        // lookup rather than a rescan.
-        let mut suffix = vec![0_u64; events.len() + 1];
-        for index in (0..events.len()).rev() {
-            suffix[index] = suffix[index + 1].saturating_add(replayed_tokens(&events[index]));
-        }
-        // folding cannot make a single turn smaller, so a turn that is on its own larger
-        // than the whole window is the one case compaction cannot rescue. the caller is told
-        // rather than sending a prompt the endpoint will reject.
-        for (index, start) in starts.iter().enumerate() {
-            let end = starts.get(index + 1).copied().unwrap_or(events.len());
-            let cost = suffix[*start].saturating_sub(suffix[end]);
+        // folding cannot make one message smaller, so a message larger than the whole window
+        // is the case compaction cannot rescue. the caller is told rather than sending a
+        // prompt the endpoint will reject.
+        let counter = rig_memory::HeuristicTokenCounter::default();
+        for message in conversation.messages() {
+            let cost = rig_memory::TokenCounter::count(&counter, message) as u64;
             if cost > limit {
                 return Err(ManagerError::Rpc(RpcError::new(
                     code::CONTEXT_EXHAUSTED,
@@ -1590,101 +1639,66 @@ impl Manager {
                 )));
             }
         }
-        if starts.len() <= COMPACTION_RETAIN_TURNS {
-            return Ok(None);
-        }
-        let budget = (limit as f64 * COMPACTION_RETAIN) as u64;
-        // the newest turn that may be summarised: the last `COMPACTION_RETAIN_TURNS` are kept
-        // verbatim, and beyond that the tail has to fit the budget or the next turn fires
-        // again on the same oversize view.
-        let oldest = starts[0];
-        let newest = starts[starts.len() - COMPACTION_RETAIN_TURNS];
-        // the newest candidate that fits keeps the most verbatim; when the tail is too big
-        // to fit at all, fold as far as the floor allows.
-        let chosen = (oldest..=newest)
-            .rev()
-            .filter(|index| events[*index].kind == kinds::TURN_STARTED)
-            .find(|index| suffix[*index] <= budget)
-            .unwrap_or(oldest);
-        let to_seq = events[chosen].seq.saturating_sub(1);
-        // nothing new to fold: summarising the same range again costs a call and changes
-        // nothing.
-        if to_seq == 0 || to_seq <= done_to {
+
+        // the provider's own count of the prompt it was sent is the only figure that
+        // measures the model's view; an estimate stands in only where the endpoint has not
+        // counted one yet.
+        let before = self
+            .context_used(session_id)
+            .unwrap_or_else(|| self.estimate_tokens(session_id));
+        if !policy.over_threshold(before, &spec) {
             return Ok(None);
         }
 
-        // only the events the last summary did not already cover, so the work of folding is
-        // done once rather than once per turn.
-        let (folding, _) =
-            self.store
-                .events_between(session_id, done_to, Some(to_seq), VIEW_EVENTS)?;
-        let mut transcript = String::new();
-        let previous = self.compaction_summary(session_id);
-        if let Some(summary) = &previous {
-            let _ = writeln!(transcript, "summary so far: {summary}");
-        }
-        let mut tool_names: HashMap<String, String> = HashMap::new();
-        for event in &folding {
-            match event.kind.as_str() {
-                kinds::TURN_STARTED | kinds::TURN_STEERED => {
-                    if let Some(prompt) = event.payload.get("prompt").and_then(Value::as_str) {
-                        let _ = write!(transcript, "\nuser: {prompt}\n\n");
-                    }
-                }
-                kinds::LLM_COMPLETED => {
-                    if let Some(text) = event.payload.get("text").and_then(Value::as_str) {
-                        if !text.is_empty() {
-                            let _ = writeln!(transcript, "assistant: {text}");
-                        }
-                    }
-                }
-                kinds::TOOL_REQUESTED => {
-                    let id = event.payload["call_id"].as_str().unwrap_or_default();
-                    let name = event.payload["tool"].as_str().unwrap_or_default();
-                    if !id.is_empty() && !name.is_empty() {
-                        tool_names.insert(id.to_owned(), name.to_owned());
-                        let args = event.payload["args"].to_string();
-                        let _ = writeln!(transcript, "assistant called {name}({args})");
-                    }
-                }
-                kinds::TOOL_COMPLETED => {
-                    let id = event.payload["call_id"].as_str().unwrap_or_default();
-                    let name = tool_names.get(id).map_or("tool", String::as_str);
-                    let content = event.payload["output"].as_str().map_or_else(
-                        || {
-                            format!(
-                                "error: {}",
-                                event.payload["error"].as_str().unwrap_or("failed")
-                            )
-                        },
-                        str::to_owned,
-                    );
-                    let _ = writeln!(transcript, "tool {name} returned: {content}");
-                }
-                kinds::TOOL_FAILED => {
-                    let id = event.payload["call_id"].as_str().unwrap_or_default();
-                    let name = tool_names.get(id).map_or("tool", String::as_str);
-                    let error = event.payload["error"].as_str().unwrap_or("failed");
-                    let _ = writeln!(transcript, "tool {name} failed: {error}");
-                }
-                _ => {}
+        let reason = CompactReason::Threshold;
+        let plan = match policy.plan_summary(&conversation, &state, &reason, &spec) {
+            Ok(Some(plan)) => plan,
+            Ok(None) => return Ok(None),
+            Err(err) => {
+                tracing::warn!(%err, "compaction request refused by the model spec");
+                return Ok(None);
             }
+        };
+
+        // where the kept tail starts, in events: the kept message's start seq. `None` means
+        // every message was folded.
+        let to_seq = if let Some(keep_from) = plan.keep_from {
+            let Some(index) = conversation.index_of(keep_from) else {
+                return Ok(None);
+            };
+            let Some(&start) = starts.get(index) else {
+                return Ok(None);
+            };
+            if index == 0 || start == 0 {
+                // the summary entry itself is the first kept message: nothing new to fold.
+                return Ok(None);
+            }
+            start.saturating_sub(1)
+        } else {
+            last_seq
+        };
+        if to_seq <= compacted_to {
+            return Ok(None);
         }
 
+        // the summary is an ordinary model call: the request rig-memory built, a system
+        // preamble and one user prompt.
+        let request = plan.request;
+        let messages: Vec<rig_core::completion::Message> = request
+            .chat_history
+            .iter()
+            .map(|message| (**message).clone())
+            .collect();
         let mut rx = self
             .config
             .provider
             .stream(crate::llm::ChatRequest {
                 model: model.to_owned(),
                 system: None,
-                messages: vec![crate::llm::message::user(format!(
-                    "Summarise the following work log in at most 400 words. Keep decisions, \
-                     file paths and open questions. Do not add commentary.\n{transcript}"
-                ))],
+                messages,
                 tools: Vec::new(),
-                max_tokens: Some(1024),
-                // summarising is reading, not solving: the least effort the model offers.
-                reasoning_effort: self.cheapest_effort(model),
+                max_tokens: request.max_tokens,
+                reasoning_effort: None,
                 continue_final: false,
             })
             .await?;
@@ -1696,15 +1710,17 @@ impl Manager {
             cached_tokens: 0,
             cost_micros: None,
         };
+        let mut stop = String::new();
         while let Some(delta) = rx.recv().await {
             match delta {
                 crate::llm::Delta::Text(chunk) => summary.push_str(&chunk),
                 crate::llm::Delta::Done {
+                    stop_reason,
                     prompt_tokens,
                     completion_tokens,
                     cached_tokens,
-                    ..
                 } => {
+                    stop = stop_reason;
                     usage.prompt_tokens = prompt_tokens;
                     usage.completion_tokens = completion_tokens;
                     usage.cached_tokens = cached_tokens;
@@ -1712,22 +1728,26 @@ impl Manager {
                 _ => {}
             }
         }
-        if summary.trim().is_empty() {
+        // a summary cut off at the output limit is not usable; an empty one changes nothing.
+        if stop == "length" || summary.trim().is_empty() {
             return Ok(None);
         }
+
+        let mut next = plan.state;
+        next.summary = summary.clone();
+        let _ = rig_memory::apply_summary(&mut conversation, plan.keep_from, &next);
+        let after = rig_memory::estimate_tokens(conversation.messages());
 
         self.append(
             session_id,
             kinds::COMPACTION_APPLIED,
             &json!({
-                // what this compaction folded, not the whole log: a second one starts where
-                // the last reached, so the event has to say so or a reader cannot tell them
-                // apart.
-                "from_seq": done_to.saturating_add(1),
+                "from_seq": compacted_to.saturating_add(1),
                 "to_seq": to_seq,
                 "summary": summary,
+                "state": next,
                 "tokens_before": before,
-                "tokens_after": summary.len() as u64 / CHARS_PER_TOKEN,
+                "tokens_after": after,
                 "trigger": "auto",
                 "usage": usage,
             }),
@@ -1947,27 +1967,4 @@ fn default_title(cwd: &std::path::Path) -> String {
         || "session".to_owned(),
         |n| n.to_string_lossy().into_owned(),
     )
-}
-
-/// what an event adds to the model's view, in tokens.
-///
-/// only the kinds the transcript rebuild replays count. reasoning is streamed to the
-/// operator and never replayed, and it is most of the log: counting it made a session read as
-/// many times its real size.
-fn replayed_tokens(event: &Event) -> u64 {
-    let field = match event.kind.as_str() {
-        kinds::TOOL_COMPLETED => "output",
-        kinds::TOOL_FAILED => "error",
-        kinds::TOOL_REQUESTED => "args",
-        kinds::TURN_STARTED | kinds::TURN_STEERED => "prompt",
-        kinds::LLM_COMPLETED => "text",
-        _ => return 0,
-    };
-    let Some(value) = event.payload.get(field) else {
-        return 0;
-    };
-    match value {
-        Value::String(text) => crate::tokens::estimate_rounded(text),
-        other => crate::tokens::estimate_rounded(&other.to_string()),
-    }
 }

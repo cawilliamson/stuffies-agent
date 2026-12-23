@@ -4,7 +4,7 @@
       {
         "content": [
           {
-            "text": "You are stuffies-agent, a coding agent working in the workspace at <workspace>. Tool paths resolve inside it; a path outside it is an error.\n\n<tools>\n- bash: Run a shell command with `sh -c` in the workspace. Returns combined stdout and stderr plus the exit code. Times out after 600 seconds. Output is capped at 256 KiB and marked when cut.\n- edit: Change a file in place, addressed one of three ways. `mode: hash` (the default) takes `edits: [{hash, content}]`, where hash is the `hhhhhh` prefix `read` returned: it names the text itself, so a line that has moved is still found and a line that has changed is refused. `mode: line` takes `edits: [{line, content}]` and is for a file read a moment ago. `mode: string` takes `old`/`new` exact text and is for a change you already know verbatim. Give `content` as the replacement lines, or an empty string to delete them.\n- find: Find files whose name contains the pattern. Reach for this when you know a name or want to see what a subsystem is called; reach for `grep` when you know a string, and `lsp` when you want the code that defines or uses a symbol. Walks at most 5000 entries and returns at most 500 paths.\n- goal_done: Signal that the active goal is genuinely achieved, or that impossibility is confirmed. Give an honest one-line summary: exploratory progress (\"investigated\", \"explored as far as possible\") is not completion. A blocker is a result too, so say exactly what blocks it.\n- grep: Search file contents with a regular expression. `path` scopes the search to a file or directory, `glob` narrows it to matching names (`src/**/*.rs`) and `exclude` drops them; `ignore_case` and `context` do what they say. `files_only` returns just the paths. Anchors are per line and a literal newline in the pattern crosses them. Walks at most 5000 files and returns at most 500 lines.\n- lsp: Ask the project's language server about the code, the way an editor does. `action` is one of: `diagnostics` (what is wrong with a file), `definition`, `references`, `hover`, `symbols` (the declarations a file makes), `rename` (applies the rename across the project and reports the diff), or `status` (which servers are configured, installed and running). `line` and `character` are 0-based and default to the start of the file. `new_name` is the replacement for `rename`. `path` is required except for `status`. Every `edit` and `write` also reports the findings for the file it changed.\n- read: Read a file as text, each line prefixed with `hhhhhh|`: the hash names that line for `edit`. Put a range in the path the way an editor writes it \u2014 `notes.txt:450-455`, `notes.txt:-5` for the last five, `notes.txt:50-` from 50 on, or `notes.txt:raw` for the text without the prefix. A directory lists what it holds. Returns at most 2000 lines or 50 KiB; when there is more, the last line says where to continue. An image (`png`, `jpeg`, `gif`, `webp`) is not decoded: it is returned as the picture itself, so reading it is how you look at a screenshot, a diagram or a photo.\n- todo: Record the plan for a multi-step task and get it back as a checklist. Send the whole list every time: it replaces the previous one. `items` is a list of `{content, status}` where status is one of: `completed`, `in_progress`, `pending`. Keep at most one item `in_progress`. At most 50 items.\n- web_fetch: Fetch a web page through an emulated browser and return it as readable markdown. Only http and https are fetched; the page is capped at 4 MiB and marked when cut.\n- web_search: Search the web and return a numbered list of results. Five by default.\n- write: Write a file, creating it or replacing its contents entirely. Prefer `edit` for a change to a file that already exists: a rewrite re-sends the whole file, and every later round-trip pays for it again.\n</tools>\n\n<rules>\n- prefer the built-in tools: read a file before editing it, search with grep and find, and change code with edit rather than rewriting the file\n- you can see images: `read` returns a `png`, `jpeg`, `gif` or `webp` file as the picture itself, so read a screenshot, a diagram or a photo to look at it rather than asking what it shows. an image the operator names in a prompt is already attached to that prompt, so look at it there\n- use bash for what no built-in tool does: running the project's tests, builds and its own commands\n- every edit and write reports what the language server says about the file it changed: fix an error before moving on\n- use lsp references and lsp rename rather than a text search when a symbol is renamed, so every use changes and nothing else does\n- run the project's own checks after changing code\n- keep replies short\n</rules>\n\n<project_context>\n# parity fixture\nPARITY_MARKER\n\n\nSkills available in this workspace. Read the file when the task matches it:\n- parity-demo (<workspace>/skills/parity-demo/SKILL.md): PARITY_SKILL_SUMMARY\n</project_context>",
+            "text": "You are stuffies-agent, a coding agent working in the workspace at <workspace>. Tool paths resolve inside it; a path outside it is an error.\n\n<tools>\n- delete: Delete a file, not with `rm` in `shell`. Directories are refused.\n- edit: Replace text in one file. Each entry of `edits` replaces `old_text` with `new_text`. Copy each `old_text` from the file as `read` showed it, with just enough lines around the change to match one place, or set `replace_all` to replace every exact match. Text with no exact match still matches line by line once trailing whitespace and typographic quotes, dashes and spaces are evened out, but only where exactly one place matches that way, and the result says so. Make all changes to one file in one call, one entry per change: the entries apply in order, each to the text the ones before it left, and all of them or none. Returns the lines that now hold the changed text, and those lines and a few around each as the file now holds them, so there is no need to read it again.\n- goal_done: Signal that the active goal is genuinely achieved, or that impossibility is confirmed. Give an honest one-line summary: exploratory progress (\"investigated\", \"explored as far as possible\") is not completion. A blocker is a result too, so say exactly what blocks it.\n- list: List the files under a directory, sorted, one path per line below it. Skips files ignored by git, target directories and, unless hidden is set or the glob names one, hidden files. With depth, directories below that depth are listed once as `dir/`. At most 2000 lines or 50 KB. Use it to see what files a directory holds, not `ls` or `find` in `shell`.\n- lsp: Ask the project's language server about the code, the way an editor does. `action` is one of: `diagnostics` (what is wrong with a file), `definition`, `references`, `hover`, `symbols` (the declarations a file makes), `rename` (applies the rename across the project and reports the diff), or `status` (which servers are configured, installed and running). `line` and `character` are 0-based and default to the start of the file. `new_name` is the replacement for `rename`. `path` is required except for `status`.\n- move: Move or rename a file, not with `mv` in `shell`, creating the new path's directory. Refuses directories, and an existing file at `to` unless `overwrite` is true.\n- read: Read a regular text file of at most 16 MB, or a PNG, JPEG, GIF or WebP image of at most 3840 KB, which comes back as the image. Returns a text file's lines as they are, at most 2000 lines or 50 KB (lines too long for that are cut shorter, and a note says so and how to read on), then the offset to read on from if it stopped early; use offset (from 1) and limit for part of a file, and `rg -n` in `shell` to find a line. Use `read` to look at a file, not `cat`, `head` or `sed` in `shell` (but for the command a cut line's note gives), and read several files at once by calling `read` several times in one reply.\n- search: Search file contents with a regular expression (Rust regex syntax). Skips files ignored by git, target directories and, unless hidden is set or the glob names one, hidden files. Returns `path:line: text`, at most 200 matches; with files, only the paths of the files with a match, one per line, at most 1000, and with files and an empty pattern every file. Each path is one `read` takes: relative to the current directory when path is relative or not given, absolute when path is absolute or starts with `~`. Use it to find code, not `grep` or `rg` in `shell`, and with files and an empty pattern to list files, not `ls` or `find`.\n- shell: Run a shell command with `sh -c` in the current directory, or in cwd, and wait until it ends, however long it takes; set timeout_secs only for a command that may hang. Returns the exit code and stdout and stderr interleaved line by line. Each call starts a fresh `sh` with an empty stdin. Do not run what never ends, such as a server, in the foreground, and do not assume a git repository.\n- todo: Record the plan for a multi-step task and get it back as a checklist. Send the whole list every time: it replaces the previous one. `items` is a list of `{content, status}` where status is one of: `completed`, `in_progress`, `pending`. Keep at most one item `in_progress`. At most 50 items.\n- web_fetch: Fetch a web page through an emulated browser and return it as readable markdown. Only http and https are fetched; the page is capped at 4 MiB and marked when cut.\n- web_search: Search the web and return a numbered list of results. Five by default.\n- write: Write a file with the given content, replacing it if it exists and creating parent directories. Use it for new files and complete rewrites only; change part of a file with `edit`.\n</tools>\n\n<rules>\n- prefer the built-in tools: read a file before editing it, search with grep and find, and change code with edit rather than rewriting the file\n- you can see images: `read` returns a `png`, `jpeg`, `gif` or `webp` file as the picture itself, so read a screenshot, a diagram or a photo to look at it rather than asking what it shows. an image the operator names in a prompt is already attached to that prompt, so look at it there\n- use bash for what no built-in tool does: running the project's tests, builds and its own commands\n- every edit and write reports what the language server says about the file it changed: fix an error before moving on\n- use lsp references and lsp rename rather than a text search when a symbol is renamed, so every use changes and nothing else does\n- run the project's own checks after changing code\n- keep replies short\n</rules>\n\n<project_context>\n# parity fixture\nPARITY_MARKER\n\n\nSkills available in this workspace. Read the file when the task matches it:\n- parity-demo (<workspace>/skills/parity-demo/SKILL.md): PARITY_SKILL_SUMMARY\n</project_context>",
             "type": "text"
           }
         ],
@@ -23,49 +23,13 @@
     "tools": [
       {
         "function": {
-          "description": "Run a shell command with `sh -c` in the workspace. Returns combined stdout and stderr plus the exit code. Times out after 600 seconds. Output is capped at 256 KiB and marked when cut.",
-          "name": "bash",
+          "description": "Delete a file, not with `rm` in `shell`. Directories are refused.",
+          "name": "delete",
           "parameters": {
+            "additionalProperties": false,
             "properties": {
-              "command": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "command"
-            ],
-            "type": "object"
-          }
-        },
-        "type": "function"
-      },
-      {
-        "function": {
-          "description": "Change a file in place, addressed one of three ways. `mode: hash` (the default) takes `edits: [{hash, content}]`, where hash is the `hhhhhh` prefix `read` returned: it names the text itself, so a line that has moved is still found and a line that has changed is refused. `mode: line` takes `edits: [{line, content}]` and is for a file read a moment ago. `mode: string` takes `old`/`new` exact text and is for a change you already know verbatim. Give `content` as the replacement lines, or an empty string to delete them.",
-          "name": "edit",
-          "parameters": {
-            "properties": {
-              "edits": {
-                "items": {
-                  "type": "object"
-                },
-                "type": "array"
-              },
-              "mode": {
-                "enum": [
-                  "hash",
-                  "line",
-                  "string"
-                ],
-                "type": "string"
-              },
-              "new": {
-                "type": "string"
-              },
-              "old": {
-                "type": "string"
-              },
               "path": {
+                "description": "The file to delete.",
                 "type": "string"
               }
             },
@@ -79,16 +43,46 @@
       },
       {
         "function": {
-          "description": "Find files whose name contains the pattern. Reach for this when you know a name or want to see what a subsystem is called; reach for `grep` when you know a string, and `lsp` when you want the code that defines or uses a symbol. Walks at most 5000 entries and returns at most 500 paths.",
-          "name": "find",
+          "description": "Replace text in one file. Each entry of `edits` replaces `old_text` with `new_text`. Copy each `old_text` from the file as `read` showed it, with just enough lines around the change to match one place, or set `replace_all` to replace every exact match. Text with no exact match still matches line by line once trailing whitespace and typographic quotes, dashes and spaces are evened out, but only where exactly one place matches that way, and the result says so. Make all changes to one file in one call, one entry per change: the entries apply in order, each to the text the ones before it left, and all of them or none. Returns the lines that now hold the changed text, and those lines and a few around each as the file now holds them, so there is no need to read it again.",
+          "name": "edit",
           "parameters": {
+            "additionalProperties": false,
             "properties": {
-              "pattern": {
+              "edits": {
+                "description": "The replacements, in order: each matches the text the ones before it left.",
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "new_text": {
+                      "description": "The replacement.",
+                      "type": "string"
+                    },
+                    "old_text": {
+                      "description": "The text to replace, copied from the file.",
+                      "type": "string"
+                    },
+                    "replace_all": {
+                      "description": "Replace every match instead of exactly one.",
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "old_text",
+                    "new_text"
+                  ],
+                  "type": "object"
+                },
+                "minItems": 1,
+                "type": "array"
+              },
+              "path": {
+                "description": "The file to edit.",
                 "type": "string"
               }
             },
             "required": [
-              "pattern"
+              "path",
+              "edits"
             ],
             "type": "object"
           }
@@ -115,41 +109,29 @@
       },
       {
         "function": {
-          "description": "Search file contents with a regular expression. `path` scopes the search to a file or directory, `glob` narrows it to matching names (`src/**/*.rs`) and `exclude` drops them; `ignore_case` and `context` do what they say. `files_only` returns just the paths. Anchors are per line and a literal newline in the pattern crosses them. Walks at most 5000 files and returns at most 500 lines.",
-          "name": "grep",
+          "description": "List the files under a directory, sorted, one path per line below it. Skips files ignored by git, target directories and, unless hidden is set or the glob names one, hidden files. With depth, directories below that depth are listed once as `dir/`. At most 2000 lines or 50 KB. Use it to see what files a directory holds, not `ls` or `find` in `shell`.",
+          "name": "list",
           "parameters": {
+            "additionalProperties": false,
             "properties": {
-              "context": {
+              "depth": {
+                "description": "How many levels down to list: 1 lists the directory's own entries; default every level.",
+                "minimum": 0,
                 "type": "integer"
               },
-              "exclude": {
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
-              },
-              "files_only": {
-                "type": "boolean"
-              },
               "glob": {
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
+                "description": "Only files matching this glob, such as `*.rs`.",
+                "type": "string"
               },
-              "ignore_case": {
+              "hidden": {
+                "description": "Also hidden files and directories (named with a leading `.`), such as `.github/`; files git ignores stay out.",
                 "type": "boolean"
               },
               "path": {
-                "type": "string"
-              },
-              "pattern": {
+                "description": "The directory to list; default the current directory.",
                 "type": "string"
               }
             },
-            "required": [
-              "pattern"
-            ],
             "type": "object"
           }
         },
@@ -157,7 +139,7 @@
       },
       {
         "function": {
-          "description": "Ask the project's language server about the code, the way an editor does. `action` is one of: `diagnostics` (what is wrong with a file), `definition`, `references`, `hover`, `symbols` (the declarations a file makes), `rename` (applies the rename across the project and reports the diff), or `status` (which servers are configured, installed and running). `line` and `character` are 0-based and default to the start of the file. `new_name` is the replacement for `rename`. `path` is required except for `status`. Every `edit` and `write` also reports the findings for the file it changed.",
+          "description": "Ask the project's language server about the code, the way an editor does. `action` is one of: `diagnostics` (what is wrong with a file), `definition`, `references`, `hover`, `symbols` (the declarations a file makes), `rename` (applies the rename across the project and reports the diff), or `status` (which servers are configured, installed and running). `line` and `character` are 0-based and default to the start of the file. `new_name` is the replacement for `rename`. `path` is required except for `status`.",
           "name": "lsp",
           "parameters": {
             "properties": {
@@ -187,25 +169,122 @@
       },
       {
         "function": {
-          "description": "Read a file as text, each line prefixed with `hhhhhh|`: the hash names that line for `edit`. Put a range in the path the way an editor writes it \u2014 `notes.txt:450-455`, `notes.txt:-5` for the last five, `notes.txt:50-` from 50 on, or `notes.txt:raw` for the text without the prefix. A directory lists what it holds. Returns at most 2000 lines or 50 KiB; when there is more, the last line says where to continue. An image (`png`, `jpeg`, `gif`, `webp`) is not decoded: it is returned as the picture itself, so reading it is how you look at a screenshot, a diagram or a photo.",
-          "name": "read",
+          "description": "Move or rename a file, not with `mv` in `shell`, creating the new path's directory. Refuses directories, and an existing file at `to` unless `overwrite` is true.",
+          "name": "move",
           "parameters": {
+            "additionalProperties": false,
             "properties": {
-              "hashline": {
+              "from": {
+                "description": "The file to move.",
+                "type": "string"
+              },
+              "overwrite": {
+                "description": "Replace a file already at `to`.",
                 "type": "boolean"
               },
+              "to": {
+                "description": "Its new path.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "from",
+              "to"
+            ],
+            "type": "object"
+          }
+        },
+        "type": "function"
+      },
+      {
+        "function": {
+          "description": "Read a regular text file of at most 16 MB, or a PNG, JPEG, GIF or WebP image of at most 3840 KB, which comes back as the image. Returns a text file's lines as they are, at most 2000 lines or 50 KB (lines too long for that are cut shorter, and a note says so and how to read on), then the offset to read on from if it stopped early; use offset (from 1) and limit for part of a file, and `rg -n` in `shell` to find a line. Use `read` to look at a file, not `cat`, `head` or `sed` in `shell` (but for the command a cut line's note gives), and read several files at once by calling `read` several times in one reply.",
+          "name": "read",
+          "parameters": {
+            "additionalProperties": false,
+            "properties": {
               "limit": {
+                "description": "How many lines to read.",
+                "minimum": 0,
                 "type": "integer"
               },
               "offset": {
+                "description": "The first line to read, from 1.",
+                "minimum": 0,
                 "type": "integer"
               },
               "path": {
+                "description": "The file to read.",
                 "type": "string"
               }
             },
             "required": [
               "path"
+            ],
+            "type": "object"
+          }
+        },
+        "type": "function"
+      },
+      {
+        "function": {
+          "description": "Search file contents with a regular expression (Rust regex syntax). Skips files ignored by git, target directories and, unless hidden is set or the glob names one, hidden files. Returns `path:line: text`, at most 200 matches; with files, only the paths of the files with a match, one per line, at most 1000, and with files and an empty pattern every file. Each path is one `read` takes: relative to the current directory when path is relative or not given, absolute when path is absolute or starts with `~`. Use it to find code, not `grep` or `rg` in `shell`, and with files and an empty pattern to list files, not `ls` or `find`.",
+          "name": "search",
+          "parameters": {
+            "additionalProperties": false,
+            "properties": {
+              "files": {
+                "description": "Only the paths of the files with a match, one per line.",
+                "type": "boolean"
+              },
+              "glob": {
+                "description": "Only files matching this glob, such as `*.rs`.",
+                "type": "string"
+              },
+              "hidden": {
+                "description": "Also hidden files and directories (named with a leading `.`), such as `.github/`; files git ignores stay out.",
+                "type": "boolean"
+              },
+              "path": {
+                "description": "The directory or file to search; default the current directory.",
+                "type": "string"
+              },
+              "pattern": {
+                "description": "The regular expression; with `files`, empty lists every file.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "pattern"
+            ],
+            "type": "object"
+          }
+        },
+        "type": "function"
+      },
+      {
+        "function": {
+          "description": "Run a shell command with `sh -c` in the current directory, or in cwd, and wait until it ends, however long it takes; set timeout_secs only for a command that may hang. Returns the exit code and stdout and stderr interleaved line by line. Each call starts a fresh `sh` with an empty stdin. Do not run what never ends, such as a server, in the foreground, and do not assume a git repository.",
+          "name": "shell",
+          "parameters": {
+            "additionalProperties": false,
+            "properties": {
+              "command": {
+                "description": "The command line.",
+                "type": "string"
+              },
+              "cwd": {
+                "description": "The directory to run it in, relative to the working directory; default the working directory.",
+                "type": "string"
+              },
+              "timeout_secs": {
+                "description": "Seconds before the command is stopped; none waits until it ends.",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "command"
             ],
             "type": "object"
           }
@@ -286,14 +365,17 @@
       },
       {
         "function": {
-          "description": "Write a file, creating it or replacing its contents entirely. Prefer `edit` for a change to a file that already exists: a rewrite re-sends the whole file, and every later round-trip pays for it again.",
+          "description": "Write a file with the given content, replacing it if it exists and creating parent directories. Use it for new files and complete rewrites only; change part of a file with `edit`.",
           "name": "write",
           "parameters": {
+            "additionalProperties": false,
             "properties": {
               "content": {
+                "description": "The whole new content.",
                 "type": "string"
               },
               "path": {
+                "description": "The file to write.",
                 "type": "string"
               }
             },

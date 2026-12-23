@@ -102,14 +102,6 @@ impl Spec {
         self.outside = Some(outside);
     }
 
-    pub fn outside_root(&self) -> PathBuf {
-        self.outside
-            .as_ref()
-            .expect("a link step comes first")
-            .path()
-            .to_path_buf()
-    }
-
     /// a registry over the workspace. rebuilt each time, because it holds only the path.
     /// hands the provider the streams this step set up, so a later turn has one to replay.
     pub fn feed_script(&mut self) {

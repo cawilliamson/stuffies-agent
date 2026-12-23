@@ -560,7 +560,7 @@ impl Provider for ToolThenHang {
             let _ = tx
                 .send(Delta::ToolCall(ToolCall {
                     id: "c1".to_owned(),
-                    name: "bash".to_owned(),
+                    name: "shell".to_owned(),
                     arguments: json!({"command": "sleep 60"}).to_string(),
                 }))
                 .await;

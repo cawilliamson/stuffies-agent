@@ -202,8 +202,16 @@ pub(crate) async fn a_compaction_summarises(world: &mut Spec) {
             json!({"turn_id": format!("t{n}"), "prompt": format!("step {n}")}),
         );
         world.record(
+            sa_proto::session::kinds::LLM_COMPLETED,
+            json!({"turn_id": format!("t{n}"), "stop_reason": "tool_calls", "text": ""}),
+        );
+        world.record(
+            sa_proto::session::kinds::TOOL_REQUESTED,
+            json!({"call_id": format!("c{n}"), "tool": "shell", "args": {"command": "echo"}}),
+        );
+        world.record(
             sa_proto::session::kinds::TOOL_COMPLETED,
-            json!({"output": "y".repeat(3_000)}),
+            json!({"call_id": format!("c{n}"), "output": "y".repeat(3_000)}),
         );
     }
     let id = world.session.clone().expect("a session");
@@ -236,7 +244,7 @@ pub(crate) async fn a_second_turn_with_history(world: &mut Spec) {
         vec![
             sa_core::llm::Delta::ToolCall(sa_core::llm::ToolCall {
                 id: "c1".to_owned(),
-                name: "bash".to_owned(),
+                name: "shell".to_owned(),
                 arguments: json!({"command": "echo hi"}).to_string(),
             }),
             sa_core::llm::Delta::Done {
@@ -275,7 +283,7 @@ pub(crate) async fn an_interrupted_history(world: &mut Spec) {
     );
     world.record(
         sa_proto::session::kinds::TOOL_REQUESTED,
-        json!({"turn_id": "t0", "call_id": "c1", "name": "bash"}),
+        json!({"turn_id": "t0", "call_id": "c1", "name": "shell"}),
     );
     world.run_turn("carry on").await;
 }

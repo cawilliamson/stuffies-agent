@@ -154,7 +154,7 @@ async fn a_failed_tool_still_answers_the_call() {
         vec![
             Delta::ToolCall(ToolCall {
                 id: "call_x".to_owned(),
-                name: "bash".to_owned(),
+                name: "shell".to_owned(),
                 arguments: "{}".to_owned(),
             }),
             Delta::Done {
@@ -340,7 +340,7 @@ async fn a_flooding_tool_result_is_capped_and_marked() {
     impl ToolExecutor for Flood {
         fn specs(&self) -> Vec<ToolSpec> {
             vec![ToolSpec {
-                name: "bash".to_owned(),
+                name: "shell".to_owned(),
                 description: "run".to_owned(),
                 parameters: json!({"type": "object"}),
             }]
@@ -361,7 +361,7 @@ async fn a_flooding_tool_result_is_capped_and_marked() {
         vec![
             Delta::ToolCall(ToolCall {
                 id: "c1".to_owned(),
-                name: "bash".to_owned(),
+                name: "shell".to_owned(),
                 arguments: json!({}).to_string(),
             }),
             Delta::Done {

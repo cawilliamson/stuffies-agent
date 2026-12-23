@@ -105,7 +105,7 @@ pub(crate) fn the_other_tab_gets_it(world: &mut Spec) {
 
 pub(crate) async fn a_tool_call_is_rendered(world: &mut Spec) {
     world
-        .call_tool("bash", json!({"command": "echo hello"}))
+        .call_tool("shell", json!({"command": "echo hello"}))
         .await;
 }
 

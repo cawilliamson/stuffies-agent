@@ -11,8 +11,6 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-base64.workspace = true
-command-group.workspace = true
 dom_query.workspace = true
 dom_smoothie.workspace = true
 directories.workspace = true
@@ -28,10 +26,12 @@ ignore.workspace = true
 lspf.workspace = true
 nix.workspace = true
 percent-encoding.workspace = true
-regex.workspace = true
 reqwest.workspace = true
+rig-agent.workspace = true
 rig-core.workspace = true
+rig-memory.workspace = true
 rig-rmcp.workspace = true
+rig-tools.workspace = true
 rmcp-reqwest.workspace = true
 rmcp.workspace = true
 rusqlite.workspace = true
@@ -52,4 +52,5 @@ wreq-util.workspace = true
 workspace = true
 
 [dev-dependencies]
+rig-cassette.workspace = true
 tempfile = "3"

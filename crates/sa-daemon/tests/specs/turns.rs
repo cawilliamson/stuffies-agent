@@ -141,7 +141,7 @@ pub(crate) async fn several_round_trips(world: &mut Spec) {
         vec![
             sa_core::llm::Delta::ToolCall(sa_core::llm::ToolCall {
                 id: "c1".to_owned(),
-                name: "bash".to_owned(),
+                name: "shell".to_owned(),
                 arguments: json!({"command": "true"}).to_string(),
             }),
             sa_core::llm::Delta::Done {
@@ -187,7 +187,7 @@ pub(crate) async fn a_turn_with_a_long_command(world: &mut Spec) {
         vec![
             sa_core::llm::Delta::ToolCall(sa_core::llm::ToolCall {
                 id: "c1".to_owned(),
-                name: "bash".to_owned(),
+                name: "shell".to_owned(),
                 arguments: json!({"command": "sleep 30"}).to_string(),
             }),
             sa_core::llm::Delta::Done {
@@ -302,7 +302,7 @@ pub(crate) async fn status_while_running(world: &mut Spec) {
     world.script = vec![vec![
         sa_core::llm::Delta::ToolCall(sa_core::llm::ToolCall {
             id: "c1".to_owned(),
-            name: "bash".to_owned(),
+            name: "shell".to_owned(),
             arguments: json!({"command": "sleep 30"}).to_string(),
         }),
         sa_core::llm::Delta::Done {
@@ -394,7 +394,7 @@ pub(crate) async fn a_steered_message(world: &mut Spec) {
         vec![
             sa_core::llm::Delta::ToolCall(sa_core::llm::ToolCall {
                 id: "c1".to_owned(),
-                name: "bash".to_owned(),
+                name: "shell".to_owned(),
                 arguments: json!({"command": "true"}).to_string(),
             }),
             sa_core::llm::Delta::Done {
@@ -435,7 +435,7 @@ pub(crate) async fn two_steers(world: &mut Spec) {
         vec![
             sa_core::llm::Delta::ToolCall(sa_core::llm::ToolCall {
                 id: "c1".to_owned(),
-                name: "bash".to_owned(),
+                name: "shell".to_owned(),
                 arguments: json!({"command": "true"}).to_string(),
             }),
             sa_core::llm::Delta::Done {
@@ -511,7 +511,7 @@ pub(crate) async fn a_follow_up_after_a_cancel(world: &mut Spec) {
         .expect("start");
     manager.follow_up(&id, "still wanted").expect("queue");
     manager.cancel_turn(&id).expect("cancel");
-    world.wait_for_idle().await;
+    world.wait_for_prompt("still wanted").await;
 }
 
 pub(crate) fn the_follow_up_starts_anyway(world: &mut Spec) {
@@ -651,7 +651,7 @@ pub(crate) async fn three_tool_calls(world: &mut Spec) {
         .map(|n| {
             sa_core::llm::Delta::ToolCall(sa_core::llm::ToolCall {
                 id: format!("c{n}"),
-                name: "bash".to_owned(),
+                name: "shell".to_owned(),
                 arguments: json!({"command": "true"}).to_string(),
             })
         })

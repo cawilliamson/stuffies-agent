@@ -92,7 +92,7 @@ class Mock:
         self.agent = agent
         self.context_limit = 128000
         if scenario == "compaction":
-            self.context_limit = 2000 if agent == "sa" else 8000
+            self.context_limit = 8000
         self.requests: list[dict] = []
         self.turns = 0
         self.tool_results = 0
@@ -188,7 +188,7 @@ class Mock:
         if self.scenario != "compaction":
             return 10
         if self.agent == "sa":
-            return 1950
+            return 7000
         if last_role(body) == "tool" and self.tool_results == 1:
             return 4500
         return 10
@@ -203,7 +203,7 @@ class Mock:
         if self.scenario == "compaction":
             if last_role(body) != "tool":
                 return self.tool_call(number)
-            if self.agent == "pi" and self.tool_results == 1:
+            if self.tool_results == 1:
                 return self.simple(LONG_TEXT)
             return self.simple("ok")
         if self.scenario == "tool" and number == 1:

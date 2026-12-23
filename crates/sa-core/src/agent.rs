@@ -1,21 +1,31 @@
-//! the turn loop.
+//! the turn loop, run on rig-agent.
 //!
-//! ponytail: cross-turn history is rebuilt from `turn.started` prompts and `llm.completed`
-//! final text only. tool calls are live inside a turn but not replayed across turn
-//! boundaries. upgrade to a full message log if multi-step tool reasoning must survive a
-//! turn boundary.
+//! the engine that drives model calls, tool dispatch and cancellation is rig-agent's;
+//! this module supplies the model adapter (`rig_model`), the tools as dynamic tools, and a
+//! hook that writes the daemon's own events (`llm.delta`, `llm.reasoning`, `llm.completed`,
+//! `turn.context`, `tool.requested`, `tool.completed`, `tool.failed`).
 
 use std::fmt::Write as _;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
+use rig_agent::agent::{
+    CompletionCallAction, CompletionCallEvent, DispatchAction, DispatchEvent,
+    InvalidToolCallAction, InvalidToolCallContext, InvalidToolCallReason, ModelTurnAction,
+    ModelTurnFinished, ObservationAction, OutcomeAction, OutcomeEvent, ReasoningDelta,
+    RequestPatch, TextDelta,
+};
+use rig_agent::{AgentBuilder, AgentHook, HookContext};
+use rig_core::completion::message::{ImageMediaType, ToolResultContent};
 use rig_core::completion::prompt::{Section, SystemPrompt};
+use rig_core::completion::AssistantContent;
+use rig_core::tool::{ContextValue, DynamicTool, ToolContext, ToolExecutionError, ToolOutput};
 use sa_proto::session::kinds;
 use sa_proto::session::{Event, Usage};
 use serde_json::{json, Value};
 
-use crate::llm::{message, ChatRequest, Delta, Provider, ToolCall, ToolSpec};
+use crate::llm::{message, Provider, ToolCall, ToolSpec};
 use crate::store::StoreError;
 
 /// how often an in-flight turn checks for cancellation. short enough that escape feels
@@ -54,8 +64,6 @@ pub trait EventSink: Send + Sync {
     }
 }
 
-/// executes tool calls. the registry arrives at v1.0 task 4; tests use an empty one.
-///
 /// what a tool produced. `exit_code` is set by tools that run a process, so the client can
 /// show it rather than burying it in the output text.
 #[derive(Debug, Clone)]
@@ -157,24 +165,24 @@ pub struct TurnRequest {
     pub history: Vec<Event>,
     /// the summary a previous compaction left.
     pub compaction_summary: Option<String>,
-    /// the injected context for the workspace, if any.
+    /// the project context the daemon found, as one section of the system prompt.
     pub context: Option<String>,
-    /// the cap on output tokens for this turn's model calls.
+    /// the cap on output tokens, when the model has one.
     pub max_tokens: Option<u64>,
-    /// the reasoning effort to ask the endpoint for.
+    /// the reasoning effort to ask for, when the model accepts one.
     pub reasoning_effort: Option<String>,
-    /// continue the final assistant message instead of answering a new prompt.
+    /// whether the turn continues the final assistant message rather than starting a new one.
     pub continue_final: bool,
-    /// images attached to this prompt.
+    /// pictures attached to the prompt.
     pub images: Vec<sa_proto::session::ImageAttachment>,
 }
 
-/// how a turn ended.
+/// why a turn ended, and what it cost.
 #[derive(Debug, Clone)]
 pub struct TurnOutcome {
-    /// why the model stopped: `stop`, `tool_use`, `length` or `cancelled`.
+    /// the last round-trip's stop reason.
     pub finish_reason: String,
-    /// token usage summed over the turn's model calls.
+    /// the turn's total billed tokens.
     pub usage: Usage,
     /// the final assistant text.
     pub text: String,
@@ -185,6 +193,38 @@ pub struct Agent {
     provider: Arc<dyn Provider>,
     tools: Arc<dyn ToolExecutor>,
     sink: Arc<dyn EventSink>,
+}
+
+/// per-turn bookkeeping shared by the hook and the outer cancellation path.
+#[derive(Default)]
+struct TurnState {
+    /// text of the round-trip in flight, for the cancelled-turn record.
+    text: String,
+    /// the call announced but not yet answered.
+    tool: Option<InFlight>,
+    /// steering messages already folded into requests, so later round-trips keep them.
+    steering: Vec<String>,
+}
+
+/// a tool call announced to the log and still running.
+struct InFlight {
+    call_id: String,
+    started: std::time::Instant,
+}
+
+/// tool metadata the registry can carry across rig's dispatch boundary, because rig's
+/// `ToolOutput` has no place for the exit code or truncation flag.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+struct ToolMeta {
+    output: String,
+    truncated: bool,
+    exit_code: Option<i32>,
+    images: Vec<sa_proto::session::ImageAttachment>,
+    error: Option<String>,
+}
+
+impl ContextValue for ToolMeta {
+    const KEY: &'static str = "sa_tool_meta";
 }
 
 impl Agent {
@@ -202,7 +242,6 @@ impl Agent {
         }
     }
 
-    /// runs one turn to completion, appending every step to the log.
     /// runs `work`, giving up the moment the operator cancels.
     ///
     /// cancellation is a flag, so a plain await on a stalled provider would not observe it
@@ -224,267 +263,86 @@ impl Agent {
         }
     }
 
-    /// the next delta, or `Cancelled` if the operator interrupts while waiting.
-    async fn next_delta(
-        &self,
-        rx: &mut tokio::sync::mpsc::Receiver<Delta>,
-    ) -> Result<Option<Delta>, AgentError> {
-        self.until_cancelled(rx.recv())
-            .await
-            .map_or_else(|| Err(AgentError::Cancelled), Ok)
-    }
-
     /// runs one turn to completion: model calls, tool calls and events, until it ends.
     pub async fn run_turn(&self, request: TurnRequest) -> Result<TurnOutcome, AgentError> {
         let (system, mut messages) = self.build_transcript(&request)?;
-        let mut usage = Usage {
-            prompt_tokens: 0,
-            completion_tokens: 0,
-            cached_tokens: 0,
-            cost_micros: None,
+        let Some(prompt) = messages.pop() else {
+            return Err(AgentError::Llm(crate::llm::LlmError::Stream(
+                "a turn needs at least one message".to_owned(),
+            )));
         };
 
-        // a turn runs until the model answers or the operator interrupts it: no iteration
-        // cap, so a long job is never cut short.
-        //
-        // `continue_final` describes the transcript the turn opened with: it ends on the
-        // assistant message the operator asked to carry on. that is true of the first request
-        // and of no later one, because every later round-trip ends on a tool result.
-        let mut continue_final = request.continue_final;
-        loop {
-            if self.sink.is_cancelled() {
-                return Err(AgentError::Cancelled);
+        let state = Arc::new(Mutex::new(TurnState::default()));
+        let hook = TurnHook {
+            sink: Arc::clone(&self.sink),
+            turn_id: request.turn_id.clone(),
+            state: Arc::clone(&state),
+            continue_final: request.continue_final,
+            reasoning_effort: request.reasoning_effort.clone(),
+            tools: Arc::clone(&self.tools),
+        };
+
+        let model = crate::rig_model::provider_model(Arc::clone(&self.provider), &request.model);
+        let mut builder = AgentBuilder::new(model)
+            .preamble(system.text())
+            .add_hook(hook);
+        for spec in self.tools.specs() {
+            if let Some(tool) = dynamic_tool(
+                &spec,
+                Arc::clone(&self.tools),
+                Arc::clone(&self.sink),
+                request.turn_id.clone(),
+                Arc::clone(&state),
+            ) {
+                builder = builder.dynamic_tool(tool);
             }
+        }
+        let agent = builder.build();
+        // no iteration cap: a long job is never cut short.
+        let mut runner = agent
+            .prompt(prompt)
+            .history(messages)
+            .max_turns(usize::MAX / 2);
+        if let Some(max_tokens) = request.max_tokens {
+            runner = runner.max_tokens(max_tokens);
+        }
 
-            // anything the operator typed while the last round-trip ran becomes the next
-            // instruction, rather than waiting for this turn to finish. one message per
-            // round-trip: a queue of redirects is not a single confused prompt.
-            if let Some(message) = self.sink.take_steering() {
-                messages.push(message::user(message));
-            }
-
-            let Some(streamed) = self
-                .until_cancelled(self.provider.stream(ChatRequest {
-                    model: request.model.clone(),
-                    system: Some(system.clone()),
-                    messages: messages.clone(),
-                    tools: self.tools.specs(),
-                    max_tokens: request.max_tokens,
-                    reasoning_effort: request.reasoning_effort.clone(),
-                    continue_final,
-                }))
-                .await
-            else {
-                return Err(AgentError::Cancelled);
-            };
-            continue_final = false;
-            let mut rx = streamed?;
-
-            let mut text = String::new();
-            let mut tool_calls = Vec::new();
-            let mut done = false;
-            // what this round-trip cost on its own. the turn's running total is not the size
-            // of the prompt: recording that as the prompt made one turn's log read 2.8m
-            // tokens and then 88k in the same breath.
-            let mut round_prompt = 0_u64;
-            let mut round_completion = 0_u64;
-            let mut round_cached = 0_u64;
-
-            loop {
-                let delta = match self.next_delta(&mut rx).await {
-                    Ok(Some(delta)) => delta,
-                    Ok(None) => break,
-                    Err(err) => {
-                        // a cancelled stream produced what it produced: record it, or the
-                        // turn that carries on has nothing to carry on from.
-                        if !text.is_empty() {
-                            self.sink.append(
-                                kinds::LLM_COMPLETED,
-                                &json!({
-                                    "turn_id": request.turn_id,
-                                    "stop_reason": "cancelled",
-                                    "text": text,
-                                    "purpose": "turn",
-                                    "usage": {
-                                        "prompt_tokens": round_prompt,
-                                        "completion_tokens": round_completion,
-                                        "cached_tokens": round_cached,
-                                    },
-                                }),
-                            )?;
-                        }
-                        return Err(err);
+        let run = async {
+            use futures_util::StreamExt as _;
+            let mut events = runner.stream();
+            let mut response = None;
+            while let Some(item) = events.next().await {
+                match item {
+                    Ok(rig_agent::agent::MultiTurnStreamItem::FinalResponse(done)) => {
+                        response = Some(done);
                     }
-                };
-                match delta {
-                    Delta::Text(chunk) => {
-                        text.push_str(&chunk);
-                        self.sink.append(
-                            kinds::LLM_DELTA,
-                            &json!({"turn_id": request.turn_id, "text": chunk}),
-                        )?;
-                    }
-                    Delta::Reasoning(chunk) => {
-                        self.sink.append(
-                            kinds::LLM_REASONING,
-                            &json!({"turn_id": request.turn_id, "text": chunk}),
-                        )?;
-                    }
-                    Delta::ToolCall(call) => tool_calls.push(call),
-                    Delta::Failed(reason) => {
-                        return Err(AgentError::Llm(crate::llm::LlmError::Stream(reason)));
-                    }
-                    Delta::Done {
-                        stop_reason,
-                        prompt_tokens,
-                        completion_tokens,
-                        cached_tokens,
-                    } => {
-                        round_prompt = prompt_tokens;
-                        round_completion = completion_tokens;
-                        round_cached = cached_tokens;
-                        usage.prompt_tokens += prompt_tokens;
-                        usage.completion_tokens += completion_tokens;
-                        usage.cached_tokens += cached_tokens;
-                        // the meter follows the conversation as it grows, rather than
-                        // sitting at its last figure until the whole turn ends.
-                        if prompt_tokens > 0 {
-                            self.sink.append(
-                                kinds::TURN_CONTEXT,
-                                &json!({
-                                    "turn_id": request.turn_id,
-                                    "tokens": prompt_tokens,
-                                }),
-                            )?;
-                        }
-                        done = true;
-                        // a round that asked for calls stopped for them whatever the
-                        // endpoint called it, and the transcript rebuild reads that back.
-                        let stop_reason = if tool_calls.is_empty() {
-                            stop_reason
-                        } else {
-                            "tool_calls".to_owned()
-                        };
-                        // no calls means nothing left to answer: the turn is over. a
-                        // round that asked for calls but produced none would otherwise
-                        // repeat forever.
-                        if tool_calls.is_empty() {
-                            self.sink.append(
-                                kinds::LLM_COMPLETED,
-                                &json!({
-                                    "turn_id": request.turn_id,
-                                    "stop_reason": stop_reason,
-                                    "text": text,
-                                    "purpose": "turn",
-                                    "usage": {
-                                        "prompt_tokens": prompt_tokens,
-                                        "completion_tokens": completion_tokens,
-                                        "cached_tokens": cached_tokens,
-                                    },
-                                }),
-                            )?;
-                            return Ok(TurnOutcome {
-                                finish_reason: stop_reason,
-                                usage,
-                                text,
-                            });
-                        }
-                    }
+                    Ok(_) => {}
+                    Err(error) => return Err(error),
                 }
             }
-
-            if !done {
-                return Err(AgentError::Llm(crate::llm::LlmError::Truncated));
+            response.ok_or_else(|| {
+                rig_agent::completion::PromptError::Provider(
+                    rig_core::error::ProviderError::Response(
+                        "agent run ended without producing a final response".to_owned(),
+                    ),
+                )
+            })
+        };
+        let Some(result) = self.until_cancelled(run).await else {
+            close_cancelled(&self.sink, &request.turn_id, &state);
+            return Err(AgentError::Cancelled);
+        };
+        match result {
+            Ok(response) => Ok(outcome_of(&response)),
+            Err(rig_agent::completion::PromptError::Cancelled { .. }) => {
+                close_cancelled(&self.sink, &request.turn_id, &state);
+                Err(AgentError::Cancelled)
             }
-
-            self.sink.append(
-                kinds::LLM_COMPLETED,
-                &json!({
-                    "turn_id": request.turn_id,
-                    "stop_reason": "tool_calls",
-                    "text": text,
-                    "purpose": "turn",
-                    "usage": {
-                        "prompt_tokens": round_prompt,
-                        "completion_tokens": round_completion,
-                        "cached_tokens": round_cached,
-                    },
-                }),
-            )?;
-
-            // the assistant turn must carry the calls verbatim, before any result, so the
-            // model can associate each result with the call that requested it.
-            messages.push(message::assistant_with_calls(&text, &tool_calls)?);
-
-            for call in &tool_calls {
-                self.sink.append(
-                    kinds::TOOL_REQUESTED,
-                    &json!({
-                        "turn_id": request.turn_id,
-                        "call_id": call.id,
-                        "tool": call.name,
-                        "args": parse_args(&call.arguments),
-                    }),
-                )?;
-
-                let started = std::time::Instant::now();
-                // a cancelled turn drops the tool future, and a process tool is killed on
-                // drop, so escape stops a running command rather than waiting it out.
-                let stream = ToolStream {
-                    sink: self.sink.as_ref(),
-                    turn_id: &request.turn_id,
-                };
-                let Some(executed) = self
-                    .until_cancelled(self.tools.execute_streaming(call.clone(), &stream))
-                    .await
-                else {
-                    // the future is dropped, and a process tool is killed with it, but the
-                    // call was announced: every request gets exactly one terminal event, or
-                    // a replay shows a call that never ended.
-                    self.sink.append(
-                        kinds::TOOL_FAILED,
-                        &json!({
-                            "turn_id": request.turn_id,
-                            "call_id": call.id,
-                            "error": "cancelled before the tool finished",
-                            "class": "interrupted",
-                        }),
-                    )?;
-                    return Err(AgentError::Cancelled);
-                };
-                match executed {
-                    Ok(outcome) => {
-                        let (output, truncated) = cap_tool_output(outcome.output);
-                        let mut completed = json!({
-                            "turn_id": request.turn_id,
-                            "call_id": call.id,
-                            "output": output,
-                            "truncated": truncated,
-                            "exit_code": outcome.exit_code,
-                            "duration_ms": started.elapsed().as_millis() as u64,
-                        });
-                        // a picture the tool produced is part of what it said, so the log
-                        // carries it: the transcript draws it and the next turn's history
-                        // still has it.
-                        if !outcome.images.is_empty() {
-                            completed["images"] = json!(outcome.images);
-                        }
-                        self.sink.append(kinds::TOOL_COMPLETED, &completed)?;
-                        messages.push(message::tool_result(call, output, &outcome.images)?);
-                    }
-                    Err(error) => {
-                        self.sink.append(
-                            kinds::TOOL_FAILED,
-                            &json!({
-                                "turn_id": request.turn_id,
-                                "call_id": call.id,
-                                "error": error,
-                                "class": "tool_error",
-                            }),
-                        )?;
-                        messages.push(message::tool_result(call, format!("error: {error}"), &[])?);
-                    }
-                }
+            Err(error) => {
+                close_cancelled(&self.sink, &request.turn_id, &state);
+                Err(AgentError::Llm(crate::llm::LlmError::Stream(
+                    error.to_string(),
+                )))
             }
         }
     }
@@ -499,97 +357,19 @@ impl Agent {
                 .sections
                 .push(Section::new("project_context", context.clone()));
         }
-        if let Some(summary) = &request.compaction_summary {
-            system
-                .sections
-                .push(Section::new("earlier_work", summary.clone()));
-        }
         let mut messages = Vec::new();
 
-        // the whole conversation, tool calls and results included. dropping them made every
-        // turn start from prose alone, so the model re-read the workspace and drifted from
-        // what it had already done.
-        //
-        // one round of calls at a time: each round announces its own calls before their
-        // results, because a result whose call was never announced is an orphan, and rig
-        // drops it on the way to the wire.
-        let mut asked: Vec<ToolCall> = Vec::new();
-        let mut asked_text = String::new();
-        let mut announced = false;
-        for event in &request.history {
-            match event.kind.as_str() {
-                kinds::TURN_STARTED => {
-                    if let Some(prompt) = event.payload.get("prompt").and_then(Value::as_str) {
-                        // this turn's own event is already in the history it was built from,
-                        // and its prompt is the request's last message. comparing the text
-                        // instead dropped an earlier turn whose prompt happened to repeat.
-                        let own = event.payload.get("turn_id").and_then(Value::as_str)
-                            == Some(request.turn_id.as_str());
-                        if !own {
-                            messages.push(message::user(prompt));
-                        }
-                    }
-                }
-                kinds::TURN_STEERED => {
-                    if let Some(prompt) = event.payload.get("prompt").and_then(Value::as_str) {
-                        messages.push(message::user(prompt));
-                    }
-                }
-                kinds::LLM_COMPLETED => {
-                    let text = event.payload.get("text").and_then(Value::as_str);
-                    let calls_tools = event.payload.get("stop_reason").and_then(Value::as_str)
-                        == Some("tool_calls");
-                    if calls_tools {
-                        // a new round: the calls that follow are its own, and its turn is
-                        // emitted with them once the first result arrives.
-                        asked.clear();
-                        asked_text = text.unwrap_or_default().to_owned();
-                        announced = false;
-                    } else if let Some(text) = text {
-                        if !text.is_empty() {
-                            messages.push(message::assistant(text));
-                        }
-                    }
-                }
-                kinds::TOOL_REQUESTED => {
-                    let id = event.payload["call_id"].as_str().unwrap_or_default();
-                    let name = event.payload["tool"].as_str().unwrap_or_default();
-                    if id.is_empty() || name.is_empty() {
-                        continue;
-                    }
-                    asked.push(ToolCall {
-                        id: id.to_owned(),
-                        name: name.to_owned(),
-                        arguments: event.payload["args"].to_string(),
-                    });
-                }
-                kinds::TOOL_COMPLETED | kinds::TOOL_FAILED => {
-                    if !announced && !asked.is_empty() {
-                        messages.push(message::assistant_with_calls(&asked_text, &asked)?);
-                        announced = true;
-                    }
-                    let id = event.payload["call_id"].as_str().unwrap_or_default();
-                    let Some(call) = asked.iter().find(|call| call.id == id) else {
-                        continue;
-                    };
-                    let content = event.payload["output"].as_str().map_or_else(
-                        || {
-                            format!(
-                                "error: {}",
-                                event.payload["error"].as_str().unwrap_or("failed")
-                            )
-                        },
-                        str::to_owned,
-                    );
-                    let images: Vec<sa_proto::session::ImageAttachment> =
-                        event.payload.get("images").map_or_else(Vec::new, |value| {
-                            serde_json::from_value(value.clone()).unwrap_or_default()
-                        });
-                    messages.push(message::tool_result(call, content, &images)?);
-                }
-                _ => {}
-            }
+        // the summary a compaction left stands in place of the turns it folded, as its own
+        // entry ahead of what survived, the way rig-memory's apply_summary splices it in.
+        if let Some(summary) = &request.compaction_summary {
+            messages.push(message::user(summary.clone()));
         }
+
+        messages.extend(
+            messages_from_events(&request.history, Some(request.turn_id.as_str()))?
+                .into_iter()
+                .map(|built| built.message),
+        );
 
         // a continued answer ends the conversation: a prompt would start a new one instead
         // of carrying on the message that was interrupted.
@@ -600,18 +380,458 @@ impl Agent {
                 message::user_with_images(request.prompt.clone(), &request.images)
             });
         }
+        Ok((system, messages))
+    }
+}
 
-        // rig owns the pairing rules: an interrupted turn leaves a call nothing answered,
-        // and repairing that here is what keeps the endpoint from rejecting the history.
-        // rig shapes the history for the model that will read it: failed turns are
-        // skipped, and every tool call is answered before the wire sees it.
-        let adapted = rig_core::completion::history::adapt(
-            &messages,
-            &ChatTarget {
-                model: request.model.clone(),
-            },
+/// the hook that writes the daemon's events as rig-agent's engine drives the turn.
+struct TurnHook {
+    sink: Arc<dyn EventSink>,
+    turn_id: String,
+    state: Arc<Mutex<TurnState>>,
+    continue_final: bool,
+    reasoning_effort: Option<String>,
+    tools: Arc<dyn ToolExecutor>,
+}
+
+impl TurnHook {
+    fn emit(&self, kind: &str, payload: &Value) {
+        let _ = self.sink.append(kind, payload);
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, TurnState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+impl AgentHook for TurnHook {
+    async fn on_completion_call(
+        &self,
+        _ctx: &HookContext,
+        event: CompletionCallEvent<'_>,
+    ) -> CompletionCallAction {
+        std::future::ready(()).await;
+        // one steering message per round-trip: a queue of redirects is not a single
+        // confused prompt.
+        if let Some(message) = self.sink.take_steering() {
+            self.lock().steering.push(message);
+        }
+        let mut patch = RequestPatch::new();
+        {
+            let state = self.lock();
+            if !state.steering.is_empty() {
+                let mut history: Vec<Arc<rig_core::completion::Message>> = event.history.to_vec();
+                for message in &state.steering {
+                    history.push(Arc::new(message::user(message.clone())));
+                }
+                patch = patch.history(history);
+            }
+        }
+        let mut params = serde_json::Map::new();
+        if let Some(effort) = &self.reasoning_effort {
+            params.insert("reasoning_effort".to_owned(), Value::String(effort.clone()));
+        }
+        if self.continue_final && event.turn == 1 {
+            params.insert("continue_final_message".to_owned(), Value::Bool(true));
+        }
+        if !params.is_empty() {
+            patch = patch.additional_params(Value::Object(params));
+        }
+        if patch.is_empty() {
+            CompletionCallAction::Continue
+        } else {
+            CompletionCallAction::Patch(patch)
+        }
+    }
+
+    async fn on_text_delta(&self, _ctx: &HookContext, event: TextDelta<'_>) -> ObservationAction {
+        std::future::ready(()).await;
+        self.lock().text.push_str(event.delta);
+        self.emit(
+            kinds::LLM_DELTA,
+            &json!({"turn_id": self.turn_id, "text": event.delta}),
         );
-        Ok((system, adapted))
+        ObservationAction::Continue
+    }
+
+    async fn on_reasoning_delta(
+        &self,
+        _ctx: &HookContext,
+        event: ReasoningDelta<'_>,
+    ) -> ObservationAction {
+        std::future::ready(()).await;
+        self.emit(
+            kinds::LLM_REASONING,
+            &json!({"turn_id": self.turn_id, "text": event.delta}),
+        );
+        ObservationAction::Continue
+    }
+
+    async fn on_model_turn_finished(
+        &self,
+        _ctx: &HookContext,
+        event: ModelTurnFinished<'_>,
+    ) -> ModelTurnAction {
+        std::future::ready(()).await;
+        let text: String = event
+            .content
+            .iter()
+            .filter_map(|content| match content {
+                AssistantContent::Text(text) => Some(text.text.as_str()),
+                _ => None,
+            })
+            .collect();
+        let has_calls = event
+            .content
+            .iter()
+            .any(|content| matches!(content, AssistantContent::ToolCall(_)));
+        let stop_reason = if has_calls {
+            "tool_calls".to_owned()
+        } else {
+            finish_reason_string(event.finish_reason).to_owned()
+        };
+        let prompt_tokens = event.usage.input_tokens.unwrap_or(0);
+        let completion_tokens = event.usage.output_tokens.unwrap_or(0);
+        let cached_tokens = event.usage.cached_input_tokens.unwrap_or(0);
+        if prompt_tokens > 0 {
+            self.emit(
+                kinds::TURN_CONTEXT,
+                &json!({"turn_id": self.turn_id, "tokens": prompt_tokens}),
+            );
+        }
+        self.emit(
+            kinds::LLM_COMPLETED,
+            &json!({
+                "turn_id": self.turn_id,
+                "stop_reason": stop_reason,
+                "text": text,
+                "purpose": "turn",
+                "usage": {
+                    "prompt_tokens": prompt_tokens,
+                    "completion_tokens": completion_tokens,
+                    "cached_tokens": cached_tokens,
+                },
+            }),
+        );
+        self.lock().text.clear();
+        ModelTurnAction::Continue
+    }
+
+    /// a call to a tool the turn did not advertise still runs through the executor, so it
+    /// is answered with what the executor says (such as an unknown-tool correction) instead
+    /// of failing the whole run.
+    async fn on_invalid_tool_call(
+        &self,
+        _ctx: &HookContext,
+        event: &InvalidToolCallContext,
+    ) -> Option<InvalidToolCallAction> {
+        if !matches!(event.reason, InvalidToolCallReason::UnknownTool) {
+            return None;
+        }
+        let call_id = event
+            .tool_call_id
+            .as_ref()
+            .map(ToString::to_string)
+            .unwrap_or_default();
+        let arguments = event.args.clone().unwrap_or_else(|| "{}".to_owned());
+        let args = serde_json::from_str(&arguments).unwrap_or(Value::Null);
+        self.emit(
+            kinds::TOOL_REQUESTED,
+            &json!({
+                "turn_id": self.turn_id,
+                "call_id": call_id,
+                "tool": event.tool_name,
+                "args": args,
+            }),
+        );
+        self.lock().tool = Some(InFlight {
+            call_id: call_id.clone(),
+            started: std::time::Instant::now(),
+        });
+        let call = ToolCall {
+            id: call_id.clone(),
+            name: event.tool_name.clone(),
+            arguments,
+        };
+        let stream = ToolStream {
+            sink: &*self.sink,
+            turn_id: &self.turn_id,
+        };
+        let started = self.lock().tool.take().map(|inflight| inflight.started);
+        let duration_ms = started.map_or(0, |started| {
+            u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+        });
+        match self.tools.execute_streaming(call, &stream).await {
+            Ok(outcome) => {
+                let (output, truncated) = cap_tool_output(outcome.output);
+                let mut payload = json!({
+                    "turn_id": self.turn_id,
+                    "call_id": call_id,
+                    "output": output,
+                    "truncated": truncated,
+                    "exit_code": outcome.exit_code,
+                    "duration_ms": duration_ms,
+                });
+                if !outcome.images.is_empty() {
+                    payload["images"] = json!(outcome.images);
+                }
+                self.emit(kinds::TOOL_COMPLETED, &payload);
+                Some(InvalidToolCallAction::skip(output))
+            }
+            Err(error) => {
+                self.emit(
+                    kinds::TOOL_FAILED,
+                    &json!({
+                        "turn_id": self.turn_id,
+                        "call_id": call_id,
+                        "error": error,
+                        "class": "tool_error",
+                    }),
+                );
+                Some(InvalidToolCallAction::skip(format!("error: {error}")))
+            }
+        }
+    }
+
+    async fn on_dispatch(&self, _ctx: &HookContext, event: DispatchEvent<'_>) -> DispatchAction {
+        std::future::ready(()).await;
+        if let Some(tool) = event.tool_name() {
+            let call_id = event.call_id.map(ToString::to_string).unwrap_or_default();
+            let args = event.tool_args().map_or(Value::Null, |raw| {
+                serde_json::from_str(raw).unwrap_or_else(|_| Value::String(raw.to_owned()))
+            });
+            self.emit(
+                kinds::TOOL_REQUESTED,
+                &json!({
+                    "turn_id": self.turn_id,
+                    "call_id": call_id,
+                    "tool": tool,
+                    "args": args,
+                }),
+            );
+            self.lock().tool = Some(InFlight {
+                call_id,
+                started: std::time::Instant::now(),
+            });
+        }
+        DispatchAction::Proceed
+    }
+
+    async fn on_outcome(&self, _ctx: &HookContext, event: OutcomeEvent<'_>) -> OutcomeAction {
+        std::future::ready(()).await;
+        if event.tool_name().is_some() {
+            let call_id = event.call_id.map(ToString::to_string).unwrap_or_default();
+            let duration_ms = self
+                .lock()
+                .tool
+                .take()
+                .filter(|inflight| inflight.call_id == call_id)
+                .map_or(0, |inflight| {
+                    u64::try_from(inflight.started.elapsed().as_millis()).unwrap_or(u64::MAX)
+                });
+            let meta = event
+                .tool_context()
+                .and_then(|context| context.result::<ToolMeta>().ok().flatten());
+            let failed = event
+                .tool_result()
+                .is_some_and(|result| !result.is_success())
+                || meta.as_ref().is_some_and(|meta| meta.error.is_some());
+            if failed {
+                let error = meta
+                    .as_ref()
+                    .and_then(|meta| meta.error.clone())
+                    .or_else(|| {
+                        event.tool_result().and_then(|result| {
+                            result.error().map(|error| error.message().to_owned())
+                        })
+                    })
+                    .unwrap_or_else(|| "tool failed".to_owned());
+                self.emit(
+                    kinds::TOOL_FAILED,
+                    &json!({
+                        "turn_id": self.turn_id,
+                        "call_id": call_id,
+                        "error": error,
+                        "class": "tool_error",
+                    }),
+                );
+            } else {
+                let meta = meta.unwrap_or_default();
+                let mut payload = json!({
+                    "turn_id": self.turn_id,
+                    "call_id": call_id,
+                    "output": meta.output,
+                    "truncated": meta.truncated,
+                    "exit_code": meta.exit_code,
+                    "duration_ms": duration_ms,
+                });
+                if !meta.images.is_empty() {
+                    payload["images"] = json!(meta.images);
+                }
+                self.emit(kinds::TOOL_COMPLETED, &payload);
+            }
+        }
+        OutcomeAction::Proceed
+    }
+}
+
+/// closes what a cancelled or failed turn left open: an announced tool call gets its
+/// terminal event, and partial text is recorded as a cancelled answer so the next turn has
+/// something to carry on from.
+fn close_cancelled(sink: &Arc<dyn EventSink>, turn_id: &str, state: &Arc<Mutex<TurnState>>) {
+    let mut state = state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !state.text.is_empty() {
+        let text = std::mem::take(&mut state.text);
+        let _ = sink.append(
+            kinds::LLM_COMPLETED,
+            &json!({
+                "turn_id": turn_id,
+                "stop_reason": "cancelled",
+                "text": text,
+                "purpose": "turn",
+                "usage": {
+                    "prompt_tokens": 0,
+                    "completion_tokens": 0,
+                    "cached_tokens": 0,
+                },
+            }),
+        );
+    }
+    if let Some(inflight) = state.tool.take() {
+        let _ = sink.append(
+            kinds::TOOL_FAILED,
+            &json!({
+                "turn_id": turn_id,
+                "call_id": inflight.call_id,
+                "error": "cancelled before the tool finished",
+                "class": "interrupted",
+            }),
+        );
+    }
+}
+
+/// wraps one tool of the registry as a rig dynamic tool, so rig-agent dispatches it.
+fn dynamic_tool(
+    spec: &ToolSpec,
+    tools: Arc<dyn ToolExecutor>,
+    sink: Arc<dyn EventSink>,
+    turn_id: String,
+    state: Arc<Mutex<TurnState>>,
+) -> Option<DynamicTool> {
+    let name = crate::rig_model::tool_name(&spec.name)?;
+    let tool_name = spec.name.clone();
+    Some(DynamicTool::new_with_context(
+        name,
+        spec.description.clone(),
+        spec.parameters.clone(),
+        move |context: &mut ToolContext, args: Value| {
+            let tools = Arc::clone(&tools);
+            let sink = Arc::clone(&sink);
+            let turn_id = turn_id.clone();
+            let state = Arc::clone(&state);
+            let tool_name = tool_name.clone();
+            Box::pin(async move {
+                execute_dynamic_tool(&*tools, &*sink, &turn_id, &state, &tool_name, context, args)
+                    .await
+            })
+        },
+    ))
+}
+
+/// runs one tool call and shapes its result as rig's output, carrying the extra metadata
+/// (exit code, truncation, images, raw error) in the published tool context.
+async fn execute_dynamic_tool(
+    tools: &dyn ToolExecutor,
+    sink: &dyn EventSink,
+    turn_id: &str,
+    state: &Mutex<TurnState>,
+    name: &str,
+    context: &mut ToolContext,
+    args: Value,
+) -> Result<ToolOutput, ToolExecutionError> {
+    let call_id = state
+        .lock()
+        .ok()
+        .and_then(|state| state.tool.as_ref().map(|inflight| inflight.call_id.clone()))
+        .unwrap_or_default();
+    let call = ToolCall {
+        id: call_id,
+        name: name.to_owned(),
+        arguments: args.to_string(),
+    };
+    let stream = ToolStream { sink, turn_id };
+    match tools.execute_streaming(call, &stream).await {
+        Ok(outcome) => {
+            let (output, truncated) = cap_tool_output(outcome.output);
+            let mut parts = vec![ToolResultContent::text(output.clone())];
+            for image in &outcome.images {
+                let media_type: Option<ImageMediaType> =
+                    rig_core::completion::message::MimeType::from_mime_type(&image.media_type);
+                parts.push(ToolResultContent::image_base64(
+                    image.data.clone(),
+                    media_type,
+                    None,
+                ));
+            }
+            let meta = ToolMeta {
+                output,
+                truncated,
+                exit_code: outcome.exit_code,
+                images: outcome.images,
+                error: None,
+            };
+            context
+                .insert_result(meta)
+                .map_err(|error| ToolExecutionError::other(error.to_string()))?;
+            ToolOutput::content(parts).map_err(|error| ToolExecutionError::other(error.to_string()))
+        }
+        Err(error) => {
+            let meta = ToolMeta {
+                error: Some(error.clone()),
+                ..ToolMeta::default()
+            };
+            context
+                .insert_result(meta)
+                .map_err(|err| ToolExecutionError::other(err.to_string()))?;
+            Err(ToolExecutionError::other(format!("error: {error}")))
+        }
+    }
+}
+
+/// the outcome of a finished run, as the daemon records it.
+fn outcome_of(response: &rig_agent::agent::PromptResponse) -> TurnOutcome {
+    let last = response.completion_calls.last();
+    let finish_reason = last
+        .and_then(|call| call.finish_reason.as_ref())
+        .map_or("stop", |reason| finish_reason_string(Some(reason)))
+        .to_owned();
+    let usage = Usage {
+        prompt_tokens: response.usage.input_tokens.unwrap_or(0),
+        completion_tokens: response.usage.output_tokens.unwrap_or(0),
+        cached_tokens: response.usage.cached_input_tokens.unwrap_or(0),
+        cost_micros: None,
+    };
+    TurnOutcome {
+        finish_reason,
+        usage,
+        text: response.output(),
+    }
+}
+
+/// rig's finish reason as the log spells it.
+#[allow(clippy::missing_const_for_fn)]
+fn finish_reason_string(reason: Option<&rig_core::completion::FinishReason>) -> &str {
+    use rig_core::completion::FinishReason;
+    match reason {
+        Some(FinishReason::Length) => "length",
+        Some(FinishReason::ToolCalls) => "tool_calls",
+        Some(FinishReason::ContentFilter) => "content_filter",
+        Some(FinishReason::Other(other)) => other.as_str(),
+        _ => "stop",
     }
 }
 
@@ -656,54 +876,127 @@ fn system_prompt(tools: &[ToolSpec], workspace: &str) -> SystemPrompt {
     }
 }
 
-/// the wire the replayed history is shaped for: an openai-compatible chat completions
-/// endpoint. rig asks it what it accepts, so the history fits the model reading it.
-#[derive(Debug)]
-struct ChatTarget {
-    model: String,
+/// one message the transcript builds from the event log, and the seq of the first event
+/// needed to rebuild it.
+///
+/// `start_seq` is the boundary a compaction folds up to: keeping this message means folding
+/// only events before its start. a round of tool calls starts at the `llm.completed` that
+/// named the calls, not at the first result, because the calls are what the assistant
+/// message carries.
+pub(crate) struct Built {
+    pub message: rig_core::completion::Message,
+    pub start_seq: u64,
 }
 
-impl rig_core::completion::ReplayTarget for ChatTarget {
-    fn api(&self) -> rig_core::completion::message::Api {
-        rig_core::completion::message::Api::from_static("openai.chat")
-    }
-
-    fn provider(&self) -> &'static str {
-        "openai"
-    }
-
-    fn model(&self) -> &str {
-        &self.model
-    }
-
-    fn accepts(&self, _model: &str) -> rig_core::completion::history::Accepts {
-        rig_core::completion::history::Accepts::ALL
-    }
-
-    fn map_options(
-        &self,
-        _request: &rig_core::completion::CompletionRequest,
-        fields: rig_core::completion::options::OptionFields<'_>,
-    ) -> rig_core::completion::options::OptionMap {
-        use rig_core::completion::options::{Mapping, OptionMap};
-        // the agent sets none of these itself; anything a caller sets is sent as it is.
-        const UNSET: &str = "the agent does not set this option";
-        OptionMap {
-            reasoning: Mapping::of(fields.reasoning, |_| Mapping::Send(serde_json::json!({}))),
-            cache: Mapping::of(fields.cache, |_| Mapping::Omit(UNSET)),
-            service_tier: Mapping::of(fields.service_tier, |_| Mapping::Omit(UNSET)),
-            verbosity: Mapping::of(fields.verbosity, |_| Mapping::Omit(UNSET)),
-            parallel_tool_calls: Mapping::of(fields.parallel_tool_calls, |_| Mapping::Omit(UNSET)),
-            top_p: Mapping::of(fields.top_p, |_| Mapping::Omit(UNSET)),
-            seed: Mapping::of(fields.seed, |_| Mapping::Omit(UNSET)),
-            stop: Mapping::of_stop(fields.stop, |_| Mapping::Omit(UNSET)),
-            cache_key: Mapping::of(fields.cache_key, |_| Mapping::Omit(UNSET)),
+/// the conversation the event log holds: prompts, steering, assistant text, tool calls and
+/// their results, in order. `own_turn` skips the `turn.started` whose prompt is supplied as
+/// the request's last message rather than replayed from the log.
+pub(crate) fn messages_from_events(
+    events: &[Event],
+    own_turn: Option<&str>,
+) -> Result<Vec<Built>, crate::llm::LlmError> {
+    let mut out = Vec::new();
+    // one round of calls at a time: each round announces its own calls before their
+    // results, because a result whose call was never announced is an orphan, and rig
+    // drops it on the way to the wire.
+    let mut asked: Vec<ToolCall> = Vec::new();
+    let mut asked_text = String::new();
+    let mut announced = false;
+    let mut round_start: u64 = 0;
+    for event in events {
+        match event.kind.as_str() {
+            kinds::TURN_STARTED => {
+                if let Some(prompt) = event.payload.get("prompt").and_then(Value::as_str) {
+                    let own = own_turn.is_some_and(|turn| {
+                        event.payload.get("turn_id").and_then(Value::as_str) == Some(turn)
+                    });
+                    if !own {
+                        out.push(Built {
+                            message: message::user(prompt),
+                            start_seq: event.seq,
+                        });
+                    }
+                }
+            }
+            kinds::TURN_STEERED => {
+                if let Some(prompt) = event.payload.get("prompt").and_then(Value::as_str) {
+                    out.push(Built {
+                        message: message::user(prompt),
+                        start_seq: event.seq,
+                    });
+                }
+            }
+            kinds::LLM_COMPLETED => {
+                let text = event.payload.get("text").and_then(Value::as_str);
+                let calls_tools =
+                    event.payload.get("stop_reason").and_then(Value::as_str) == Some("tool_calls");
+                if calls_tools {
+                    // a new round: the calls that follow are its own, and its turn is
+                    // emitted with them once the first result arrives.
+                    asked.clear();
+                    asked_text = text.unwrap_or_default().to_owned();
+                    announced = false;
+                    round_start = event.seq;
+                } else if let Some(text) = text {
+                    if !text.is_empty() {
+                        out.push(Built {
+                            message: message::assistant(text),
+                            start_seq: event.seq,
+                        });
+                    }
+                }
+            }
+            kinds::TOOL_REQUESTED => {
+                let id = event.payload["call_id"].as_str().unwrap_or_default();
+                let name = event.payload["tool"].as_str().unwrap_or_default();
+                if id.is_empty() || name.is_empty() {
+                    continue;
+                }
+                asked.push(ToolCall {
+                    id: id.to_owned(),
+                    name: name.to_owned(),
+                    arguments: event.payload["args"].to_string(),
+                });
+            }
+            kinds::TOOL_COMPLETED | kinds::TOOL_FAILED => {
+                if !announced && !asked.is_empty() {
+                    let start_seq = if round_start > 0 {
+                        round_start
+                    } else {
+                        event.seq
+                    };
+                    out.push(Built {
+                        message: message::assistant_with_calls(&asked_text, &asked)?,
+                        start_seq,
+                    });
+                    announced = true;
+                }
+                let id = event.payload["call_id"].as_str().unwrap_or_default();
+                let Some(call) = asked.iter().find(|call| call.id == id) else {
+                    continue;
+                };
+                let content = event.payload["output"].as_str().map_or_else(
+                    || {
+                        format!(
+                            "error: {}",
+                            event.payload["error"].as_str().unwrap_or("failed")
+                        )
+                    },
+                    str::to_owned,
+                );
+                let images: Vec<sa_proto::session::ImageAttachment> =
+                    event.payload.get("images").map_or_else(Vec::new, |value| {
+                        serde_json::from_value(value.clone()).unwrap_or_default()
+                    });
+                out.push(Built {
+                    message: message::tool_result(call, content, &images)?,
+                    start_seq: event.seq,
+                });
+            }
+            _ => {}
         }
     }
-}
-
-fn parse_args(raw: &str) -> Value {
-    serde_json::from_str(raw).unwrap_or_else(|_| Value::String(raw.to_owned()))
+    Ok(out)
 }
 
 /// bounds a tool result so one flooding command cannot eat the context. the cut

@@ -42,7 +42,7 @@ pub(crate) async fn run_with_tools(world: &mut Spec) {
         vec![
             sa_core::llm::Delta::ToolCall(sa_core::llm::ToolCall {
                 id: "c1".to_owned(),
-                name: "bash".to_owned(),
+                name: "shell".to_owned(),
                 arguments: json!({"command": "echo hi"}).to_string(),
             }),
             sa_core::llm::Delta::Done {

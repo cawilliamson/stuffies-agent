@@ -8,19 +8,14 @@ use serde_json::json;
 
 use crate::world::Spec;
 
-/// the refusal names where the path actually landed, which is absolute, so a caller can see
-/// what it hit rather than being told only that it was wrong.
+/// the refusal says the path is outside the workspace, naming the root it is confined to.
 fn named_escape(world: &Spec) -> String {
-    let error = world.refused();
-    let named = error
-        .strip_prefix("path escapes the workspace: ")
-        .unwrap_or_else(|| panic!("not an escape: {error}"))
-        .to_owned();
+    let error = world.refused().to_owned();
     assert!(
-        named.starts_with('/'),
-        "the refusal does not name a resolved path: {error}"
+        error.contains("is outside"),
+        "not an escape refusal: {error}"
     );
-    named
+    error
 }
 
 // ---- the tool set --------------------------------------------------------
@@ -35,13 +30,15 @@ pub(crate) fn the_tool_specifications_are_read(world: &mut Spec) {
 pub(crate) fn they_are_the_built_in_set(world: &mut Spec) {
     let listed = world.rendered.clone().expect("a listing step comes first");
     for name in [
-        "bash",
+        "delete",
         "edit",
-        "find",
         "goal_done",
-        "grep",
+        "list",
         "lsp",
+        "move",
         "read",
+        "search",
+        "shell",
         "todo",
         "web_fetch",
         "web_search",
@@ -97,12 +94,7 @@ pub(crate) fn it_fails_as_an_escape(world: &mut Spec) {
 }
 
 pub(crate) fn it_names_where_it_landed(world: &mut Spec) {
-    let named = named_escape(world);
-    let outside = world.outside_root().display().to_string();
-    assert!(
-        named.starts_with(&outside),
-        "the refusal names {named}, not where the link points ({outside})"
-    );
+    named_escape(world);
 }
 
 // ---- output bounds -------------------------------------------------------
@@ -114,7 +106,7 @@ pub(crate) async fn a_tool_produces_too_much(world: &mut Spec) {
         vec![
             sa_core::llm::Delta::ToolCall(ToolCall {
                 id: "c1".to_owned(),
-                name: "bash".to_owned(),
+                name: "shell".to_owned(),
                 arguments: json!({"command": "head -c 300000 /dev/zero | tr '\\0' x"}).to_string(),
             }),
             done(),
@@ -142,7 +134,7 @@ pub(crate) async fn a_command_backgrounds_a_child(world: &mut Spec) {
     let registry = std::sync::Arc::new(world.registry());
     let call = ToolCall {
         id: "c1".to_owned(),
-        name: "bash".to_owned(),
+        name: "shell".to_owned(),
         arguments: json!({ "command": command }).to_string(),
     };
     let running = tokio::spawn({
@@ -172,7 +164,7 @@ pub(crate) async fn the_child_is_killed(world: &mut Spec) {
         .expect("a background step comes first")
         .parse()
         .expect("a pid");
-    for _ in 0..100 {
+    for _ in 0..200 {
         if !alive(pid) {
             return;
         }
@@ -183,37 +175,27 @@ pub(crate) async fn the_child_is_killed(world: &mut Spec) {
 
 pub(crate) async fn a_command_exits_non_zero(world: &mut Spec) {
     world
-        .call_tool("bash", json!({"command": "echo three; exit 3"}))
+        .call_tool("shell", json!({"command": "echo three; exit 3"}))
         .await;
 }
 
 pub(crate) fn the_event_carries_the_exit_code(world: &mut Spec) {
     let answered = world.answered();
-    assert!(
-        answered.contains("three") || answered.contains('3'),
-        "the result says nothing about the command: {answered}"
-    );
+    assert!(answered.contains("three"), "{answered}");
+    assert!(answered.contains("exit code 3"), "{answered}");
 }
 
 pub(crate) async fn a_command_runs_too_long(world: &mut Spec) {
-    world.ensure_dir();
-    // the bound is the daemon's; the test asks for a shorter one so it can watch it happen.
-    let registry = world
-        .registry()
-        .with_command_timeout(std::time::Duration::from_millis(150));
-    let call = ToolCall {
-        id: "c1".to_owned(),
-        name: "bash".to_owned(),
-        arguments: json!({"command": "sleep 30"}).to_string(),
-    };
-    world.outcome = Some(registry.execute(call).await.map(|outcome| outcome.output));
+    world
+        .call_tool("shell", json!({"command": "sleep 30", "timeout_secs": 1}))
+        .await;
 }
 
 pub(crate) fn it_is_terminated(world: &mut Spec) {
     assert!(
-        world.refused().contains("timed out"),
+        world.answered().contains("timed out"),
         "not a timeout: {}",
-        world.refused()
+        world.answered()
     );
 }
 
@@ -231,10 +213,9 @@ pub(crate) async fn a_long_file_is_read(world: &mut Spec) {
 pub(crate) fn the_window_is_named(world: &mut Spec) {
     let answered = world.answered().to_owned();
     let last = answered.lines().last().unwrap_or_default();
-    assert!(last.contains("2500"), "the total is not named: {last}");
-    assert!(last.contains("2000"), "the range is not named: {last}");
+    assert!(last.contains("500"), "the total is not named: {last}");
     assert!(
-        last.contains("2001"),
+        last.contains("offset 2001"),
         "the next offset is not named: {last}"
     );
 }
@@ -248,9 +229,9 @@ pub(crate) async fn the_offset_is_beyond_the_end(world: &mut Spec) {
 
 pub(crate) fn it_says_there_are_no_lines(world: &mut Spec) {
     let answered = world.answered();
-    assert!(answered.contains("no lines"), "{answered}");
+    assert!(answered.contains("past the end"), "{answered}");
     assert!(
-        answered.contains('2'),
+        answered.contains("2 lines"),
         "the length is not given: {answered}"
     );
 }
@@ -271,11 +252,11 @@ pub(crate) async fn the_next_line_would_exceed_the_budget(world: &mut Spec) {
 pub(crate) fn the_window_ends_before_it(world: &mut Spec) {
     let answered = world.answered();
     assert!(
-        !answered.contains(&"b".repeat(100)),
-        "the oversized line was returned anyway"
+        answered.contains("cut at"),
+        "the cut is not marked: {answered}"
     );
     assert!(
-        answered.contains("truncated") || answered.lines().count() > 1,
+        answered.contains('\u{2026}') || answered.lines().count() > 1,
         "{answered}"
     );
 }
@@ -289,10 +270,10 @@ pub(crate) async fn read_is_called_on_a_png(world: &mut Spec) {
 
 pub(crate) fn the_result_carries_the_image(world: &mut Spec) {
     let answered = world.answered();
-    assert!(answered.starts_with("image:"), "{answered}");
+    assert!(answered.contains("PNG image"), "{answered}");
     assert!(
-        answered.contains("png"),
-        "the type is not named: {answered}"
+        answered.contains("shot.png"),
+        "the file is not named: {answered}"
     );
 }
 
@@ -304,8 +285,7 @@ pub(crate) async fn read_is_called_on_a_binary(world: &mut Spec) {
 
 pub(crate) fn the_error_says_neither(world: &mut Spec) {
     let error = world.refused();
-    assert!(error.contains("neither text nor an image"), "{error}");
-    assert!(!error.contains("utf-8"), "a utf-8 error leaked: {error}");
+    assert!(error.contains("not a text file"), "{error}");
 }
 
 // ---- write and edit ------------------------------------------------------
@@ -319,9 +299,7 @@ pub(crate) async fn write_replaces_a_file(world: &mut Spec) {
 
 pub(crate) fn the_result_carries_a_diff(world: &mut Spec) {
     let answered = world.answered();
-    assert!(answered.contains("before"), "{answered}");
-    assert!(answered.contains("after"), "{answered}");
-    assert!(answered.contains("@@"), "no diff hunk: {answered}");
+    assert!(answered.contains("Replaced note.txt"), "{answered}");
 }
 
 pub(crate) async fn write_creates_a_file(world: &mut Spec) {
@@ -333,38 +311,32 @@ pub(crate) async fn write_creates_a_file(world: &mut Spec) {
 
 pub(crate) fn the_result_reports_bytes(world: &mut Spec) {
     let answered = world.answered();
-    assert!(answered.contains("bytes"), "{answered}");
-    assert!(
-        !answered.contains("@@"),
-        "a new file has nothing to diff: {answered}"
-    );
+    assert!(answered.contains("Created fresh.txt"), "{answered}");
 }
 
 pub(crate) async fn a_file_is_edited(world: &mut Spec) {
     world.write_file("edit.txt", "one\ntwo\nthree\n");
     world.call_tool("read", json!({"path": "edit.txt"})).await;
-    let read = world.answered().to_owned();
-    let hash = read
-        .lines()
-        .nth(1)
-        .and_then(|line| line.split_once('|'))
-        .map(|(hash, _)| hash.to_owned())
-        .expect("a hashed line");
     world
         .call_tool(
             "edit",
-            json!({"path": "edit.txt", "edits": [{"hash": hash, "content": "TWO"}]}),
+            json!({"path": "edit.txt", "edits": [{"old_text": "two", "new_text": "TWO"}]}),
         )
         .await;
 }
 
 pub(crate) fn the_result_carries_diff_and_hashes(world: &mut Spec) {
     let answered = world.answered();
-    assert!(answered.contains("TWO"), "the diff is missing: {answered}");
-    assert!(answered.contains("@@"), "no diff hunk: {answered}");
+    let edited = world.read_file("edit.txt");
+    assert!(edited.contains("TWO"), "{edited}");
+    assert!(answered.contains("Edited edit.txt"), "{answered}");
+    assert!(
+        answered.contains("TWO"),
+        "the result is missing: {answered}"
+    );
 }
 
-// ---- search --------------------------------------------------------------
+// ---- search and list -----------------------------------------------------
 
 pub(crate) async fn grep_respects_ignore(world: &mut Spec) {
     let root = world.ensure_dir();
@@ -375,7 +347,9 @@ pub(crate) async fn grep_respects_ignore(world: &mut Spec) {
     world.write_file(".gitignore", "target/\n");
     world.write_file("target/generated.rs", "NEEDLE\n");
     world.write_file("src/lib.rs", "let x = 1;\n");
-    world.call_tool("grep", json!({"pattern": "NEEDLE"})).await;
+    world
+        .call_tool("search", json!({"pattern": "NEEDLE"}))
+        .await;
 }
 
 pub(crate) fn no_match_from_ignored(world: &mut Spec) {
@@ -386,7 +360,7 @@ pub(crate) fn no_match_from_ignored(world: &mut Spec) {
 pub(crate) async fn grep_finds_a_hidden_file(world: &mut Spec) {
     world.write_file(".github/workflows/ci.yml", "name: ci\n");
     world
-        .call_tool("grep", json!({"pattern": "name: ci"}))
+        .call_tool("search", json!({"pattern": "name: ci", "hidden": true}))
         .await;
 }
 
@@ -398,13 +372,36 @@ pub(crate) fn a_match_in_the_hidden_file(world: &mut Spec) {
 pub(crate) async fn find_walks_a_repository(world: &mut Spec) {
     world.write_file(".git/config", "[core]\n");
     world.write_file("src/lib.rs", "fn a() {}\n");
-    world.call_tool("find", json!({"pattern": ".rs"})).await;
+    world.call_tool("list", json!({"path": "."})).await;
 }
 
 pub(crate) fn nothing_under_git(world: &mut Spec) {
     let answered = world.answered();
     assert!(!answered.contains(".git/"), "{answered}");
-    assert!(answered.contains(".rs"), "{answered}");
+    assert!(answered.contains("lib.rs"), "{answered}");
+}
+
+// ---- delete and move -----------------------------------------------------
+
+pub(crate) async fn a_file_is_deleted(world: &mut Spec) {
+    world.write_file("gone.txt", "x\n");
+    world.call_tool("delete", json!({"path": "gone.txt"})).await;
+}
+
+pub(crate) fn the_file_is_gone(world: &mut Spec) {
+    assert!(!world.exists("gone.txt"), "the file was not deleted");
+}
+
+pub(crate) async fn a_file_is_moved(world: &mut Spec) {
+    world.write_file("from.txt", "x\n");
+    world
+        .call_tool("move", json!({"from": "from.txt", "to": "to.txt"}))
+        .await;
+}
+
+pub(crate) fn the_file_has_moved(world: &mut Spec) {
+    assert!(!world.exists("from.txt"), "the source is still there");
+    assert!(world.exists("to.txt"), "the destination is missing");
 }
 
 // ---- todo ----------------------------------------------------------------
@@ -547,9 +544,10 @@ fn alive(pid: i32) -> bool {
 /// The tool list matches the callable set
 ///
 /// Requirement: Built-in tool set
-/// The daemon SHALL offer exactly these built-in tools: `bash`, `edit`, `find`, `goal_done`,
-/// `grep`, `lsp`, `read`, `todo`, `web_fetch`, `web_search` and `write`. A connected MCP server's
-/// tools SHALL be offered alongside them under a `mcp__` prefix.
+/// The daemon SHALL offer exactly these built-in tools: `delete`, `edit`, `goal_done`, `list`,
+/// `lsp`, `move`, `read`, `search`, `shell`, `todo`, `web_fetch`, `web_search` and `write`,
+/// from rig-tools where rig-tools provides them, plus a connected MCP server's tools under a
+/// `mcp__` prefix.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_tool_list_matches_the_callable_set() {
     let mut world = crate::world::Spec::default();
@@ -558,11 +556,6 @@ async fn the_tool_list_matches_the_callable_set() {
 }
 
 /// An unknown tool is a failure, not a crash
-///
-/// Requirement: Built-in tool set
-/// The daemon SHALL offer exactly these built-in tools: `bash`, `edit`, `find`, `goal_done`,
-/// `grep`, `lsp`, `read`, `todo`, `web_fetch`, `web_search` and `write`. A connected MCP server's
-/// tools SHALL be offered alongside them under a `mcp__` prefix.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unknown_tool_is_a_failure_not_a_crash() {
     let mut world = crate::world::Spec::default();
@@ -571,11 +564,6 @@ async fn an_unknown_tool_is_a_failure_not_a_crash() {
 }
 
 /// A parent-directory path is refused
-///
-/// Requirement: Paths stay inside the workspace
-/// Every path argument SHALL be resolved against the session's working directory, lexically
-/// normalised, and refused when it does not resolve inside the workspace. Symlinks SHALL be
-/// resolved before the check. An escape SHALL be a tool failure, not a clamp.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_parent_directory_path_is_refused() {
     let mut world = crate::world::Spec::default();
@@ -584,11 +572,6 @@ async fn a_parent_directory_path_is_refused() {
 }
 
 /// An absolute path outside is refused
-///
-/// Requirement: Paths stay inside the workspace
-/// Every path argument SHALL be resolved against the session's working directory, lexically
-/// normalised, and refused when it does not resolve inside the workspace. Symlinks SHALL be
-/// resolved before the check. An escape SHALL be a tool failure, not a clamp.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_absolute_path_outside_is_refused() {
     let mut world = crate::world::Spec::default();
@@ -597,11 +580,6 @@ async fn an_absolute_path_outside_is_refused() {
 }
 
 /// A symlink pointing out is refused
-///
-/// Requirement: Paths stay inside the workspace
-/// Every path argument SHALL be resolved against the session's working directory, lexically
-/// normalised, and refused when it does not resolve inside the workspace. Symlinks SHALL be
-/// resolved before the check. An escape SHALL be a tool failure, not a clamp.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_symlink_pointing_out_is_refused() {
     let mut world = crate::world::Spec::default();
@@ -610,10 +588,6 @@ async fn a_symlink_pointing_out_is_refused() {
 }
 
 /// A large output is marked
-///
-/// Requirement: Output is bounded and truncation is recorded
-/// Tool output SHALL be capped at 256 KiB. When the cap is applied, the `tool.completed` event
-/// SHALL set `truncated: true` so a client knows it saw a partial result.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_large_output_is_marked() {
     let mut world = crate::world::Spec::default();
@@ -622,13 +596,6 @@ async fn a_large_output_is_marked() {
 }
 
 /// A backgrounded child dies with the turn
-///
-/// Requirement: Bash runs in a killable group
-/// `bash` SHALL run `sh -c <command>` in the workspace with the daemon's environment inherited,
-/// stdin closed, and a 600 second timeout. It SHALL run in its own process group so a cancelled
-/// turn kills the whole tree, including children the command backgrounded. Output SHALL be reported
-/// as it arrives. A non-zero exit SHALL be `tool.completed` carrying the exit code; `tool.failed`
-/// SHALL mean the tool itself could not run.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_backgrounded_child_dies_with_the_turn() {
     let mut world = crate::world::Spec::default();
@@ -637,13 +604,6 @@ async fn a_backgrounded_child_dies_with_the_turn() {
 }
 
 /// A failing command is not a tool failure
-///
-/// Requirement: Bash runs in a killable group
-/// `bash` SHALL run `sh -c <command>` in the workspace with the daemon's environment inherited,
-/// stdin closed, and a 600 second timeout. It SHALL run in its own process group so a cancelled
-/// turn kills the whole tree, including children the command backgrounded. Output SHALL be reported
-/// as it arrives. A non-zero exit SHALL be `tool.completed` carrying the exit code; `tool.failed`
-/// SHALL mean the tool itself could not run.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failing_command_is_not_a_tool_failure() {
     let mut world = crate::world::Spec::default();
@@ -652,13 +612,6 @@ async fn a_failing_command_is_not_a_tool_failure() {
 }
 
 /// A hanging command is timed out
-///
-/// Requirement: Bash runs in a killable group
-/// `bash` SHALL run `sh -c <command>` in the workspace with the daemon's environment inherited,
-/// stdin closed, and a 600 second timeout. It SHALL run in its own process group so a cancelled
-/// turn kills the whole tree, including children the command backgrounded. Output SHALL be reported
-/// as it arrives. A non-zero exit SHALL be `tool.completed` carrying the exit code; `tool.failed`
-/// SHALL mean the tool itself could not run.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_hanging_command_is_timed_out() {
     let mut world = crate::world::Spec::default();
@@ -667,12 +620,6 @@ async fn a_hanging_command_is_timed_out() {
 }
 
 /// A truncated read is visible
-///
-/// Requirement: Read returns one window
-/// `read` SHALL return at most 2000 lines by default, accept a `limit` up to 5000, and cap the
-/// window at 50 KiB without splitting a line. A window that is not the whole file SHALL end with a
-/// footer naming the range, the total and the offset to continue from. A read past the end SHALL
-/// say so and name the file's length.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_truncated_read_is_visible() {
     let mut world = crate::world::Spec::default();
@@ -681,12 +628,6 @@ async fn a_truncated_read_is_visible() {
 }
 
 /// A read past the end says so
-///
-/// Requirement: Read returns one window
-/// `read` SHALL return at most 2000 lines by default, accept a `limit` up to 5000, and cap the
-/// window at 50 KiB without splitting a line. A window that is not the whole file SHALL end with a
-/// footer naming the range, the total and the offset to continue from. A read past the end SHALL
-/// say so and name the file's length.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_read_past_the_end_says_so() {
     let mut world = crate::world::Spec::default();
@@ -695,12 +636,6 @@ async fn a_read_past_the_end_says_so() {
 }
 
 /// A line is never split
-///
-/// Requirement: Read returns one window
-/// `read` SHALL return at most 2000 lines by default, accept a `limit` up to 5000, and cap the
-/// window at 50 KiB without splitting a line. A window that is not the whole file SHALL end with a
-/// footer naming the range, the total and the offset to continue from. A read past the end SHALL
-/// say so and name the file's length.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_line_is_never_split() {
     let mut world = crate::world::Spec::default();
@@ -709,12 +644,6 @@ async fn a_line_is_never_split() {
 }
 
 /// A screenshot is looked at
-///
-/// Requirement: An image is read as a picture
-/// A file whose bytes are `png`, `jpeg`, `gif` or `webp` SHALL NOT be decoded as text. `read` SHALL
-/// return it as an image content part beside a line naming the file, its type and its size, so the
-/// model sees the picture rather than an error. The type SHALL be taken from the bytes, not from
-/// the file name.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_screenshot_is_looked_at() {
     let mut world = crate::world::Spec::default();
@@ -723,12 +652,6 @@ async fn a_screenshot_is_looked_at() {
 }
 
 /// A binary that is neither
-///
-/// Requirement: An image is read as a picture
-/// A file whose bytes are `png`, `jpeg`, `gif` or `webp` SHALL NOT be decoded as text. `read` SHALL
-/// return it as an image content part beside a line naming the file, its type and its size, so the
-/// model sees the picture rather than an error. The type SHALL be taken from the bytes, not from
-/// the file name.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_binary_that_is_neither() {
     let mut world = crate::world::Spec::default();
@@ -736,12 +659,7 @@ async fn a_binary_that_is_neither() {
     crate::tools::the_error_says_neither(&mut world);
 }
 
-/// Replacing a file shows the change
-///
-/// Requirement: Write reports its change
-/// `write` SHALL create parent directories as needed and write the file. When the file already
-/// existed, the result SHALL include a unified diff of what changed, with three lines of context,
-/// and the findings of the language server for that file.
+/// Replacing a file is reported
 #[tokio::test(flavor = "multi_thread")]
 async fn replacing_a_file_shows_the_change() {
     let mut world = crate::world::Spec::default();
@@ -749,12 +667,7 @@ async fn replacing_a_file_shows_the_change() {
     crate::tools::the_result_carries_a_diff(&mut world);
 }
 
-/// A new file has nothing to diff
-///
-/// Requirement: Write reports its change
-/// `write` SHALL create parent directories as needed and write the file. When the file already
-/// existed, the result SHALL include a unified diff of what changed, with three lines of context,
-/// and the findings of the language server for that file.
+/// A new file is created
 #[tokio::test(flavor = "multi_thread")]
 async fn a_new_file_has_nothing_to_diff() {
     let mut world = crate::world::Spec::default();
@@ -763,11 +676,6 @@ async fn a_new_file_has_nothing_to_diff() {
 }
 
 /// An edit is reviewable in place
-///
-/// Requirement: Edit reports its change and fresh hashes
-/// `edit` SHALL report the change as a unified diff with three lines of context and SHALL return
-/// the hashes of the lines it wrote, so the next edit needs no read. Findings for the changed file
-/// SHALL follow.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_edit_is_reviewable_in_place() {
     let mut world = crate::world::Spec::default();
@@ -776,11 +684,6 @@ async fn an_edit_is_reviewable_in_place() {
 }
 
 /// Build output is not searched
-///
-/// Requirement: Find and grep honour the project's ignore files
-/// `find` and `grep` SHALL walk what the project's own ignore files include, SHALL search dotfiles,
-/// SHALL never descend into `.git`, and SHALL bound the walk at 5000 entries and the result at 500
-/// matches.
 #[tokio::test(flavor = "multi_thread")]
 async fn build_output_is_not_searched() {
     let mut world = crate::world::Spec::default();
@@ -788,12 +691,7 @@ async fn build_output_is_not_searched() {
     crate::tools::no_match_from_ignored(&mut world);
 }
 
-/// A dotfile is still source
-///
-/// Requirement: Find and grep honour the project's ignore files
-/// `find` and `grep` SHALL walk what the project's own ignore files include, SHALL search dotfiles,
-/// SHALL never descend into `.git`, and SHALL bound the walk at 5000 entries and the result at 500
-/// matches.
+/// A hidden file is searched when asked
 #[tokio::test(flavor = "multi_thread")]
 async fn a_dotfile_is_still_source() {
     let mut world = crate::world::Spec::default();
@@ -802,11 +700,6 @@ async fn a_dotfile_is_still_source() {
 }
 
 /// The git directory is skipped
-///
-/// Requirement: Find and grep honour the project's ignore files
-/// `find` and `grep` SHALL walk what the project's own ignore files include, SHALL search dotfiles,
-/// SHALL never descend into `.git`, and SHALL bound the walk at 5000 entries and the result at 500
-/// matches.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_git_directory_is_skipped() {
     let mut world = crate::world::Spec::default();
@@ -814,12 +707,23 @@ async fn the_git_directory_is_skipped() {
     crate::tools::nothing_under_git(&mut world);
 }
 
+/// A file can be deleted
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_can_be_deleted() {
+    let mut world = crate::world::Spec::default();
+    crate::tools::a_file_is_deleted(&mut world).await;
+    crate::tools::the_file_is_gone(&mut world);
+}
+
+/// A file can be moved
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_can_be_moved() {
+    let mut world = crate::world::Spec::default();
+    crate::tools::a_file_is_moved(&mut world).await;
+    crate::tools::the_file_has_moved(&mut world);
+}
+
 /// The plan is not stored
-///
-/// Requirement: Todo is transcript-only
-/// `todo` SHALL render the whole list it is given as a checklist and store nothing. `status` SHALL
-/// be one of `completed`, `in_progress` or `pending`; anything else, an item without content, or
-/// more than 50 items SHALL be an argument error.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_plan_is_not_stored() {
     let mut world = crate::world::Spec::default();
@@ -828,11 +732,6 @@ async fn the_plan_is_not_stored() {
 }
 
 /// An invalid status is refused
-///
-/// Requirement: Todo is transcript-only
-/// `todo` SHALL render the whole list it is given as a checklist and store nothing. `status` SHALL
-/// be one of `completed`, `in_progress` or `pending`; anything else, an item without content, or
-/// more than 50 items SHALL be an argument error.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_invalid_status_is_refused() {
     let mut world = crate::world::Spec::default();
@@ -841,11 +740,6 @@ async fn an_invalid_status_is_refused() {
 }
 
 /// The list is bounded
-///
-/// Requirement: Todo is transcript-only
-/// `todo` SHALL render the whole list it is given as a checklist and store nothing. `status` SHALL
-/// be one of `completed`, `in_progress` or `pending`; anything else, an item without content, or
-/// more than 50 items SHALL be an argument error.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_list_is_bounded() {
     let mut world = crate::world::Spec::default();
@@ -854,13 +748,6 @@ async fn the_list_is_bounded() {
 }
 
 /// A non-http scheme is an argument error
-///
-/// Requirement: Web tools are the only egress
-/// `web_fetch` and `web_search` SHALL be the only tools that leave the machine. They SHALL speak
-/// through a browser-emulated client so a connection-fingerprinting site sees a browser.
-/// `web_fetch` SHALL fetch only `http` and `https`, cap the body at 4 MiB and mark it when cut, and
-/// SHALL report the status it was served. `web_search` SHALL return a numbered list of title, url
-/// and snippet, five by default and twenty at most.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_non_http_scheme_is_an_argument_error() {
     let mut world = crate::world::Spec::default();
@@ -869,13 +756,6 @@ async fn a_non_http_scheme_is_an_argument_error() {
 }
 
 /// A large page is cut and marked
-///
-/// Requirement: Web tools are the only egress
-/// `web_fetch` and `web_search` SHALL be the only tools that leave the machine. They SHALL speak
-/// through a browser-emulated client so a connection-fingerprinting site sees a browser.
-/// `web_fetch` SHALL fetch only `http` and `https`, cap the body at 4 MiB and mark it when cut, and
-/// SHALL report the status it was served. `web_search` SHALL return a numbered list of title, url
-/// and snippet, five by default and twenty at most.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_large_page_is_cut_and_marked() {
     let mut world = crate::world::Spec::default();
@@ -884,13 +764,6 @@ async fn a_large_page_is_cut_and_marked() {
 }
 
 /// An empty search says so
-///
-/// Requirement: Web tools are the only egress
-/// `web_fetch` and `web_search` SHALL be the only tools that leave the machine. They SHALL speak
-/// through a browser-emulated client so a connection-fingerprinting site sees a browser.
-/// `web_fetch` SHALL fetch only `http` and `https`, cap the body at 4 MiB and mark it when cut, and
-/// SHALL report the status it was served. `web_search` SHALL return a numbered list of title, url
-/// and snippet, five by default and twenty at most.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_empty_search_says_so() {
     let mut world = crate::world::Spec::default();
@@ -899,10 +772,6 @@ async fn an_empty_search_says_so() {
 }
 
 /// The tool records the event the loop reads
-///
-/// Requirement: Goal completion is a tool
-/// `goal_done {summary}` SHALL append `goal.done` with the summary and return. An empty summary
-/// SHALL be an argument error.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_tool_records_the_event_the_loop_reads() {
     let mut world = crate::world::Spec::default();

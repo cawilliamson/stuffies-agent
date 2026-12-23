@@ -211,6 +211,10 @@ pub(crate) async fn the_cap_is_reached(world: &mut Spec) {
         .expect("goal");
     world.script = vec![says("a"), says("b")];
     futures_block(world, "go").await;
+    // the nudge starts as its own turn once the first settles; wait for that turn to be
+    // recorded before idle, which is a moment that exists between the two.
+    world.wait_for_prompt("Keep working").await;
+    world.wait_for_idle().await;
     futures_block(world, "again").await;
     world
         .wait_for_event(sa_proto::session::kinds::GOAL_STOPPED)

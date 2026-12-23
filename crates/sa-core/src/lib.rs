@@ -8,13 +8,13 @@ pub use rig_core;
 
 pub mod agent;
 pub mod dispatcher;
-pub mod hashline;
 pub mod llm;
 pub mod lsp;
 pub mod manager;
 pub mod mcp;
 pub mod odb;
 pub mod peer;
+mod rig_model;
 pub mod store;
 pub use sa_proto::tokens;
 pub mod toolhelp;

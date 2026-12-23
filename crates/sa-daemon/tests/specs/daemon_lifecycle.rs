@@ -104,7 +104,7 @@ pub(crate) fn a_daemon_dies_mid_turn(world: &mut Spec) {
     );
     world.record(
         sa_proto::session::kinds::TOOL_REQUESTED,
-        json!({"turn_id": "t1", "call_id": "c1", "name": "bash"}),
+        json!({"turn_id": "t1", "call_id": "c1", "name": "shell"}),
     );
     // recovery closes what the dead daemon left open.
     world.ensure_manager().recover().expect("recover");

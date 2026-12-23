@@ -2940,16 +2940,16 @@ fn entry_label(entry: &Entry, model: &str, width: usize) -> String {
 /// the target is only named when it fits whole. a title cut short teaches nothing the
 /// invocation below does not already say, and an ellipsis in a heading is just noise.
 ///
-/// `bash` and `edit` are the exceptions. a command is a line, not a word, so `bash` keeps the
-/// tool and how it went in the heading while the command itself stays in the body above the
-/// output. an `edit` already prints its path as the invocation above the diff, so naming it in
-/// the heading as well only says it twice.
+/// `bash`/`shell` and `edit` are the exceptions. a command is a line, not a word, so the shell
+/// keeps the tool and how it went in the heading while the command itself stays in the body
+/// above the output. an `edit` already prints its path as the invocation above the diff, so
+/// naming it in the heading as well only says it twice.
 fn tool_title(tool: &str, call: &str, exit_code: Option<i32>, width: usize) -> String {
     let suffix = exit_code.map_or_else(String::new, |code| format!(" (exit {code})"));
     // `top` spends five columns on the frame: `╭─ `, the space after the label, and `╮`.
     let room = width.saturating_sub(tool.chars().count() + suffix.chars().count() + 6);
     let first = call.lines().next().unwrap_or_default().trim();
-    let bare = matches!(tool, "bash" | "edit");
+    let bare = matches!(tool, "bash" | "shell" | "edit");
     if !bare && first.chars().count() <= room && !first.is_empty() {
         format!("{tool} {first}{suffix}")
     } else {

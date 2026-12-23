@@ -170,16 +170,10 @@ pub(crate) fn the_file_is_clean(world: &mut Spec) {
 
 pub(crate) async fn an_edit_breaks_the_file(world: &mut Spec) {
     world.write_file("broken.rs", "fn ok() {}\n");
-    world.call_tool("read", json!({"path": "broken.rs"})).await;
-    let read = world.answered().to_owned();
-    let hash = read
-        .split_once('|')
-        .map(|(hash, _)| hash.to_owned())
-        .expect("a hash");
     world
         .call_tool(
             "edit",
-            json!({"path": "broken.rs", "edits": [{"hash": hash, "content": "fn ok( {"}]}),
+            json!({"path": "broken.rs", "edits": [{"old_text": "fn ok() {}", "new_text": "fn ok( {"}]}),
         )
         .await;
 }

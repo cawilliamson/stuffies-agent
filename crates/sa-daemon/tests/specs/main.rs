@@ -25,7 +25,6 @@ mod compaction;
 mod daemon_lifecycle;
 mod engineering_constraints;
 mod goal_mode;
-mod hashline;
 mod lsp;
 mod mcp;
 mod model_provider;
