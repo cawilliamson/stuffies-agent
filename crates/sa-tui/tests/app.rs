@@ -2227,7 +2227,7 @@ fn the_tab_strip_sits_flush_against_the_end_it_has_reached() {
     let row = strip(&mut app, 80);
     assert!(
         row.contains(&format!(
-            "tab30 {} {}",
+            "tab30 {}  {}",
             sa_tui::ui::CLOSE_GLYPH,
             sa_tui::ui::NEW_TAB_GLYPH
         )),
@@ -2343,8 +2343,8 @@ fn the_overflow_markers_carry_no_numbers() {
                 .split('\u{203a}')
                 .next()
                 .and_then(|before| before.chars().next_back())
-                .is_some_and(|edge| !edge.is_ascii_digit() && edge != ' '),
-        "the right marker must be bare and flush against a chip:\n{row}"
+                .is_some_and(|edge| !edge.is_ascii_digit()),
+        "the right marker must be bare, no number against it:\n{row}"
     );
 }
 
@@ -2424,6 +2424,38 @@ fn status_row(app: &mut App, width: u16, height: u16) -> String {
         .take(usize::from(width))
         .map(ratatui::buffer::Cell::symbol)
         .collect()
+}
+
+#[test]
+fn a_small_share_of_a_million_token_window_still_lights_the_bar() {
+    let mut app = App::new("session-abcdef", "big-model");
+    app.served.insert(
+        "big-model".to_owned(),
+        ServedModel {
+            context_limit: Some(1_048_576),
+            effort_levels: Vec::new(),
+        },
+    );
+    app.tab_mut().status.context_tokens = 30_000;
+
+    let status = status_row(&mut app, 160, 24);
+    assert!(
+        !status.contains(
+            "\u{2591}\u{2591}\u{2591}\u{2591}\u{2591}\u{2591}\u{2591}\u{2591}\u{2591}\u{2591}"
+        ),
+        "3% of a million tokens is lit, not an empty bar:\n{status}"
+    );
+
+    // even a handful of tokens shows something next to the figure.
+    app.tab_mut().status.context_tokens = 500;
+    let status = status_row(&mut app, 160, 24);
+    let partials = [
+        '\u{258f}', '\u{258e}', '\u{258d}', '\u{258c}', '\u{258b}', '\u{258a}', '\u{2589}',
+    ];
+    assert!(
+        partials.iter().any(|cell| status.contains(*cell)),
+        "a sliver of a bar, not a blank one:\n{status}"
+    );
 }
 
 #[test]
@@ -2847,6 +2879,39 @@ fn escape_reverts_the_view_at_once() {
     assert!(!app.tab().status.turn_running, "the spinner stops at once");
     assert!(app.tab().working.is_none(), "the header clears at once");
     assert!(!app.tab().tool_running, "a running tool is not still shown");
+}
+
+#[test]
+fn a_running_shell_command_says_it_is_still_running() {
+    let mut app = App::new("session-abcdef", "m");
+    app.tab_mut().status.turn_running = true;
+    app.tab_mut().on_event(
+        "tool.requested",
+        &json!({"tool": "bash", "args": {"command": "sleep 60"}}),
+    );
+
+    let running = screen(&mut app, 120, 24);
+    assert!(
+        running.contains("running bash"),
+        "the composer names the tool that is running:\n{running}"
+    );
+    assert!(
+        running.contains("sleep 60") && running.contains("(running)"),
+        "the frame marks the command as in flight:\n{running}"
+    );
+
+    // the mark clears when the command finishes, in favour of its exit code.
+    app.tab_mut()
+        .on_event("tool.completed", &json!({"output": "done", "exit_code": 0}));
+    let done = screen(&mut app, 120, 24);
+    assert!(
+        !done.contains("(running)"),
+        "a finished command is not still marked running:\n{done}"
+    );
+    assert!(
+        done.contains("(exit 0)"),
+        "the exit code takes its place:\n{done}"
+    );
 }
 
 #[test]

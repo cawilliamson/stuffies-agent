@@ -494,6 +494,9 @@ pub struct Entry {
     /// for tool output: whether the operator has asked for every line. collapsed, only the
     /// tail is drawn, because the end of a command is what says how it went.
     pub expanded: bool,
+    /// for tool entries: whether the call is still in flight. a command that runs for a
+    /// minute looks finished without this.
+    pub running: bool,
 }
 
 impl Entry {
@@ -507,6 +510,7 @@ impl Entry {
             model: None,
             effort: None,
             expanded: false,
+            running: false,
         }
     }
 }
@@ -1377,6 +1381,7 @@ impl Tab {
                     .and_then(Value::as_i64)
                     .and_then(|c| i32::try_from(c).ok());
                 self.tool_running = false;
+                self.settle_tool();
                 self.finish_tool_output(output, exit_code);
             }
             "tool.delta" => {
@@ -1389,6 +1394,7 @@ impl Tab {
             }
             "tool.failed" => {
                 self.tool_running = false;
+                self.settle_tool();
                 let error = payload
                     .get("error")
                     .and_then(Value::as_str)
@@ -1406,12 +1412,14 @@ impl Tab {
                 let args = summarise(&payload["args"]);
                 let mut entry = Entry::new(Role::Tool, args);
                 entry.tool = Some(tool.to_owned());
+                entry.running = true;
                 self.tool_running = true;
                 self.push_entry(entry);
             }
             "turn.completed" => {
                 self.status.turn_running = false;
                 self.tool_running = false;
+                self.settle_tool();
                 self.working = None;
                 let reported = payload["usage"]["completion_tokens"].as_u64();
                 if live {
@@ -1441,6 +1449,7 @@ impl Tab {
             "turn.interrupted" => {
                 self.status.turn_running = false;
                 self.tool_running = false;
+                self.settle_tool();
                 self.working = None;
                 if live {
                     self.finish_message(now, None);
@@ -1509,6 +1518,13 @@ impl Tab {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// no tool is still in flight: its frame stops claiming it is running.
+    fn settle_tool(&mut self) {
+        for entry in &mut self.transcript {
+            entry.running = false;
         }
     }
 
@@ -2558,6 +2574,7 @@ impl App {
                 let tab = self.tab_mut();
                 tab.status.turn_running = false;
                 tab.tool_running = false;
+                tab.settle_tool();
                 tab.working = None;
                 tab.touch();
                 Action::Cancel
@@ -2956,6 +2973,7 @@ fn entry_label(entry: &Entry, model: &str, width: usize) -> String {
             entry.tool.as_deref().unwrap_or("tool"),
             &entry.text,
             entry.exit_code,
+            entry.running,
             width,
         ),
         Role::ToolOutput => entry.exit_code.map_or_else(
@@ -2986,8 +3004,18 @@ fn entry_label(entry: &Entry, model: &str, width: usize) -> String {
 /// keeps the tool and how it went in the heading while the command itself stays in the body
 /// above the output. an `edit` already prints its path as the invocation above the diff, so
 /// naming it in the heading as well only says it twice.
-fn tool_title(tool: &str, call: &str, exit_code: Option<i32>, width: usize) -> String {
-    let suffix = exit_code.map_or_else(String::new, |code| format!(" (exit {code})"));
+fn tool_title(
+    tool: &str,
+    call: &str,
+    exit_code: Option<i32>,
+    running: bool,
+    width: usize,
+) -> String {
+    let suffix = if running {
+        " (running)".to_owned()
+    } else {
+        exit_code.map_or_else(String::new, |code| format!(" (exit {code})"))
+    };
     // `top` spends five columns on the frame: `╭─ `, the space after the label, and `╮`.
     let room = width.saturating_sub(tool.chars().count() + suffix.chars().count() + 6);
     let first = call.lines().next().unwrap_or_default().trim();
@@ -3031,6 +3059,7 @@ fn framed_tool(
     output: &str,
     exit_code: Option<i32>,
     expanded: bool,
+    running: bool,
     width: usize,
 ) -> Vec<Line<'static>> {
     let (_, edge, ink) = role_style(Role::Tool, "");
@@ -3040,7 +3069,7 @@ fn framed_tool(
     let mut out = Vec::new();
     top(
         &mut out,
-        &tool_title(tool, call, exit_code, width),
+        &tool_title(tool, call, exit_code, running, width),
         width,
         edge,
     );
@@ -3224,6 +3253,7 @@ pub fn transcript_lines(tab: &Tab, width: u16) -> Vec<Line<'static>> {
                     &result.text,
                     result.exit_code,
                     result.expanded,
+                    entry.running,
                     inner,
                 ));
                 index += 2;

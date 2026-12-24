@@ -226,15 +226,24 @@ fn visible_tabs(widths: &[usize], active: usize, room: usize) -> (usize, usize) 
 }
 
 /// the word the composer's edge announces while the model works, or `None` when there is
-/// nothing to announce: no turn is running, a tool is what is running, or the model has not
-/// said what it is doing. the moving run below it is the same indicator, so both come from
-/// here: a bar sliding along an edge with no word on it says that something is happening
-/// and never what.
-fn working_word(tab: &app::Tab) -> Option<&str> {
-    if !tab.status.turn_running || tab.tool_running {
+/// nothing to announce: no turn is running, or the model has not said what it is doing. a
+/// tool that is running is announced by name, because a command that takes a minute is
+/// otherwise indistinguishable from one that finished. the moving run below is the same
+/// indicator, so both come from here: a bar sliding along an edge with no word on it says
+/// that something is happening and never what.
+fn working_word(tab: &app::Tab) -> Option<String> {
+    if !tab.status.turn_running {
         return None;
     }
-    tab.working.as_deref().filter(|word| !word.is_empty())
+    if let Some(entry) = tab.transcript.iter().rev().find(|entry| entry.running) {
+        let tool = entry.tool.as_deref().unwrap_or("tool");
+        return Some(format!("running {tool}"));
+    }
+    // a tool is running but its entry is not on screen yet: the model's word would be a lie.
+    if tab.tool_running {
+        return None;
+    }
+    tab.working.clone().filter(|word| !word.is_empty())
 }
 
 /// the cells the working label occupies on the composer's top edge. the activity run starts
@@ -357,9 +366,7 @@ fn tab_chips(app: &App, width: u16) -> Vec<Chip> {
         // the chip against a marker loses the padding the marker already provides, so the
         // strip reads `\u{2039}12 ... 18\u{203a}` rather than `\u{2039} 12 ... 18 \u{203a}`.
         let first = offset == 0 && start > 0;
-        let last = index + 1 == end;
         let lead = if first { "" } else { " " };
-        let trail = if last { "" } else { " " };
         let active = index == app.active;
         let style = if active {
             Style::default()
@@ -375,9 +382,11 @@ fn tab_chips(app: &App, width: u16) -> Vec<Chip> {
             hit: Some(Hit::Tab(index)),
         });
         // the close button belongs to the tab it sits in, so a click closes that tab rather
-        // than switching to it.
+        // than switching to it. it keeps a space on both sides of the glyph: flush against
+        // the divider or the new-tab button it read as belonging to neither, and on an
+        // unfilled tab it hung off the edge of the name it closes.
         chips.push(Chip {
-            text: format!(" {CLOSE_GLYPH}{trail}"),
+            text: format!(" {CLOSE_GLYPH} "),
             style: if active {
                 style
             } else {
@@ -545,6 +554,11 @@ pub fn queue_panel(frame: &mut Frame<'_>, area: Rect, app: &App) {
 /// a compact context meter: filled cells and a percentage, coloured by pressure.
 fn context_meter(used: u64, limit: u64) -> (String, Color) {
     const CELLS: usize = 10;
+    // partial cells, an eighth at a time: on a million-token window a whole cell is a
+    // hundred thousand tokens, so a whole-cell bar sits empty for most of a session.
+    const EIGHTHS: [char; 7] = [
+        '\u{258f}', '\u{258e}', '\u{258d}', '\u{258c}', '\u{258b}', '\u{258a}', '\u{2589}',
+    ];
     // no advertised window: show what was measured and invent no percentage.
     if limit == 0 {
         return (format!(" {} tokens", compact(used)), app::DIM);
@@ -554,7 +568,19 @@ fn context_meter(used: u64, limit: u64) -> (String, Color) {
         .checked_div(limit)
         .unwrap_or(0)
         .min(100);
-    let filled = (pct as usize * CELLS / 100).min(CELLS);
+    // any use at all lights a sliver, so the bar is never blank next to a nonzero figure.
+    let units = usize::try_from(used.saturating_mul((CELLS * 8) as u64) / limit)
+        .unwrap_or(CELLS * 8)
+        .min(CELLS * 8);
+    let units = if used > 0 { units.max(1) } else { units };
+    let full = units / 8;
+    let rem = units % 8;
+    let partial = rem > 0 && full < CELLS;
+    let mut meter = "\u{2588}".repeat(full);
+    if partial {
+        meter.push(EIGHTHS[rem - 1]);
+    }
+    meter.push_str(&"\u{2591}".repeat(CELLS - full - usize::from(partial)));
     let ink = if pct >= 85 {
         app::BAD
     } else if pct >= 60 {
@@ -570,14 +596,7 @@ fn context_meter(used: u64, limit: u64) -> (String, Color) {
     } else {
         format!("{:.1}%", used as f64 * 100.0 / limit as f64)
     };
-    (
-        format!(
-            "{}{} {share}",
-            "\u{2588}".repeat(filled),
-            "\u{2591}".repeat(CELLS - filled)
-        ),
-        ink,
-    )
+    (format!("{meter} {share}"), ink)
 }
 
 /// a path as the status bar shows it: home-relative, and cut from the left so the leaf
