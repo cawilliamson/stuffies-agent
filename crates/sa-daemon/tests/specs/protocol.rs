@@ -296,6 +296,70 @@ pub(crate) fn the_pages_join(world: &mut Spec) {
     }
 }
 
+pub(crate) fn a_session_past_one_frame(world: &mut Spec) {
+    world.ensure_session();
+    // a page bounded by count alone ran past the frame cap on a long session, and the client
+    // refused the frame: 4 KiB events, 400 of them, is 1.6 MiB in one 5,000-event window.
+    let body = "x".repeat(4_000);
+    for n in 0..400 {
+        world.record("llm.delta", json!({"text": body, "n": n}));
+    }
+    let id = world.session.clone().expect("a session");
+    let mut from_seq = 0;
+    let mut pages = 0usize;
+    let mut largest = 0usize;
+    let mut seqs: Vec<String> = Vec::new();
+    loop {
+        world.rpc(
+            "events.replay",
+            json!({"session_id": id, "from_seq": from_seq, "limit": 5_000}),
+        );
+        let frame = world.response.clone().expect("a response");
+        largest = largest.max(serde_json::to_string(&frame).expect("encode").len());
+        let result = world.result();
+        let events = result["events"].as_array().cloned().unwrap_or_default();
+        pages += 1;
+        for event in &events {
+            seqs.push(event["seq"].as_u64().unwrap_or_default().to_string());
+        }
+        let next = result["next_seq"].as_u64().unwrap_or(from_seq);
+        let more = result["more"].as_bool().unwrap_or(false);
+        if !more || next <= from_seq {
+            break;
+        }
+        from_seq = next;
+    }
+    world.rendered = Some(format!("{largest}:{pages}:{}", seqs.join(",")));
+}
+
+pub(crate) fn the_page_fits_the_frame(world: &mut Spec) {
+    let rendered = world.rendered.clone().expect("a replay step comes first");
+    let mut parts = rendered.split(':');
+    let largest: usize = parts.next().expect("a size").parse().expect("bytes");
+    let pages: usize = parts.next().expect("a count").parse().expect("pages");
+    let seqs: Vec<u64> = parts
+        .next()
+        .expect("the seqs")
+        .split(',')
+        .filter_map(|seq| seq.parse().ok())
+        .collect();
+    assert!(
+        largest <= sa_proto::MAX_LINE_LEN,
+        "a page of {largest} bytes does not fit one frame"
+    );
+    assert!(
+        pages > 1,
+        "the scenario must exercise the split, not one short page"
+    );
+    for (index, seq) in seqs.iter().enumerate() {
+        assert_eq!(
+            *seq,
+            u64::try_from(index + 1).expect("seq"),
+            "every event once, in order"
+        );
+    }
+}
+
 pub(crate) fn a_late_subscription(world: &mut Spec) {
     world.ensure_session();
     world.record("llm.delta", json!({"text": "before"}));
@@ -577,6 +641,19 @@ async fn continuing_a_replay_resumes_where_it_stopped() {
     let mut world = crate::world::Spec::default();
     crate::protocol::a_paged_replay(&mut world);
     crate::protocol::the_pages_join(&mut world);
+}
+
+/// A page fits one frame
+///
+/// Requirement: Pagination
+/// A page of events SHALL fit the frame it is sent in, whatever the length of the session and
+/// the size of its events: `more` SHALL be true and `next_seq` SHALL name where the next page
+/// continues, so a client walking the log reads every event and nothing past the frame cap.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_page_of_events_fits_one_frame() {
+    let mut world = crate::world::Spec::default();
+    crate::protocol::a_session_past_one_frame(&mut world);
+    crate::protocol::the_page_fits_the_frame(&mut world);
 }
 
 /// Subscribing delivers future events only

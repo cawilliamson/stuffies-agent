@@ -552,14 +552,25 @@ async fn open_tab(client: &mut Client, app: &mut App, row: &Value, fallback_mode
     let mut from_seq = 0;
     let mut running = None;
     loop {
-        let Ok(replay) = rpc(
+        // a replay that fails is said out loud: swallowed, the tab stands in the strip
+        // showing the greeting with no history, which reads as a session that never ran.
+        let replay = match rpc(
             client,
             "events.replay",
             json!({"session_id": id, "from_seq": from_seq, "limit": REPLAY_PAGE}),
         )
         .await
-        else {
-            break;
+        {
+            Ok(replay) => replay,
+            Err(err) => {
+                if let Some(tab) = app.tab_for(id) {
+                    tab.push(
+                        app::Role::Error,
+                        format!("history could not be replayed: {err}"),
+                    );
+                }
+                break;
+            }
         };
         let Some(events) = replay["events"].as_array() else {
             break;

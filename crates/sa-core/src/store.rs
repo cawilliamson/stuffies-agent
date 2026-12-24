@@ -22,6 +22,13 @@ use sha2::{Digest, Sha256};
 /// payload fields larger than this are spilled to the blob table.
 pub const BLOB_THRESHOLD: usize = 64 * 1024;
 
+/// the most bytes one page of events may serialise to.
+///
+/// a page travels in one frame, and a frame is capped at [`sa_proto::MAX_LINE_LEN`]. bounded
+/// by count alone, a page of a long session ran past the cap: the client refused the frame
+/// and the tab replayed nothing at all. the envelope's share of the frame is kept back here.
+const PAGE_BYTE_BUDGET: usize = sa_proto::MAX_LINE_LEN - 4096;
+
 const SCHEMA_VERSION: i64 = 3;
 
 /// the payload version this build writes, and the newest it can read. every payload carries
@@ -400,23 +407,34 @@ impl Store {
             },
         )?;
 
-        let mut events = Vec::new();
+        // a page is bounded by its size as well as by its count: whatever the session holds,
+        // the page has to fit the frame it is sent in.
+        let mut events: Vec<Event> = Vec::new();
+        let mut bytes = 0usize;
+        let mut more = false;
         for row in rows {
             let (sid, seq, kind, raw, at) = row?;
             let mut payload: Value = serde_json::from_str(&raw)?;
             check_version(&kind, seq, &payload)?;
             expand(&conn, &mut payload)?;
-            events.push(Event {
+            let event = Event {
                 session_id: sid,
                 seq: u64::try_from(seq).unwrap_or(u64::MAX),
                 kind,
                 at,
                 payload,
-            });
+            };
+            let size = serde_json::to_string(&event)?.len() + 1;
+            // one event is always returned, however large: without it the reader would be
+            // handed an empty page with `more` set and never move off the same seq.
+            if events.len() >= limit || (!events.is_empty() && bytes + size > PAGE_BYTE_BUDGET) {
+                more = true;
+                break;
+            }
+            bytes += size;
+            events.push(event);
         }
 
-        let more = events.len() > limit;
-        events.truncate(limit);
         Ok((events, more))
     }
 
