@@ -666,6 +666,93 @@ fn spec_of<T: Tool>(tool: &T) -> ToolSpec {
     }
 }
 
+/// a registry that takes the workspace gate around the calls that can change the tree.
+///
+/// the gate covers one mutating call, never a whole turn: two sessions in one repository
+/// stream from the model at the same time and queue behind each other's writes, not behind
+/// each other's thinking.
+pub struct GatedTools {
+    inner: ToolRegistry,
+    gate: Arc<crate::workspace::Gate>,
+    workspace: PathBuf,
+}
+
+impl GatedTools {
+    /// wraps `inner` so its writes to `workspace` hold `gate`.
+    #[must_use]
+    pub const fn new(
+        inner: ToolRegistry,
+        gate: Arc<crate::workspace::Gate>,
+        workspace: PathBuf,
+    ) -> Self {
+        Self {
+            inner,
+            gate,
+            workspace,
+        }
+    }
+
+    /// takes the gate when the call can change the tree, and runs it.
+    async fn gated(
+        &self,
+        call: &ToolCall,
+        sink: &dyn crate::agent::OutputSink,
+    ) -> Result<ToolOutcome, String> {
+        let _held = if writes(&call.name, &call.arguments) {
+            match self.gate.acquire(&self.workspace).await {
+                Ok(guard) => Some(guard),
+                // a workspace whose lock file cannot be made is one we cannot serialise in;
+                // refusing the call would be worse than two writes racing.
+                Err(err) => {
+                    tracing::warn!(%err, "running without the workspace gate");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        self.inner.execute_streaming(call.clone(), sink).await
+    }
+}
+
+/// whether a call can change the working tree.
+///
+/// a read, a search, a web fetch or a todo cannot, so each runs alongside a write in the same
+/// repository. a language server writes only when it renames, and a server's tool is code we
+/// do not own, so both count as writing unless they say otherwise.
+fn writes(name: &str, arguments: &str) -> bool {
+    match name {
+        "delete" | "edit" | "move" | "shell" | "write" => true,
+        "lsp" => serde_json::from_str::<Value>(arguments)
+            .ok()
+            .and_then(|args| {
+                args.get("action")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .is_none_or(|action| action == "rename"),
+        other => other.starts_with(crate::mcp::TOOL_PREFIX),
+    }
+}
+
+impl ToolExecutor for GatedTools {
+    fn specs(&self) -> Vec<ToolSpec> {
+        self.inner.specs()
+    }
+
+    fn execute(&self, call: ToolCall) -> BoxFuture<'_, Result<ToolOutcome, String>> {
+        Box::pin(async move { self.gated(&call, &crate::agent::NoOutput).await })
+    }
+
+    fn execute_streaming<'a>(
+        &'a self,
+        call: ToolCall,
+        sink: &'a dyn crate::agent::OutputSink,
+    ) -> BoxFuture<'a, Result<ToolOutcome, String>> {
+        Box::pin(async move { self.gated(&call, sink).await })
+    }
+}
+
 impl ToolExecutor for ToolRegistry {
     fn specs(&self) -> Vec<ToolSpec> {
         self.specs.get_or_init(|| self.build_specs()).clone()

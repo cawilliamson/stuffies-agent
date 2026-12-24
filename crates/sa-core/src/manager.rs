@@ -26,7 +26,8 @@ use rig_memory::{summary_author, CompactReason, CompactionPolicy, SummaryState, 
 use crate::agent::{Agent, EventSink, ToolExecutor, TurnRequest};
 use crate::llm::{message, Provider};
 use crate::store::{NewSession, SessionRow, Store, StoreError};
-use crate::tools::ToolRegistry;
+use crate::tools::{GatedTools, ToolRegistry};
+use crate::workspace::Gate as WorkspaceGate;
 use std::fmt::Write as _;
 
 /// the arguments of a tool call that a summary keeps tracking across compactions, so the
@@ -262,6 +263,9 @@ struct TurnRun {
 pub struct Manager {
     store: Store,
     config: Arc<ManagerConfig>,
+    /// what keeps two sessions writing one repository apart. held for a mutating tool call,
+    /// never for a turn, so model round-trips in one repository overlap.
+    gate: Arc<WorkspaceGate>,
     inner: Mutex<Inner>,
 }
 
@@ -269,9 +273,11 @@ impl Manager {
     /// a manager over the store and the configuration.
     #[must_use]
     pub fn new(store: Store, config: Arc<ManagerConfig>) -> Self {
+        let gate = Arc::new(WorkspaceGate::new(config.lock_dir.clone()));
         Self {
             store,
             config,
+            gate,
             inner: Mutex::new(Inner::default()),
         }
     }
@@ -707,15 +713,29 @@ impl Manager {
             return Err(ManagerError::Rpc(not_found(id)));
         };
         let workspace = std::path::PathBuf::from(&row.cwd);
-        // a rewind writes the working tree, so it takes the lock a turn takes: two writers to
-        // one directory is the thing that lock exists to prevent, and a rewind racing a turn
-        // would leave the tree holding neither version.
-        let _lock = crate::workspace::lock(&workspace, &self.config.lock_dir).map_err(|err| {
-            ManagerError::Rpc(RpcError::new(
-                code::WORKSPACE_UNREACHABLE,
-                format!("{}: {err}", workspace.display()),
-            ))
-        })?;
+        // a rewind writes the working tree, so it takes the gate a writing tool takes: two
+        // writers to one directory is the thing the gate exists to prevent, and a rewind
+        // racing a turn's write would leave the tree holding neither version. it is asked for
+        // and not waited on: this call answers a client, and a worker thread parked on a turn
+        // that may run for minutes is a worker thread the daemon does not get back.
+        let _lock = self
+            .gate
+            .try_acquire(&workspace)
+            .map_err(|err| {
+                ManagerError::Rpc(RpcError::new(
+                    code::WORKSPACE_UNREACHABLE,
+                    format!("{}: {err}", workspace.display()),
+                ))
+            })?
+            .ok_or_else(|| {
+                ManagerError::Rpc(RpcError::new(
+                    code::SESSION_BUSY,
+                    format!(
+                        "{} is being written by a turn; rewind when it finishes",
+                        workspace.display()
+                    ),
+                ))
+            })?;
         let files = crate::workspace::rewind(&workspace, &self.config.checkpoint_dir, checkpoint)
             .map_err(|err| {
             ManagerError::Rpc(RpcError::new(code::INVALID_PARAMS, err.to_string()))
@@ -989,18 +1009,20 @@ impl Manager {
         } = run;
         let budget = std::time::Duration::from_secs(self.config.aux_budget_secs.max(1));
 
-        // the workspace lock serialises sessions that share a repository.
+        // the workspace is taken per writing tool call, not for the turn: what the gate
+        // protects is the working tree, and a model round-trip does not touch it.
         let workspace = PathBuf::from(&row.cwd);
-        let _lock = match crate::workspace::lock(&workspace, &self.config.lock_dir) {
-            Ok(guard) => Some(guard),
-            Err(err) => {
-                tracing::warn!(%err, "running without the workspace lock");
-                None
-            }
-        };
 
-        // an unattended turn never starts without a checkpoint.
+        // an unattended turn never starts without a checkpoint. taken under the gate, so the
+        // snapshot is of a tree no other session is halfway through writing.
         if detach {
+            let _held = match self.gate.acquire(&workspace).await {
+                Ok(guard) => Some(guard),
+                Err(err) => {
+                    tracing::warn!(%err, "checkpointing without the workspace gate");
+                    None
+                }
+            };
             let seq = self.store.last_seq(&session_id).unwrap_or(0);
             match crate::workspace::checkpoint(
                 &workspace,
@@ -1039,10 +1061,14 @@ impl Manager {
             session_id: session_id.clone(),
             cancel: Arc::clone(&cancel),
         });
-        let tools: Arc<dyn ToolExecutor> = Arc::new(ToolRegistry::with_hubs(
-            PathBuf::from(&row.cwd),
-            Arc::clone(&self.config.mcp),
-            Arc::clone(&self.config.lsp),
+        let tools: Arc<dyn ToolExecutor> = Arc::new(GatedTools::new(
+            ToolRegistry::with_hubs(
+                PathBuf::from(&row.cwd),
+                Arc::clone(&self.config.mcp),
+                Arc::clone(&self.config.lsp),
+            ),
+            Arc::clone(&self.gate),
+            workspace.clone(),
         ));
 
         // compaction is checked before the turn, and only ever appends.

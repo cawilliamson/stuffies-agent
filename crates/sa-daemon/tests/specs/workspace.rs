@@ -572,15 +572,16 @@ async fn the_operator_can_see_what_the_model_was_given() {
     crate::workspace::the_context_is_recorded(&mut world);
 }
 
-/// Two sessions in one repository serialise
+/// Two sessions in one repository serialise their writes
 ///
 /// Requirement: Workspace lock
-/// The daemon SHALL hold an exclusive lock for the duration of any turn that can write. The lock
-/// SHALL be keyed on the repository's git common directory, so every worktree of one repository
-/// shares it, and on the workspace path when the directory is not a repository. The lock file SHALL
-/// live under `$XDG_RUNTIME_DIR/stuffies-agent/locks`.
+/// The daemon SHALL hold an exclusive lock for the duration of any tool call that can change the
+/// workspace, and SHALL NOT hold it across a model round-trip, so sessions in one repository
+/// stream at the same time. The lock SHALL be keyed on the repository's git common directory, so
+/// every worktree of one repository shares it, and on the workspace path when the directory is not
+/// a repository. The lock file SHALL live under `$XDG_RUNTIME_DIR/stuffies-agent/locks`.
 #[tokio::test(flavor = "multi_thread")]
-async fn two_sessions_in_one_repository_serialise() {
+async fn two_sessions_in_one_repository_serialise_their_writes() {
     let mut world = crate::world::Spec::default();
     crate::workspace::a_locked_repository(&mut world);
     crate::workspace::the_lock_is_respected(&mut world);
@@ -589,10 +590,11 @@ async fn two_sessions_in_one_repository_serialise() {
 /// Worktrees share the lock
 ///
 /// Requirement: Workspace lock
-/// The daemon SHALL hold an exclusive lock for the duration of any turn that can write. The lock
-/// SHALL be keyed on the repository's git common directory, so every worktree of one repository
-/// shares it, and on the workspace path when the directory is not a repository. The lock file SHALL
-/// live under `$XDG_RUNTIME_DIR/stuffies-agent/locks`.
+/// The daemon SHALL hold an exclusive lock for the duration of any tool call that can change the
+/// workspace, and SHALL NOT hold it across a model round-trip, so sessions in one repository
+/// stream at the same time. The lock SHALL be keyed on the repository's git common directory, so
+/// every worktree of one repository shares it, and on the workspace path when the directory is not
+/// a repository. The lock file SHALL live under `$XDG_RUNTIME_DIR/stuffies-agent/locks`.
 #[tokio::test(flavor = "multi_thread")]
 async fn worktrees_share_the_lock() {
     let mut world = crate::world::Spec::default();

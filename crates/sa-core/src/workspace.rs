@@ -19,9 +19,11 @@
 //! retention: ten per session, pruned automatically, and anything older than seven days
 //! deleted with its objects. a checkpoint nothing will restore is a leak.
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use gix_hash::{Kind as HashKind, ObjectId};
 use gix_object::tree::{Entry, EntryKind, EntryMode};
@@ -423,13 +425,83 @@ pub enum WorkspaceError {
     AmbiguousCheckpoint(String),
 }
 
-/// an exclusive lock on a repository's git common directory.
+/// an exclusive lock on a repository's git common directory, held against other processes.
 ///
-/// ponytail: blocking flock on the calling thread. a contended lock means another session in
-/// the same repository is mid-turn, which is rare and short; move to an async lock if that
-/// ever queues.
+/// waiting for it blocks the calling thread, so callers in a task take it through [`Gate`],
+/// which queues in-process without a thread and only reaches the flock once it is next in line.
 pub struct WorkspaceLock {
     _lock: nix::fcntl::Flock<File>,
+}
+
+/// the gate that keeps two writers out of one working tree, across tasks and across processes.
+///
+/// the flock underneath is what makes it hold between daemons; the async mutex in front of it
+/// is what makes waiting free — a turn parked behind another turn's write costs no thread, and
+/// the gate is held for one mutating tool call rather than for a whole turn, so two sessions in
+/// one repository stream from the model at the same time.
+pub struct Gate {
+    lock_dir: PathBuf,
+    /// one mutex per workspace identity, so waiters queue without holding a thread.
+    queues: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+/// the workspace, held: released on drop.
+pub struct GateGuard {
+    _file: WorkspaceLock,
+    _held: tokio::sync::OwnedMutexGuard<()>,
+}
+
+impl Gate {
+    /// a gate whose lock files live in `lock_dir`.
+    #[must_use]
+    pub fn new(lock_dir: PathBuf) -> Self {
+        Self {
+            lock_dir,
+            queues: std::sync::Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// the queue for one workspace, made on first use.
+    fn queue(&self, name: &str) -> Arc<tokio::sync::Mutex<()>> {
+        Arc::clone(
+            self.queues
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .entry(name.to_owned())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
+    }
+
+    /// waits for the workspace and takes it.
+    pub async fn acquire(&self, workspace: &Path) -> Result<GateGuard, WorkspaceError> {
+        let name = identity(workspace);
+        let held = self.queue(&name).lock_owned().await;
+        let lock_dir = self.lock_dir.clone();
+        // the flock blocks, so it waits on a thread of its own rather than on one of ours. one
+        // thread per contended repository, not per waiting turn: the queue above has already
+        // taken the rest.
+        let file = tokio::task::spawn_blocking(move || lock_identity(&name, &lock_dir))
+            .await
+            .map_err(|err| WorkspaceError::Io(std::io::Error::other(err.to_string())))??;
+        Ok(GateGuard {
+            _file: file,
+            _held: held,
+        })
+    }
+
+    /// takes the workspace only if it is free, for a caller that cannot wait.
+    pub fn try_acquire(&self, workspace: &Path) -> Result<Option<GateGuard>, WorkspaceError> {
+        let name = identity(workspace);
+        let Ok(held) = self.queue(&name).try_lock_owned() else {
+            return Ok(None);
+        };
+        Ok(
+            try_lock_identity(&name, &self.lock_dir)?.map(|file| GateGuard {
+                _file: file,
+                _held: held,
+            }),
+        )
+    }
 }
 
 use std::io::Error;
@@ -513,17 +585,37 @@ fn identity(workspace: &Path) -> String {
 
 /// takes the workspace lock, creating the lock directory if needed.
 pub fn lock(workspace: &Path, lock_dir: &Path) -> Result<WorkspaceLock, WorkspaceError> {
+    lock_identity(&identity(workspace), lock_dir)
+}
+
+/// the same, keyed on an identity that is already known.
+fn lock_identity(name: &str, lock_dir: &Path) -> Result<WorkspaceLock, WorkspaceError> {
     use nix::fcntl::{Flock, FlockArg};
 
-    // a repository is locked by its common git directory, so every worktree of it shares the
-    // lock. anywhere else is locked by its own path: two sessions in one directory must not
-    // write over each other just because that directory is not a repository.
-    std::fs::create_dir_all(lock_dir)?;
-
-    let file = File::create(lock_dir.join(format!("{}.lock", identity(workspace))))?;
+    let file = lock_file(name, lock_dir)?;
     let lock = Flock::lock(file, FlockArg::LockExclusive)
         .map_err(|(_, err)| WorkspaceError::Io(std::io::Error::from_raw_os_error(err as i32)))?;
     Ok(WorkspaceLock { _lock: lock })
+}
+
+/// the same again, but only if the workspace is free.
+fn try_lock_identity(name: &str, lock_dir: &Path) -> Result<Option<WorkspaceLock>, WorkspaceError> {
+    use nix::fcntl::{Flock, FlockArg};
+
+    let file = lock_file(name, lock_dir)?;
+    match Flock::lock(file, FlockArg::LockExclusiveNonblock) {
+        Ok(lock) => Ok(Some(WorkspaceLock { _lock: lock })),
+        Err((_, nix::errno::Errno::EWOULDBLOCK)) => Ok(None),
+        Err((_, err)) => Err(WorkspaceError::Io(std::io::Error::from_raw_os_error(
+            err as i32,
+        ))),
+    }
+}
+
+/// the lock file for one workspace, created if it is not there yet.
+fn lock_file(name: &str, lock_dir: &Path) -> Result<File, WorkspaceError> {
+    std::fs::create_dir_all(lock_dir)?;
+    Ok(File::create(lock_dir.join(format!("{name}.lock")))?)
 }
 
 /// a checkpoint commit built against a temporary index, so neither the worktree nor the real
