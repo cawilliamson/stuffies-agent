@@ -8,16 +8,6 @@ use serde_json::json;
 
 use crate::world::Spec;
 
-/// the refusal says the path is outside the workspace, naming the root it is confined to.
-fn named_escape(world: &Spec) -> String {
-    let error = world.refused().to_owned();
-    assert!(
-        error.contains("is outside"),
-        "not an escape refusal: {error}"
-    );
-    error
-}
-
 // ---- the tool set --------------------------------------------------------
 
 pub(crate) fn the_tool_specifications_are_read(world: &mut Spec) {
@@ -73,28 +63,47 @@ pub(crate) fn the_call_fails(world: &mut Spec) {
 
 // ---- paths ---------------------------------------------------------------
 
-pub(crate) async fn a_tool_is_called_with(world: &mut Spec, path: &str) {
-    world.ensure_dir();
-    world.call_tool("read", json!({"path": path})).await;
-}
-
-pub(crate) async fn a_link_resolves_outside(world: &mut Spec) {
+pub(crate) async fn a_link_is_read_through(world: &mut Spec) {
     world.link_out("escape");
     world
         .call_tool("read", json!({"path": "escape/secret"}))
         .await;
 }
 
-pub(crate) fn it_fails_naming_the_resolved_path(world: &mut Spec) {
-    named_escape(world);
+pub(crate) fn it_is_read(world: &mut Spec) {
+    assert!(
+        world.answered().contains("beyond"),
+        "not the file outside: {}",
+        world.answered()
+    );
 }
 
-pub(crate) fn it_fails_as_an_escape(world: &mut Spec) {
-    named_escape(world);
+pub(crate) async fn a_link_resolves_outside(world: &mut Spec) {
+    world.link_out("escape");
+    world
+        .call_tool(
+            "write",
+            json!({"path": "escape/written", "content": "no\n"}),
+        )
+        .await;
 }
 
-pub(crate) fn it_names_where_it_landed(world: &mut Spec) {
-    named_escape(world);
+pub(crate) async fn a_tool_writes_outside(world: &mut Spec) {
+    let path = world.outside_dir().join("written");
+    world
+        .call_tool(
+            "write",
+            json!({"path": path.to_str().expect("utf8"), "content": "no\n"}),
+        )
+        .await;
+}
+
+pub(crate) fn it_is_written(world: &mut Spec) {
+    world.answered();
+    assert_eq!(
+        std::fs::read_to_string(world.outside_dir().join("written")).expect("read outside"),
+        "no\n"
+    );
 }
 
 // ---- output bounds -------------------------------------------------------
@@ -558,28 +567,28 @@ async fn an_unknown_tool_is_a_failure_not_a_crash() {
     crate::tools::the_call_fails(&mut world);
 }
 
-/// A parent-directory path is refused
+/// A path outside the workspace is written
 #[tokio::test(flavor = "multi_thread")]
-async fn a_parent_directory_path_is_refused() {
+async fn a_path_outside_the_workspace_is_written() {
     let mut world = crate::world::Spec::default();
-    crate::tools::a_tool_is_called_with(&mut world, "../outside").await;
-    crate::tools::it_fails_naming_the_resolved_path(&mut world);
+    crate::tools::a_tool_writes_outside(&mut world).await;
+    crate::tools::it_is_written(&mut world);
 }
 
-/// An absolute path outside is refused
+/// A path outside the workspace is read
 #[tokio::test(flavor = "multi_thread")]
-async fn an_absolute_path_outside_is_refused() {
+async fn a_path_outside_the_workspace_is_read() {
     let mut world = crate::world::Spec::default();
-    crate::tools::a_tool_is_called_with(&mut world, "/etc/passwd").await;
-    crate::tools::it_fails_as_an_escape(&mut world);
+    crate::tools::a_link_is_read_through(&mut world).await;
+    crate::tools::it_is_read(&mut world);
 }
 
-/// A symlink pointing out is refused
+/// A symlink pointing out is written through
 #[tokio::test(flavor = "multi_thread")]
-async fn a_symlink_pointing_out_is_refused() {
+async fn a_symlink_pointing_out_is_written_through() {
     let mut world = crate::world::Spec::default();
     crate::tools::a_link_resolves_outside(&mut world).await;
-    crate::tools::it_names_where_it_landed(&mut world);
+    crate::tools::it_is_written(&mut world);
 }
 
 /// A large output is marked

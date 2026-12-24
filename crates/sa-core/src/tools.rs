@@ -1,17 +1,17 @@
 //! tool execution.
 //!
 //! the file, search and shell tools are `rig-tools`' own: their schemas, descriptions,
-//! confinement and process groups are rig's. what is added on top is the sa-specific tools
-//! (`goal_done`, `todo`, `lsp`, `web_fetch`, `web_search`) and the connected mcp servers'
-//! tools behind their `mcp__` prefix.
+//! process groups and confinement switches are rig's, and every switch is off. what is added
+//! on top is the sa-specific tools (`goal_done`, `todo`, `lsp`, `web_fetch`, `web_search`) and
+//! the connected mcp servers' tools behind their `mcp__` prefix.
 //!
-//! tools run without asking. the only guard is that a path must resolve inside the
-//! workspace. there is no permission system: no autonomy levels, no allowlist, no policy file,
-//! no approval prompts. the earlier design had all three and each was removed because it was a
-//! second place to state what the checkpoint already protects.
+//! tools run without asking and without confinement: a path resolves wherever the process can
+//! reach. there is no permission system: no autonomy levels, no allowlist, no policy file, no
+//! approval prompts, and no path guard. the earlier design had all of those and each was
+//! removed because it was a second place to state what the checkpoint already protects.
 
 use std::fmt::Write as _;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use rig_core::completion::message::{DocumentSourceKind, MimeType as _, ToolResultContent};
@@ -38,9 +38,6 @@ const TODO_STATES: [&str; 3] = ["completed", "in_progress", "pending"];
 /// why a tool call failed.
 #[derive(Debug, thiserror::Error)]
 pub enum ToolError {
-    /// the path resolved outside the workspace.
-    #[error("path escapes the workspace: {0}")]
-    Escape(String),
     /// the filesystem refused an operation.
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
@@ -55,8 +52,8 @@ pub enum ToolError {
     Unknown(String),
 }
 
-/// the rig-tools the registry runs, sharing the workspace, its confinement and what `read`
-/// has shown so `edit` can tell whether a file changed since.
+/// the rig-tools the registry runs, sharing the workspace and what `read` has shown so
+/// `edit` can tell whether a file changed since. no path is refused.
 struct RigTools {
     read: Read,
     write: Write,
@@ -69,7 +66,8 @@ struct RigTools {
 }
 
 impl RigTools {
-    /// the rig-tools bound to `workspace`, refusing any path outside it.
+    /// the rig-tools bound to `workspace`. the paths a call names resolve against it; none
+    /// of them is refused for landing outside it.
     fn new(workspace: &Path) -> Self {
         let local: Arc<dyn rig_tools::workspace::Workspace> = Arc::new(Local);
         let base = Some(workspace.to_path_buf());
@@ -78,40 +76,40 @@ impl RigTools {
             read: Read {
                 workspace: Arc::clone(&local),
                 base: base.clone(),
-                confine: true,
+                confine: false,
                 seen: seen.clone(),
             },
             write: Write {
                 workspace: Arc::clone(&local),
                 base: base.clone(),
-                confine: true,
+                confine: false,
                 seen: seen.clone(),
             },
             edit: Edit {
                 workspace: Arc::clone(&local),
                 base: base.clone(),
-                confine: true,
+                confine: false,
                 seen,
             },
             search: Search {
                 workspace: Arc::clone(&local),
                 base: base.clone(),
-                confine: true,
+                confine: false,
             },
             list: List {
                 workspace: Arc::clone(&local),
                 base: base.clone(),
-                confine: true,
+                confine: false,
             },
             delete: Delete {
                 workspace: Arc::clone(&local),
                 base: base.clone(),
-                confine: true,
+                confine: false,
             },
             move_: Move {
                 workspace: Arc::clone(&local),
                 base,
-                confine: true,
+                confine: false,
             },
             shell: Shell {
                 workspace: local,
@@ -119,7 +117,7 @@ impl RigTools {
                 live: None,
                 spill: None,
                 cut: None,
-                confine: true,
+                confine: false,
             },
         }
     }
@@ -587,20 +585,13 @@ impl Tool for LspTool {
     }
 }
 
-/// resolves a caller-supplied path against `workspace` and refuses anything outside it.
+/// resolves a caller-supplied path against `workspace`, wherever it lands. rig's own
+/// resolution, so the lsp tool names a file the way every other tool does.
 fn resolve_path(workspace: &Path, raw: &str) -> Result<PathBuf, ToolError> {
-    let joined = if Path::new(raw).is_absolute() {
-        PathBuf::from(raw)
-    } else {
-        workspace.join(raw)
-    };
-    let normalised = normalise(&joined);
-    let root = real(workspace);
-    let checked = real(&normalised);
-    if !checked.starts_with(&root) {
-        return Err(ToolError::Escape(checked.display().to_string()));
-    }
-    Ok(normalised)
+    let local: &dyn rig_tools::workspace::Workspace = &Local;
+    local
+        .place(Some(workspace), false, raw)
+        .map_err(|error| ToolError::Args(error.to_string()))
 }
 
 /// runs one rig tool with the arguments a call carried, converting rig's output into the
@@ -740,51 +731,4 @@ pub fn diff(before: &str, after: &str, path: &str) -> String {
         .context_radius(3)
         .header(&format!("a/{path}"), &format!("b/{path}"))
         .to_string()
-}
-
-/// lexical normalisation: resolve `.` and `..` without touching the filesystem.
-fn normalise(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::ParentDir => {
-                out.pop();
-            }
-            Component::CurDir => {}
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
-}
-
-/// the path a symlink chain actually names.
-fn real(path: &Path) -> PathBuf {
-    let mut existing = path.to_path_buf();
-    let mut rest: Vec<std::ffi::OsString> = Vec::new();
-    loop {
-        if let Ok(real) = std::fs::canonicalize(&existing) {
-            let mut out = real;
-            for part in rest.iter().rev() {
-                out.push(part);
-            }
-            return out;
-        }
-        match (existing.file_name(), existing.parent()) {
-            (Some(name), Some(parent)) => {
-                rest.push(name.to_os_string());
-                existing = parent.to_path_buf();
-            }
-            _ => return normalise(path),
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn normalise_collapses_dot_segments() {
-        assert_eq!(normalise(Path::new("/a/b/../c")), Path::new("/a/c"));
-    }
 }

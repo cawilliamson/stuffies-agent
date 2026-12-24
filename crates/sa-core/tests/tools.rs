@@ -194,13 +194,32 @@ async fn shell_reports_a_non_zero_exit_as_a_result_not_a_failure() {
 }
 
 #[tokio::test]
-async fn a_path_escaping_the_workspace_is_refused() {
+async fn read_reaches_a_path_outside_the_workspace() {
     let dir = workspace();
+    let outside = tempfile::tempdir().expect("tempdir");
+    let path = outside.path().join("elsewhere.txt");
+    std::fs::write(&path, "beyond\n").expect("write");
     let reg = registry(dir.path());
-    let err = run(&reg, "read", json!({"path": "../outside.txt"}))
+    let out = run(&reg, "read", json!({"path": path.to_str().expect("utf8")}))
         .await
-        .expect_err("escape must be refused");
-    assert!(err.contains("is outside"), "{err}");
+        .expect("read");
+    assert!(out.contains("beyond"), "{out}");
+}
+
+#[tokio::test]
+async fn write_reaches_a_path_outside_the_workspace() {
+    let dir = workspace();
+    let outside = tempfile::tempdir().expect("tempdir");
+    let path = outside.path().join("elsewhere.txt");
+    let reg = registry(dir.path());
+    run(
+        &reg,
+        "write",
+        json!({"path": path.to_str().expect("utf8"), "content": "beyond\n"}),
+    )
+    .await
+    .expect("write");
+    assert_eq!(std::fs::read_to_string(&path).expect("read"), "beyond\n");
 }
 
 #[tokio::test]

@@ -22,7 +22,7 @@ use serde_json::{json, Value};
 pub struct Spec {
     /// the directory the scenario works in, which is also the workspace a tool sees.
     pub dir: Option<tempfile::TempDir>,
-    /// a directory outside the workspace, for the escape scenarios.
+    /// a directory outside the workspace, for the scenarios that reach past it.
     pub outside: Option<tempfile::TempDir>,
     /// where the daemon keeps what is its own: the database and the checkpoints. never the
     /// workspace, which is the whole point of the scenario that checks it.
@@ -94,13 +94,20 @@ impl Spec {
         self.root().join(path).exists()
     }
 
+    /// a directory outside the workspace, made on first use.
+    pub fn outside_dir(&mut self) -> PathBuf {
+        if self.outside.is_none() {
+            self.outside = Some(tempfile::tempdir().expect("outside"));
+        }
+        self.outside.as_ref().expect("outside").path().to_path_buf()
+    }
+
     /// a directory outside the workspace holding one file, and a link to it from inside.
     pub fn link_out(&mut self, name: &str) {
         let root = self.ensure_dir();
-        let outside = tempfile::tempdir().expect("tempdir");
-        std::fs::write(outside.path().join("secret"), "s").expect("write");
-        std::os::unix::fs::symlink(outside.path(), root.join(name)).expect("symlink");
-        self.outside = Some(outside);
+        let outside = self.outside_dir();
+        std::fs::write(outside.join("secret"), "beyond\n").expect("write");
+        std::os::unix::fs::symlink(&outside, root.join(name)).expect("symlink");
     }
 
     /// a registry over the workspace. rebuilt each time, because it holds only the path.
