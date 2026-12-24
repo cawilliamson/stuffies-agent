@@ -551,8 +551,20 @@ pub fn queue_panel(frame: &mut Frame<'_>, area: Rect, app: &App) {
     }
 }
 
-/// a compact context meter: filled cells and a percentage, coloured by pressure.
-fn context_meter(used: u64, limit: u64) -> (String, Color) {
+/// the background the meter and the segments beside it sit on.
+const TRACK: Color = Color::Rgb(0x2a, 0x2a, 0x2a);
+
+/// one plain status segment: its text in `fg` on `bg`, with the bg kept for the separator
+/// that follows it.
+fn segment(text: String, fg: Color, bg: Color) -> (Vec<Span<'static>>, Color) {
+    (vec![Span::styled(text, Style::default().fg(fg).bg(bg))], bg)
+}
+
+/// a compact context meter: the used share filled in the pressure ink, the rest a dim
+/// track, then the share as a percentage. the two halves are drawn in different colours,
+/// because an empty cell in the same green as a filled one showed no edge at all: the bar
+/// read as one grey-green wash with the division somewhere inside it.
+fn context_meter(used: u64, limit: u64) -> Vec<Span<'static>> {
     const CELLS: usize = 10;
     // partial cells, an eighth at a time: on a million-token window a whole cell is a
     // hundred thousand tokens, so a whole-cell bar sits empty for most of a session.
@@ -561,7 +573,10 @@ fn context_meter(used: u64, limit: u64) -> (String, Color) {
     ];
     // no advertised window: show what was measured and invent no percentage.
     if limit == 0 {
-        return (format!(" {} tokens", compact(used)), app::DIM);
+        return vec![Span::styled(
+            format!(" {} tokens ", compact(used)),
+            Style::default().fg(app::DIM).bg(TRACK),
+        )];
     }
     let pct = used
         .saturating_mul(100)
@@ -576,11 +591,6 @@ fn context_meter(used: u64, limit: u64) -> (String, Color) {
     let full = units / 8;
     let rem = units % 8;
     let partial = rem > 0 && full < CELLS;
-    let mut meter = "\u{2588}".repeat(full);
-    if partial {
-        meter.push(EIGHTHS[rem - 1]);
-    }
-    meter.push_str(&"\u{2591}".repeat(CELLS - full - usize::from(partial)));
     let ink = if pct >= 85 {
         app::BAD
     } else if pct >= 60 {
@@ -588,6 +598,10 @@ fn context_meter(used: u64, limit: u64) -> (String, Color) {
     } else {
         app::OK
     };
+    let mut filled = "\u{2588}".repeat(full);
+    if partial {
+        filled.push(EIGHTHS[rem - 1]);
+    }
     // one space between the bar and the figure, no padding. below one percent the share is
     // shown to a tenth, because a real conversation on a million-token window sits at a
     // whole zero for a long time and a figure that never moves reads as broken.
@@ -596,7 +610,14 @@ fn context_meter(used: u64, limit: u64) -> (String, Color) {
     } else {
         format!("{:.1}%", used as f64 * 100.0 / limit as f64)
     };
-    (format!("{meter} {share}"), ink)
+    vec![
+        Span::styled(format!(" {filled}"), Style::default().fg(ink).bg(TRACK)),
+        Span::styled(
+            "\u{2591}".repeat(CELLS - full - usize::from(partial)),
+            Style::default().fg(app::DIM).bg(TRACK),
+        ),
+        Span::styled(format!(" {share} "), Style::default().fg(ink).bg(TRACK)),
+    ]
 }
 
 /// a path as the status bar shows it: home-relative, and cut from the left so the leaf
@@ -627,13 +648,15 @@ pub fn short_path(path: &str) -> String {
 pub fn status_bar(app: &App, width: u16) -> Line<'static> {
     const SEP: &str = "\u{e0b0}";
     let tab = app.tab();
-    let mut segments: Vec<(String, Color, Color)> = vec![(
+    // each segment is its own styled spans plus the colour the separator before the next
+    // one leaves in. most segments are one span; the meter is three.
+    let mut segments: Vec<(Vec<Span<'static>>, Color)> = vec![segment(
         format!(" {} ", short_path(&tab.cwd)),
         Color::Rgb(0xd8, 0xd8, 0xd8),
-        Color::Rgb(0x2a, 0x2a, 0x2a),
+        TRACK,
     )];
     if let Some(branch) = &tab.branch {
-        segments.push((
+        segments.push(segment(
             format!(" \u{e725} {branch} "),
             Color::Rgb(0xd8, 0xd8, 0xf0),
             Color::Rgb(0x3b, 0x3b, 0x5c),
@@ -645,13 +668,13 @@ pub fn status_bar(app: &App, width: u16) -> Line<'static> {
         } else {
             format!("{}:{}", tab.status.model, tab.status.effort)
         };
-        segments.push((
+        segments.push(segment(
             format!(" \u{f2db} {label} "),
             Color::Rgb(0xe0, 0xe8, 0xff),
             Color::Rgb(0x2f, 0x45, 0x66),
         ));
     }
-    segments.push((
+    segments.push(segment(
         format!(" \u{f0e4} {:.1} t/s ", tab.tok_per_sec),
         if tab.flash_highlight {
             Color::Rgb(0xff, 0xff, 0xff)
@@ -665,10 +688,12 @@ pub fn status_bar(app: &App, width: u16) -> Line<'static> {
         },
     ));
     // context pressure, not raw throughput: how much of the window is in use.
-    let (meter, ink) = context_meter(tab.status.context_tokens, app.context_limit(tab));
-    segments.push((format!(" {meter} "), ink, Color::Rgb(0x2a, 0x2a, 0x2a)));
+    segments.push((
+        context_meter(tab.status.context_tokens, app.context_limit(tab)),
+        TRACK,
+    ));
     if !tab.queued.is_empty() {
-        segments.push((
+        segments.push(segment(
             format!(" \u{f0c9} {} queued ", tab.queued.len()),
             Color::Rgb(0x2a, 0x2a, 0x1a),
             Color::Rgb(0x8a, 0x7a, 0x3a),
@@ -676,9 +701,9 @@ pub fn status_bar(app: &App, width: u16) -> Line<'static> {
     }
 
     let mut spans: Vec<Span<'static>> = Vec::new();
-    for (index, (text, fg, bg)) in segments.iter().enumerate() {
-        spans.push(Span::styled(text.clone(), Style::default().fg(*fg).bg(*bg)));
-        let next = segments.get(index + 1).map_or(Color::Reset, |s| s.2);
+    for (index, (content, bg)) in segments.iter().enumerate() {
+        spans.extend(content.iter().cloned());
+        let next = segments.get(index + 1).map_or(Color::Reset, |s| s.1);
         spans.push(Span::styled(SEP, Style::default().fg(*bg).bg(next)));
     }
     let used = Line::from(spans.clone()).width();

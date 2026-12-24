@@ -1,5 +1,6 @@
 //! the user-facing commands: run, attach, sessions.
 
+use std::cell::Cell;
 use std::io::{BufRead, IsTerminal, Write};
 
 use sa_client::Client;
@@ -64,6 +65,12 @@ fn cwd() -> Result<String> {
 #[derive(Default)]
 struct Renderer {
     show_reasoning: bool,
+    /// whether a running tool has printed output live, so the finished result is not
+    /// printed a second time on top of it.
+    streamed: Cell<bool>,
+    /// whether the streamed output stopped mid-line, so the next chunk is not indented
+    /// back out to the margin.
+    mid_line: Cell<bool>,
 }
 
 impl Renderer {
@@ -83,8 +90,13 @@ impl Renderer {
                     }
                 }
             }
-            "tool.requested" => Self::tool_requested(payload),
-            "tool.completed" => Self::tool_completed(payload),
+            "tool.requested" => {
+                self.streamed.set(false);
+                self.mid_line.set(false);
+                Self::tool_requested(payload);
+            }
+            "tool.delta" => self.tool_delta(payload),
+            "tool.completed" => self.tool_completed(payload),
             "tool.failed" => {
                 let error = payload
                     .get("error")
@@ -152,10 +164,36 @@ impl Renderer {
         );
     }
 
-    fn tool_completed(payload: &Value) {
+    /// a running command's output, as it arrives, indented like the finished result.
+    fn tool_delta(&self, payload: &Value) {
+        let Some(text) = payload.get("text").and_then(Value::as_str) else {
+            return;
+        };
+        if text.is_empty() {
+            return;
+        }
+        self.streamed.set(true);
+        for line in text.split_inclusive('\n') {
+            if !self.mid_line.replace(!line.ends_with('\n')) {
+                print!("    ");
+            }
+            print!("{line}");
+        }
+        let _ = std::io::stdout().flush();
+    }
+
+    fn tool_completed(&self, payload: &Value) {
         let output = payload.get("output").and_then(Value::as_str).unwrap_or("");
-        for line in preview(output) {
-            println!("    {line}");
+        // output already printed as it arrived is not printed again: the preview would be
+        // the head of what the operator has just watched scroll past.
+        if self.streamed.replace(false) {
+            if self.mid_line.replace(false) {
+                println!();
+            }
+        } else {
+            for line in preview(output) {
+                println!("    {line}");
+            }
         }
         if payload.get("truncated").and_then(Value::as_bool) == Some(true) {
             println!("    \x1b[2m[truncated by the daemon]\x1b[0m");
@@ -251,7 +289,7 @@ fn render_history(renderer: &Renderer, events: &[Value]) {
     for event in events {
         let kind = event["kind"].as_str().unwrap_or_default();
         // history is replayed as a flat transcript, not a live stream.
-        if kind == "llm.delta" {
+        if kind == "llm.delta" || kind == "tool.delta" {
             continue;
         }
         renderer.event(kind, &event["payload"]);
@@ -1006,6 +1044,7 @@ mod tests {
             "llm.reasoning",
             "not.a.kind",
             "tool.completed",
+            "tool.delta",
             "tool.failed",
             "tool.requested",
             "turn.completed",
@@ -1024,6 +1063,25 @@ mod tests {
                 }),
             );
         }
+    }
+
+    #[test]
+    fn a_streamed_result_is_not_printed_again_when_it_finishes() {
+        let renderer = Renderer::default();
+        renderer.event("tool.requested", &json!({"tool": "shell"}));
+        renderer.event("tool.delta", &json!({"text": "building\n"}));
+        assert!(renderer.streamed.get(), "the chunk is live, not held back");
+
+        renderer.event("tool.completed", &json!({"output": "building\n"}));
+        assert!(
+            !renderer.streamed.get(),
+            "the finished result is not printed over what already scrolled past"
+        );
+
+        // a tool that says nothing until it ends still prints its preview.
+        renderer.event("tool.requested", &json!({"tool": "read"}));
+        renderer.event("tool.completed", &json!({"output": "body"}));
+        assert!(!renderer.streamed.get());
     }
 
     #[test]

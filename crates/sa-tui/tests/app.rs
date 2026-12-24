@@ -1467,6 +1467,45 @@ fn rebuilding_a_large_transcript_stays_within_a_frame() {
 }
 
 #[test]
+fn the_meter_draws_the_used_share_in_green_and_the_rest_in_grey() {
+    let mut app = App::new("session-abcdef", "big-model");
+    app.served.insert(
+        "big-model".to_owned(),
+        ServedModel {
+            context_limit: Some(1_048_576),
+            effort_levels: Vec::new(),
+        },
+    );
+    app.tab_mut().status.context_tokens = 350_000;
+
+    let backend = TestBackend::new(160, 24);
+    let mut terminal = Terminal::new(backend).expect("terminal");
+    sa_tui::draw(&mut terminal, &mut app).expect("draw");
+    let cells = terminal.backend().buffer().content();
+
+    // the filled part is the pressure colour, the track is the dim grey: an empty cell
+    // drawn in the same green as a filled one left the divider nowhere.
+    assert!(
+        cells
+            .iter()
+            .any(|c| c.symbol() == "\u{2588}" && c.fg == sa_tui::app::OK),
+        "the used share is green"
+    );
+    assert!(
+        cells
+            .iter()
+            .any(|c| c.symbol() == "\u{2591}" && c.fg == sa_tui::app::DIM),
+        "the track is grey"
+    );
+    assert!(
+        !cells
+            .iter()
+            .any(|c| c.symbol() == "\u{2591}" && c.fg == sa_tui::app::OK),
+        "no track cell may be drawn in the filled colour"
+    );
+}
+
+#[test]
 fn the_status_bar_shows_context_pressure() {
     let mut app = App::new("session-abcdef", "m");
     app.tab_mut().status.context_tokens = 64_000;
