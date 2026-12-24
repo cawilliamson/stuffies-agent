@@ -618,7 +618,7 @@ async fn an_argument_of_the_wrong_type_says_which_and_what() {
     let err = run(&reg, "read", json!({"path": 7}))
         .await
         .expect_err("a number is not a path");
-    assert!(err.contains("`path` must be string"), "{err}");
+    assert!(err.contains("path: expected a string"), "{err}");
 }
 
 // ---- search and read take the scope they are given ----

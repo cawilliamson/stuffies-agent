@@ -3,9 +3,10 @@
 
 use std::sync::{Arc, Mutex};
 
-use sa_core::llm::{ChatRequest, Delta, ModelsFuture, Provider, StreamFuture};
+use sa_core::llm::Provider;
 use sa_core::manager::{Manager, ManagerConfig, NewTurn};
 use sa_core::store::Store;
+use sa_core::test_model::{done, model_from_receiver};
 use sa_proto::session::kinds;
 use tokio::sync::{mpsc, Notify};
 
@@ -16,7 +17,6 @@ struct GatedProvider {
     entered: Arc<Notify>,
     /// fired by the test to let the current stream finish.
     release: Arc<Notify>,
-    seen: Mutex<Vec<ChatRequest>>,
 }
 
 impl GatedProvider {
@@ -24,38 +24,24 @@ impl GatedProvider {
         Self {
             entered: Arc::new(Notify::new()),
             release: Arc::new(Notify::new()),
-            seen: Mutex::new(Vec::new()),
         }
     }
 }
 
 impl Provider for GatedProvider {
-    fn list_models(&self) -> ModelsFuture<'_> {
-        Box::pin(async { Ok(Vec::new()) })
-    }
-
-    fn stream(&self, request: ChatRequest) -> StreamFuture<'_> {
-        if let Ok(mut seen) = self.seen.lock() {
-            seen.push(request);
-        }
+    fn model(
+        &self,
+        model: &str,
+    ) -> sa_core::rig_core::DynModel<sa_core::rig_core::operation::Completion> {
         let entered = Arc::clone(&self.entered);
         let release = Arc::clone(&self.release);
-        Box::pin(async move {
-            let (tx, rx) = mpsc::channel(8);
-            tokio::spawn(async move {
-                entered.notify_one();
-                release.notified().await;
-                let _ = tx
-                    .send(Delta::Done {
-                        stop_reason: "stop".to_owned(),
-                        prompt_tokens: 1,
-                        completion_tokens: 1,
-                        cached_tokens: 0,
-                    })
-                    .await;
-            });
-            Ok(rx)
-        })
+        let (tx, rx) = mpsc::channel(8);
+        tokio::spawn(async move {
+            entered.notify_one();
+            release.notified().await;
+            let _ = tx.send(done("stop", 1, 1, 0)).await;
+        });
+        model_from_receiver(model, rx)
     }
 }
 
@@ -69,6 +55,7 @@ fn manager(dir: &std::path::Path, provider: &Arc<GatedProvider>) -> Arc<Manager>
             max_tokens: None,
             lock_dir: dir.join("locks"),
             checkpoint_dir: dir.join("checkpoints"),
+            spill_dir: dir.join("spill"),
             turn_timeout_secs: 30,
             aux_budget_secs: 5,
             models: Arc::new(Mutex::new(Vec::new())),

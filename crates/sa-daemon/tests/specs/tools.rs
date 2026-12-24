@@ -104,11 +104,11 @@ pub(crate) async fn a_tool_produces_too_much(world: &mut Spec) {
     // has one to check.
     world.script = vec![
         vec![
-            sa_core::llm::Delta::ToolCall(ToolCall {
-                id: "c1".to_owned(),
-                name: "shell".to_owned(),
-                arguments: json!({"command": "head -c 300000 /dev/zero | tr '\\0' x"}).to_string(),
-            }),
+            sa_core::test_model::tool_call(
+                "c1".to_owned(),
+                "shell".to_owned(),
+                json!({"command": "head -c 300000 /dev/zero | tr '\\0' x"}).to_string(),
+            ),
             done(),
         ],
         crate::world::says("done"),
@@ -526,13 +526,8 @@ pub(crate) fn goal_done_is_in_the_log(world: &mut Spec) {
 
 // ---- helpers -------------------------------------------------------------
 
-fn done() -> sa_core::llm::Delta {
-    sa_core::llm::Delta::Done {
-        stop_reason: "tool_use".to_owned(),
-        prompt_tokens: 1,
-        completion_tokens: 1,
-        cached_tokens: 0,
-    }
+fn done() -> sa_core::test_model::ScriptEvent {
+    sa_core::test_model::done("tool_use".to_owned(), 1, 1, 0)
 }
 
 fn alive(pid: i32) -> bool {

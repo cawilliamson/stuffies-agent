@@ -432,57 +432,20 @@ pub struct WorkspaceLock {
     _lock: nix::fcntl::Flock<File>,
 }
 
-use std::io::{Error, Write as _};
+use std::io::Error;
 use std::os::unix::fs::PermissionsExt as _;
-use std::sync::atomic::{AtomicU64, Ordering};
-
-/// distinguishes two writes in flight in one process. the pid alone is the same for both, so
-/// they assembled into one temporary file and one of the renames failed.
-static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
 /// writes `body` to `path`, atomically, keeping the mode the file already had.
 ///
-/// the temporary sits beside the target because a rename is only atomic within a filesystem,
-/// and the target's own directory is the one that is already being written to.
+/// the work is [`rig_tools::fs::write_atomic`]'s: a temporary beside the target, fsynced and
+/// renamed, permissions kept, parents created and a symlink followed to what it names.
 ///
 /// # Errors
 ///
 /// Returns the io error from creating or writing the temporary, or from the rename. a failed
 /// write leaves no temporary behind to look like source.
 pub fn write(path: &Path, body: &[u8]) -> std::io::Result<()> {
-    // the mode the file already had: a rename replaces the inode, and the new one is created
-    // with the default, so the executable bit would be lost by writing at all.
-    let existing = std::fs::metadata(path).ok();
-    let mut name = path.file_name().map_or_else(
-        || std::ffi::OsString::from("out"),
-        std::ffi::OsStr::to_os_string,
-    );
-    name.push(format!(
-        ".{}.{}.tmp",
-        std::process::id(),
-        NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
-    ));
-    let temp = path.with_file_name(name);
-
-    let written = (|| {
-        let mut file = std::fs::File::create(&temp)?;
-        file.write_all(body)?;
-        if let Some(meta) = &existing {
-            file.set_permissions(std::fs::Permissions::from_mode(meta.permissions().mode()))?;
-        }
-        // the bytes reach the disk before the name does, so a crash between the two leaves
-        // the old file rather than a new one that is empty.
-        file.sync_all()
-    })();
-    if let Err(err) = written {
-        let _ = std::fs::remove_file(&temp);
-        return Err(err);
-    }
-    if let Err(err) = std::fs::rename(&temp, path) {
-        let _ = std::fs::remove_file(&temp);
-        return Err(err);
-    }
-    Ok(())
+    rig_tools::fs::write_atomic(path, body)
 }
 
 /// writes `body` to `path` and then sets its mode, for the callers whose mode comes from the

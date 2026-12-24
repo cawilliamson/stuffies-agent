@@ -4,14 +4,16 @@
 
 use std::sync::{Arc, Mutex};
 
-use sa_core::llm::{Delta, ModelInfo, Provider, ScriptedProvider};
+use sa_core::llm::{ModelInfo, Provider};
 use sa_core::manager::{Manager, ManagerConfig};
 use sa_core::store::Store;
+use sa_core::test_model::{done, text, ScriptEvent, ScriptedProvider};
 use serde_json::json;
 
 fn manager_with(dir: &std::path::Path, models: Vec<ModelInfo>) -> Arc<Manager> {
     let store = Store::open(&dir.join("sa.db")).expect("store");
-    let provider: Arc<dyn Provider> = Arc::new(ScriptedProvider::new(Vec::<Vec<Delta>>::new()));
+    let provider: Arc<dyn Provider> =
+        Arc::new(ScriptedProvider::new(Vec::<Vec<ScriptEvent>>::new()));
     Arc::new(Manager::new(
         store,
         Arc::new(ManagerConfig {
@@ -20,6 +22,7 @@ fn manager_with(dir: &std::path::Path, models: Vec<ModelInfo>) -> Arc<Manager> {
             max_tokens: None,
             lock_dir: dir.join("locks"),
             checkpoint_dir: dir.join("checkpoints"),
+            spill_dir: dir.join("spill"),
             turn_timeout_secs: 30,
             aux_budget_secs: 5,
             models: Arc::new(Mutex::new(models)),
@@ -350,7 +353,7 @@ fn the_history_window_is_the_newest_events() {
 fn manager_scripted(
     dir: &std::path::Path,
     models: Vec<ModelInfo>,
-    script: Vec<Vec<Delta>>,
+    script: Vec<Vec<ScriptEvent>>,
 ) -> (Arc<Manager>, Arc<ScriptedProvider>) {
     // in memory: these tests are about what the manager does with the log, and a file store
     // only adds a commit per append.
@@ -365,6 +368,7 @@ fn manager_scripted(
             max_tokens: None,
             lock_dir: dir.join("locks"),
             checkpoint_dir: dir.join("checkpoints"),
+            spill_dir: dir.join("spill"),
             turn_timeout_secs: 30,
             aux_budget_secs: 5,
             models: Arc::new(Mutex::new(models)),
@@ -377,15 +381,10 @@ fn manager_scripted(
     (manager, scripted)
 }
 
-fn summary_stream() -> Vec<Delta> {
+fn summary_stream() -> Vec<ScriptEvent> {
     vec![
-        Delta::Text("earlier: the operator asked for a change and it was made.".to_owned()),
-        Delta::Done {
-            stop_reason: "stop".to_owned(),
-            prompt_tokens: 40,
-            completion_tokens: 12,
-            cached_tokens: 0,
-        },
+        text("earlier: the operator asked for a change and it was made.".to_owned()),
+        done("stop".to_owned(), 40, 12, 0),
     ]
 }
 

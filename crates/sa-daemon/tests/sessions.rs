@@ -6,7 +6,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
-use sa_core::llm::{Delta, Provider, ScriptedProvider, ToolCall};
+use sa_core::llm::Provider;
+use sa_core::test_model::{
+    done, model_from_receiver, text, tool_call, ScriptEvent, ScriptedProvider,
+};
 use sa_daemon::{run, Config};
 use serde_json::{json, Value};
 use tokio::net::UnixStream;
@@ -20,16 +23,16 @@ struct Harness {
 }
 
 impl Harness {
-    async fn start(script: Vec<Vec<Delta>>) -> Self {
+    async fn start(script: Vec<Vec<ScriptEvent>>) -> Self {
         Self::start_with_models(script, Vec::new()).await
     }
 
-    async fn start_with_models(script: Vec<Vec<Delta>>, models: Vec<String>) -> Self {
+    async fn start_with_models(script: Vec<Vec<ScriptEvent>>, models: Vec<String>) -> Self {
         Self::start_with_models_pinned(script, models, "").await
     }
 
     async fn start_with_models_pinned(
-        script: Vec<Vec<Delta>>,
+        script: Vec<Vec<ScriptEvent>>,
         models: Vec<String>,
         pinned: &str,
     ) -> Self {
@@ -222,14 +225,9 @@ async fn a_new_session_is_announced_to_every_client() {
 #[tokio::test]
 async fn a_turn_streams_into_the_log_and_completes() {
     let script = vec![vec![
-        Delta::Text("hello ".to_owned()),
-        Delta::Text("world".to_owned()),
-        Delta::Done {
-            stop_reason: "stop".to_owned(),
-            prompt_tokens: 11,
-            completion_tokens: 7,
-            cached_tokens: 0,
-        },
+        text("hello ".to_owned()),
+        text("world".to_owned()),
+        done("stop".to_owned(), 11, 7, 0),
     ]];
     let daemon = Harness::start(script).await;
     let mut client = daemon.connect().await;
@@ -280,13 +278,8 @@ async fn a_turn_streams_into_the_log_and_completes() {
 #[tokio::test]
 async fn a_turn_completes_with_no_client_attached() {
     let script = vec![vec![
-        Delta::Text("done".to_owned()),
-        Delta::Done {
-            stop_reason: "stop".to_owned(),
-            prompt_tokens: 1,
-            completion_tokens: 1,
-            cached_tokens: 0,
-        },
+        text("done".to_owned()),
+        done("stop".to_owned(), 1, 1, 0),
     ]];
     let daemon = Harness::start(script).await;
     let mut client = daemon.connect().await;
@@ -357,16 +350,8 @@ async fn delete_is_a_tombstone() {
 #[tokio::test]
 async fn a_restart_appends_an_interruption_for_the_open_turn() {
     let script = vec![
-        vec![
-            Delta::Text("first".to_owned()),
-            Delta::Done {
-                stop_reason: "stop".to_owned(),
-                prompt_tokens: 1,
-                completion_tokens: 1,
-                cached_tokens: 0,
-            },
-        ],
-        vec![Delta::Text("never delivered".to_owned())],
+        vec![text("first".to_owned()), done("stop".to_owned(), 1, 1, 0)],
+        vec![text("never delivered".to_owned())],
     ];
     let daemon = Harness::start(script).await;
     let mut client = daemon.connect().await;
@@ -407,13 +392,8 @@ async fn a_restart_appends_an_interruption_for_the_open_turn() {
 async fn sa_writes_nothing_into_the_workspace() {
     // `git status` after any sa operation is byte-identical to before it.
     let script = vec![vec![
-        Delta::Text("noted".to_owned()),
-        Delta::Done {
-            stop_reason: "stop".to_owned(),
-            prompt_tokens: 1,
-            completion_tokens: 1,
-            cached_tokens: 0,
-        },
+        text("noted".to_owned()),
+        done("stop".to_owned(), 1, 1, 0),
     ]];
     let daemon = Harness::start(script).await;
 
@@ -483,13 +463,14 @@ async fn sa_writes_nothing_into_the_workspace() {
 struct HangingProvider;
 
 impl Provider for HangingProvider {
-    fn stream(&self, _request: sa_core::llm::ChatRequest) -> sa_core::llm::StreamFuture<'_> {
-        Box::pin(async {
-            let (tx, rx) = tokio::sync::mpsc::channel(1);
-            // the sender is leaked so the channel never closes: the stream simply stalls.
-            let _leaked = Box::leak(Box::new(tx));
-            Ok(rx)
-        })
+    fn model(
+        &self,
+        model: &str,
+    ) -> sa_core::rig_core::DynModel<sa_core::rig_core::operation::Completion> {
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        // the sender is leaked so the channel never closes: the stream simply stalls.
+        let _leaked = Box::leak(Box::new(tx));
+        model_from_receiver(model, rx)
     }
 }
 
@@ -549,31 +530,23 @@ struct ToolThenHang {
 }
 
 impl Provider for ToolThenHang {
-    fn stream(&self, _request: sa_core::llm::ChatRequest) -> sa_core::llm::StreamFuture<'_> {
-        Box::pin(async {
-            let (tx, rx) = tokio::sync::mpsc::channel(4);
-            if self.asked.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                // leaked, so the channel never closes and the second round-trip stalls.
-                let _leaked = Box::leak(Box::new(tx));
-                return Ok(rx);
-            }
-            let _ = tx
-                .send(Delta::ToolCall(ToolCall {
-                    id: "c1".to_owned(),
-                    name: "shell".to_owned(),
-                    arguments: json!({"command": "sleep 60"}).to_string(),
-                }))
-                .await;
-            let _ = tx
-                .send(Delta::Done {
-                    stop_reason: "tool_calls".to_owned(),
-                    prompt_tokens: 1,
-                    completion_tokens: 1,
-                    cached_tokens: 0,
-                })
-                .await;
-            Ok(rx)
-        })
+    fn model(
+        &self,
+        model: &str,
+    ) -> sa_core::rig_core::DynModel<sa_core::rig_core::operation::Completion> {
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        if self.asked.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            // leaked, so the channel never closes and the second round-trip stalls.
+            let _leaked = Box::leak(Box::new(tx));
+            return model_from_receiver(model, rx);
+        }
+        let _ = tx.try_send(tool_call(
+            "c1",
+            "shell",
+            json!({"command": "sleep 60"}).to_string(),
+        ));
+        let _ = tx.try_send(done("tool_calls", 1, 1, 0));
+        model_from_receiver(model, rx)
     }
 }
 
@@ -654,17 +627,7 @@ async fn a_turn_that_times_out_mid_call_closes_the_call_it_announced() {
 
 #[tokio::test]
 async fn a_second_turn_sees_the_first_turns_context() {
-    let reply = |text: &str| {
-        vec![
-            Delta::Text(text.to_owned()),
-            Delta::Done {
-                stop_reason: "stop".to_owned(),
-                prompt_tokens: 1,
-                completion_tokens: 1,
-                cached_tokens: 0,
-            },
-        ]
-    };
+    let reply = |sentence: &str| vec![text(sentence.to_owned()), done("stop".to_owned(), 1, 1, 0)];
     // a spare reply: the background retitle may take one of these slots.
     let script = vec![
         reply("first answer"),
@@ -721,7 +684,7 @@ async fn a_second_turn_sees_the_first_turns_context() {
         let seen = provider.seen_requests();
         if seen
             .iter()
-            .any(|r| user_texts(&r.messages).iter().any(|t| t == "second prompt"))
+            .any(|r| user_texts(&history(r)).iter().any(|t| t == "second prompt"))
         {
             break;
         }
@@ -732,15 +695,15 @@ async fn a_second_turn_sees_the_first_turns_context() {
     // the background retitle also calls the provider, so find the turn by its prompt.
     let second = seen
         .iter()
-        .find(|r| user_texts(&r.messages).iter().any(|t| t == "second prompt"))
+        .find(|r| user_texts(&history(r)).iter().any(|t| t == "second prompt"))
         .expect("the second turn must reach the provider");
-    let carried = user_texts(&second.messages)
+    let carried = user_texts(&history(second))
         .iter()
         .any(|t| t == "first prompt");
     assert!(
         carried,
         "the second turn must carry the first prompt: {:?}",
-        user_texts(&second.messages)
+        user_texts(&history(second))
     );
 
     let _ = stop.send(());
@@ -1078,6 +1041,17 @@ async fn a_closed_session_can_be_brought_back() {
 }
 
 /// the plain text the operator sent.
+/// the conversation a recorded request carries, as owned messages.
+fn history(
+    request: &sa_core::rig_core::completion::CompletionRequest,
+) -> Vec<sa_core::rig_core::completion::Message> {
+    request
+        .chat_history
+        .iter()
+        .map(|message| (**message).clone())
+        .collect()
+}
+
 fn user_texts(messages: &[sa_core::rig_core::completion::Message]) -> Vec<String> {
     use sa_core::rig_core::completion::{message::UserContent, Message};
     messages

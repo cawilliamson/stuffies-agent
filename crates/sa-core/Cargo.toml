@@ -26,7 +26,6 @@ ignore.workspace = true
 lspf.workspace = true
 nix.workspace = true
 percent-encoding.workspace = true
-reqwest.workspace = true
 rig-agent.workspace = true
 rig-core.workspace = true
 rig-memory.workspace = true

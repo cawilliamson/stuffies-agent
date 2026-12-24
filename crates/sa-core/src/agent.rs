@@ -175,6 +175,8 @@ pub struct TurnRequest {
     pub continue_final: bool,
     /// pictures attached to the prompt.
     pub images: Vec<sa_proto::session::ImageAttachment>,
+    /// where output too long for the context is kept whole, when the daemon names a place.
+    pub spill_dir: Option<std::path::PathBuf>,
 }
 
 /// why a turn ended, and what it cost.
@@ -280,9 +282,10 @@ impl Agent {
             continue_final: request.continue_final,
             reasoning_effort: request.reasoning_effort.clone(),
             tools: Arc::clone(&self.tools),
+            spill_dir: request.spill_dir.clone(),
         };
 
-        let model = crate::rig_model::provider_model(Arc::clone(&self.provider), &request.model);
+        let model = self.provider.model(&request.model);
         let mut builder = AgentBuilder::new(model)
             .preamble(system.text())
             .add_hook(hook);
@@ -293,6 +296,7 @@ impl Agent {
                 Arc::clone(&self.sink),
                 request.turn_id.clone(),
                 Arc::clone(&state),
+                request.spill_dir.clone(),
             ) {
                 builder = builder.dynamic_tool(tool);
             }
@@ -392,6 +396,7 @@ struct TurnHook {
     continue_final: bool,
     reasoning_effort: Option<String>,
     tools: Arc<dyn ToolExecutor>,
+    spill_dir: Option<std::path::PathBuf>,
 }
 
 impl TurnHook {
@@ -565,7 +570,12 @@ impl AgentHook for TurnHook {
         });
         match self.tools.execute_streaming(call, &stream).await {
             Ok(outcome) => {
-                let (output, truncated) = cap_tool_output(outcome.output);
+                let spill = self
+                    .spill_dir
+                    .as_ref()
+                    .map(|dir| rig_tools::Spill(dir.clone()));
+                let (output, truncated) =
+                    cap_tool_output(outcome.output, spill.as_ref(), &event.tool_name);
                 let mut payload = json!({
                     "turn_id": self.turn_id,
                     "call_id": call_id,
@@ -721,8 +731,9 @@ fn dynamic_tool(
     sink: Arc<dyn EventSink>,
     turn_id: String,
     state: Arc<Mutex<TurnState>>,
+    spill_dir: Option<std::path::PathBuf>,
 ) -> Option<DynamicTool> {
-    let name = crate::rig_model::tool_name(&spec.name)?;
+    let name = rig_core::completion::message::ToolName::new(&spec.name).ok()?;
     let tool_name = spec.name.clone();
     Some(DynamicTool::new_with_context(
         name,
@@ -734,9 +745,19 @@ fn dynamic_tool(
             let turn_id = turn_id.clone();
             let state = Arc::clone(&state);
             let tool_name = tool_name.clone();
+            let spill_dir = spill_dir.clone();
             Box::pin(async move {
-                execute_dynamic_tool(&*tools, &*sink, &turn_id, &state, &tool_name, context, args)
-                    .await
+                execute_dynamic_tool(
+                    &*tools,
+                    &*sink,
+                    &turn_id,
+                    &state,
+                    &tool_name,
+                    spill_dir.as_ref(),
+                    context,
+                    args,
+                )
+                .await
             })
         },
     ))
@@ -744,12 +765,14 @@ fn dynamic_tool(
 
 /// runs one tool call and shapes its result as rig's output, carrying the extra metadata
 /// (exit code, truncation, images, raw error) in the published tool context.
+#[allow(clippy::too_many_arguments)]
 async fn execute_dynamic_tool(
     tools: &dyn ToolExecutor,
     sink: &dyn EventSink,
     turn_id: &str,
     state: &Mutex<TurnState>,
     name: &str,
+    spill_dir: Option<&std::path::PathBuf>,
     context: &mut ToolContext,
     args: Value,
 ) -> Result<ToolOutput, ToolExecutionError> {
@@ -766,7 +789,8 @@ async fn execute_dynamic_tool(
     let stream = ToolStream { sink, turn_id };
     match tools.execute_streaming(call, &stream).await {
         Ok(outcome) => {
-            let (output, truncated) = cap_tool_output(outcome.output);
+            let spill = spill_dir.map(|dir| rig_tools::Spill(dir.clone()));
+            let (output, truncated) = cap_tool_output(outcome.output, spill.as_ref(), name);
             let mut parts = vec![ToolResultContent::text(output.clone())];
             for image in &outcome.images {
                 let media_type: Option<ImageMediaType> =
@@ -847,19 +871,18 @@ fn system_prompt(tools: &[ToolSpec], workspace: &str) -> SystemPrompt {
         Section::new("tools", tools_text),
         Section::new(
             "rules",
-            // bash is the fallback, not the default: every built-in tool is bounded,
+            // shell is the fallback, not the default: every built-in tool is bounded,
             // structured and needs no external program, which is what makes the agent
             // work on a machine that has none of them.
             "- prefer the built-in tools: read a file before editing it, search with \
-             grep and find, and change code with edit rather than rewriting the file\n\
+             `search`, list files with `list`, and change code with `edit` rather than \
+             rewriting the file\n\
              - you can see images: `read` returns a `png`, `jpeg`, `gif` or `webp` file as \
              the picture itself, so read a screenshot, a diagram or a photo to look at it \
              rather than asking what it shows. an image the operator names in a prompt is \
              already attached to that prompt, so look at it there\n\
-             - use bash for what no built-in tool does: running the project's tests, \
+             - use `shell` for what no built-in tool does: running the project's tests, \
              builds and its own commands\n\
-             - every edit and write reports what the language server says about the \
-             file it changed: fix an error before moving on\n\
              - use lsp references and lsp rename rather than a text search when a \
              symbol is renamed, so every use changes and nothing else does\n\
              - run the project's own checks after changing code\n\
@@ -999,17 +1022,37 @@ pub(crate) fn messages_from_events(
     Ok(out)
 }
 
-/// bounds a tool result so one flooding command cannot eat the context. the cut
-/// lands on a char boundary and is marked, and the event records it.
-pub(crate) fn cap_tool_output(output: String) -> (String, bool) {
-    if output.len() <= crate::tools::MAX_TOOL_OUTPUT {
+/// bounds a tool result so one flooding command cannot eat the context, keeping the end of a
+/// long output with rig-tools' line budget and, when a spill directory is configured, the
+/// whole output in a file the model can read. the event records whether anything was cut.
+pub(crate) fn cap_tool_output(
+    output: String,
+    spill: Option<&rig_tools::Spill>,
+    tool: &str,
+) -> (String, bool) {
+    let limit = rig_tools::OutputLimit::default();
+    let (kept, dropped) = limit.tail(&output);
+    if dropped == 0 && kept.len() == output.len() {
         return (output, false);
     }
-    let mut end = crate::tools::MAX_TOOL_OUTPUT;
-    while !output.is_char_boundary(end) {
-        end -= 1;
+    let mut capped = String::new();
+    let mut spilled = false;
+    if let Some(spill) = spill {
+        use std::io::Write as _;
+        if let Ok((path, mut file)) = spill.create(tool) {
+            if file.write_all(output.as_bytes()).is_ok() {
+                let _ = writeln!(
+                    capped,
+                    "[{dropped} earlier lines dropped; full output at {}]",
+                    path.display()
+                );
+                spilled = true;
+            }
+        }
     }
-    let mut capped = output[..end].to_owned();
-    capped.push_str("\n[truncated]");
+    if !spilled {
+        let _ = writeln!(capped, "[{dropped} earlier lines dropped]");
+    }
+    capped.push_str(kept);
     (capped, true)
 }

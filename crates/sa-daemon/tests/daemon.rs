@@ -7,7 +7,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
-use sa_core::llm::{Provider, ScriptedProvider};
+use sa_core::llm::Provider;
+use sa_core::test_model::ScriptedProvider;
 use sa_daemon::{run, Config};
 use sa_proto::rpc::PROTOCOL_VERSION;
 use sa_proto::MAX_LINE_LEN;

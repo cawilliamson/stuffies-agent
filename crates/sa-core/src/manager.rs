@@ -105,6 +105,8 @@ pub struct ManagerConfig {
     pub lock_dir: PathBuf,
     /// where checkpoints live. outside the workspace, always.
     pub checkpoint_dir: PathBuf,
+    /// where tool output too long for the context is kept whole.
+    pub spill_dir: PathBuf,
     /// the deadline in seconds for one turn.
     pub turn_timeout_secs: u64,
     /// how long an auxiliary model call (title, compaction) may take before it is abandoned.
@@ -1078,6 +1080,7 @@ impl Manager {
             // the value recorded with the turn, so the log and the request agree.
             reasoning_effort: effort,
             continue_final,
+            spill_dir: Some(self.config.spill_dir.clone()),
         };
 
         // a stalled model stream must not hang the session forever.
@@ -1682,54 +1685,34 @@ impl Manager {
         }
 
         // the summary is an ordinary model call: the request rig-memory built, a system
-        // preamble and one user prompt.
+        // preamble and one user prompt, answered unary by the rig model.
         let request = plan.request;
-        let messages: Vec<rig_core::completion::Message> = request
-            .chat_history
-            .iter()
-            .map(|message| (**message).clone())
-            .collect();
-        let mut rx = self
+        let response = self
             .config
             .provider
-            .stream(crate::llm::ChatRequest {
-                model: model.to_owned(),
-                system: None,
-                messages,
-                tools: Vec::new(),
-                max_tokens: request.max_tokens,
-                reasoning_effort: None,
-                continue_final: false,
+            .model(model)
+            .call(request)
+            .await
+            .map_err(|err| ManagerError::Llm(crate::llm::LlmError::Stream(err.to_string())))?;
+        let summary: String = response
+            .choice
+            .iter()
+            .filter_map(|part| match part {
+                rig_core::completion::AssistantContent::Text(text) => Some(text.text.as_str()),
+                _ => None,
             })
-            .await?;
-
-        let mut summary = String::new();
-        let mut usage = Usage {
-            prompt_tokens: 0,
-            completion_tokens: 0,
-            cached_tokens: 0,
+            .collect();
+        let stop = response.finish_reason();
+        let usage = Usage {
+            prompt_tokens: response.usage.input_tokens.unwrap_or(0),
+            completion_tokens: response.usage.output_tokens.unwrap_or(0),
+            cached_tokens: response.usage.cached_input_tokens.unwrap_or(0),
             cost_micros: None,
         };
-        let mut stop = String::new();
-        while let Some(delta) = rx.recv().await {
-            match delta {
-                crate::llm::Delta::Text(chunk) => summary.push_str(&chunk),
-                crate::llm::Delta::Done {
-                    stop_reason,
-                    prompt_tokens,
-                    completion_tokens,
-                    cached_tokens,
-                } => {
-                    stop = stop_reason;
-                    usage.prompt_tokens = prompt_tokens;
-                    usage.completion_tokens = completion_tokens;
-                    usage.cached_tokens = cached_tokens;
-                }
-                _ => {}
-            }
-        }
         // a summary cut off at the output limit is not usable; an empty one changes nothing.
-        if stop == "length" || summary.trim().is_empty() {
+        if matches!(stop, Some(rig_core::completion::FinishReason::Length))
+            || summary.trim().is_empty()
+        {
             return Ok(None);
         }
 

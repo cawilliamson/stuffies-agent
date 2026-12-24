@@ -211,6 +211,7 @@ fn request() -> TurnRequest {
         max_tokens: None,
         reasoning_effort: None,
         continue_final: false,
+        spill_dir: None,
         images: Vec::new(),
     }
 }

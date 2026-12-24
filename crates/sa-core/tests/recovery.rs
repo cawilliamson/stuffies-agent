@@ -3,12 +3,13 @@
 
 use std::sync::Arc;
 
-use sa_core::llm::{Delta, Provider, ScriptedProvider};
+use sa_core::llm::Provider;
 use sa_core::manager::{Manager, ManagerConfig, NewTurn};
 use sa_core::store::Store;
+use sa_core::test_model::{done, text, ScriptEvent, ScriptedProvider};
 use sa_proto::session::SessionState;
 
-fn manager(dir: &std::path::Path, script: Vec<Vec<Delta>>) -> Arc<Manager> {
+fn manager(dir: &std::path::Path, script: Vec<Vec<ScriptEvent>>) -> Arc<Manager> {
     let store = Store::open(&dir.join("sa.db")).expect("store");
     let provider: Arc<dyn Provider> = Arc::new(ScriptedProvider::new(script));
     Arc::new(Manager::new(
@@ -19,6 +20,7 @@ fn manager(dir: &std::path::Path, script: Vec<Vec<Delta>>) -> Arc<Manager> {
             max_tokens: None,
             lock_dir: dir.join("locks"),
             checkpoint_dir: dir.join("checkpoints"),
+            spill_dir: dir.join("spill"),
             turn_timeout_secs: 30,
             aux_budget_secs: 5,
             models: Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -30,26 +32,13 @@ fn manager(dir: &std::path::Path, script: Vec<Vec<Delta>>) -> Arc<Manager> {
     ))
 }
 
-fn script() -> Vec<Vec<Delta>> {
+fn script() -> Vec<Vec<ScriptEvent>> {
     vec![
         vec![
-            Delta::Text("carrying on".to_owned()),
-            Delta::Done {
-                stop_reason: "stop".to_owned(),
-                prompt_tokens: 1,
-                completion_tokens: 1,
-                cached_tokens: 0,
-            },
+            text("carrying on".to_owned()),
+            done("stop".to_owned(), 1, 1, 0),
         ],
-        vec![
-            Delta::Text("second".to_owned()),
-            Delta::Done {
-                stop_reason: "stop".to_owned(),
-                prompt_tokens: 1,
-                completion_tokens: 1,
-                cached_tokens: 0,
-            },
-        ],
+        vec![text("second".to_owned()), done("stop".to_owned(), 1, 1, 0)],
     ]
 }
 

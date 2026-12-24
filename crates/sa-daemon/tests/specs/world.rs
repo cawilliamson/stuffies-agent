@@ -9,9 +9,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use sa_core::agent::ToolExecutor as _;
-use sa_core::llm::{Delta, ModelInfo, Provider, ScriptedProvider};
+use sa_core::llm::{ModelInfo, Provider};
 use sa_core::manager::{Manager, ManagerConfig, NewTurn};
 use sa_core::store::Store;
+use sa_core::test_model::{done, text, ScriptEvent, ScriptedProvider};
 use sa_core::tools::ToolRegistry;
 use sa_proto::session::{Event, SessionState};
 use serde_json::{json, Value};
@@ -29,7 +30,7 @@ pub struct Spec {
     /// where checkpoints are written, which is outside the workspace the same way.
     pub store: Option<tempfile::TempDir>,
     /// the script the provider replays, consumed one stream at a time.
-    pub script: Vec<Vec<Delta>>,
+    pub script: Vec<Vec<ScriptEvent>>,
     pub models: Vec<ModelInfo>,
     pub manager: Option<Arc<Manager>>,
     /// the provider the manager replays, kept so a later step can feed it another stream.
@@ -209,6 +210,7 @@ impl Spec {
                 max_tokens: None,
                 lock_dir: state.path().join("locks"),
                 checkpoint_dir: state.path().join("checkpoints"),
+                spill_dir: state.path().join("spill"),
                 turn_timeout_secs: 30,
                 aux_budget_secs: 5,
                 models: Arc::new(std::sync::Mutex::new(std::mem::take(&mut self.models))),
@@ -510,16 +512,8 @@ fn turn_is_terminal(manager: &Manager, id: &str) -> bool {
 }
 
 /// a scripted stream that answers with one sentence and stops.
-pub fn says(text: &str) -> Vec<Delta> {
-    vec![
-        Delta::Text(text.to_owned()),
-        Delta::Done {
-            stop_reason: "stop".to_owned(),
-            prompt_tokens: 1,
-            completion_tokens: 1,
-            cached_tokens: 0,
-        },
-    ]
+pub fn says(sentence: &str) -> Vec<ScriptEvent> {
+    vec![text(sentence.to_owned()), done("stop".to_owned(), 1, 1, 0)]
 }
 
 /// a model with a window and the effort values it accepts.

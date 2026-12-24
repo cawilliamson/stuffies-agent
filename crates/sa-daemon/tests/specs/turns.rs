@@ -139,17 +139,12 @@ pub(crate) fn turn_completed_carries_usage(world: &mut Spec) {
 pub(crate) async fn several_round_trips(world: &mut Spec) {
     world.script = vec![
         vec![
-            sa_core::llm::Delta::ToolCall(sa_core::llm::ToolCall {
-                id: "c1".to_owned(),
-                name: "shell".to_owned(),
-                arguments: json!({"command": "true"}).to_string(),
-            }),
-            sa_core::llm::Delta::Done {
-                stop_reason: "tool_use".to_owned(),
-                prompt_tokens: 2,
-                completion_tokens: 1,
-                cached_tokens: 0,
-            },
+            sa_core::test_model::tool_call(
+                "c1".to_owned(),
+                "shell".to_owned(),
+                json!({"command": "true"}).to_string(),
+            ),
+            sa_core::test_model::done("tool_use".to_owned(), 2, 1, 0),
         ],
         says("done"),
     ];
@@ -185,17 +180,12 @@ pub(crate) async fn a_turn_with_a_long_command(world: &mut Spec) {
     // wrong reason until it was fixed — the provider was empty, so the turn ended on its own.
     world.script = vec![
         vec![
-            sa_core::llm::Delta::ToolCall(sa_core::llm::ToolCall {
-                id: "c1".to_owned(),
-                name: "shell".to_owned(),
-                arguments: json!({"command": "sleep 30"}).to_string(),
-            }),
-            sa_core::llm::Delta::Done {
-                stop_reason: "tool_use".to_owned(),
-                prompt_tokens: 1,
-                completion_tokens: 1,
-                cached_tokens: 0,
-            },
+            sa_core::test_model::tool_call(
+                "c1".to_owned(),
+                "shell".to_owned(),
+                json!({"command": "sleep 30"}).to_string(),
+            ),
+            sa_core::test_model::done("tool_use".to_owned(), 1, 1, 0),
         ],
         says("never reached"),
     ];
@@ -300,17 +290,12 @@ pub(crate) async fn status_while_running(world: &mut Spec) {
     // turn is cancelled. taking the slot is not the same thing — it happens before the task
     // starts, so a status asked in that window proves nothing about a running turn.
     world.script = vec![vec![
-        sa_core::llm::Delta::ToolCall(sa_core::llm::ToolCall {
-            id: "c1".to_owned(),
-            name: "shell".to_owned(),
-            arguments: json!({"command": "sleep 30"}).to_string(),
-        }),
-        sa_core::llm::Delta::Done {
-            stop_reason: "tool_calls".to_owned(),
-            prompt_tokens: 1,
-            completion_tokens: 1,
-            cached_tokens: 0,
-        },
+        sa_core::test_model::tool_call(
+            "c1".to_owned(),
+            "shell".to_owned(),
+            json!({"command": "sleep 30"}).to_string(),
+        ),
+        sa_core::test_model::done("tool_calls".to_owned(), 1, 1, 0),
     ]];
     let id = world.ensure_session();
     world
@@ -392,17 +377,12 @@ pub(crate) async fn a_steered_message(world: &mut Spec) {
     let id = world.ensure_session();
     world.script = vec![
         vec![
-            sa_core::llm::Delta::ToolCall(sa_core::llm::ToolCall {
-                id: "c1".to_owned(),
-                name: "shell".to_owned(),
-                arguments: json!({"command": "true"}).to_string(),
-            }),
-            sa_core::llm::Delta::Done {
-                stop_reason: "tool_use".to_owned(),
-                prompt_tokens: 1,
-                completion_tokens: 1,
-                cached_tokens: 0,
-            },
+            sa_core::test_model::tool_call(
+                "c1".to_owned(),
+                "shell".to_owned(),
+                json!({"command": "true"}).to_string(),
+            ),
+            sa_core::test_model::done("tool_use".to_owned(), 1, 1, 0),
         ],
         says("done"),
     ];
@@ -433,17 +413,12 @@ pub(crate) async fn two_steers(world: &mut Spec) {
     let id = world.ensure_session();
     world.script = vec![
         vec![
-            sa_core::llm::Delta::ToolCall(sa_core::llm::ToolCall {
-                id: "c1".to_owned(),
-                name: "shell".to_owned(),
-                arguments: json!({"command": "true"}).to_string(),
-            }),
-            sa_core::llm::Delta::Done {
-                stop_reason: "tool_use".to_owned(),
-                prompt_tokens: 1,
-                completion_tokens: 1,
-                cached_tokens: 0,
-            },
+            sa_core::test_model::tool_call(
+                "c1".to_owned(),
+                "shell".to_owned(),
+                json!({"command": "true"}).to_string(),
+            ),
+            sa_core::test_model::done("tool_use".to_owned(), 1, 1, 0),
         ],
         says("done"),
     ];
@@ -647,22 +622,17 @@ pub(crate) fn drop_from_a_bad_queue(world: &mut Spec) {
 }
 
 pub(crate) async fn three_tool_calls(world: &mut Spec) {
-    let calls: Vec<sa_core::llm::Delta> = (0..3)
+    let calls: Vec<sa_core::test_model::ScriptEvent> = (0..3)
         .map(|n| {
-            sa_core::llm::Delta::ToolCall(sa_core::llm::ToolCall {
-                id: format!("c{n}"),
-                name: "shell".to_owned(),
-                arguments: json!({"command": "true"}).to_string(),
-            })
+            sa_core::test_model::tool_call(
+                format!("c{n}"),
+                "shell".to_owned(),
+                json!({"command": "true"}).to_string(),
+            )
         })
         .collect();
     let mut first = calls;
-    first.push(sa_core::llm::Delta::Done {
-        stop_reason: "tool_use".to_owned(),
-        prompt_tokens: 1,
-        completion_tokens: 1,
-        cached_tokens: 0,
-    });
+    first.push(sa_core::test_model::done("tool_use".to_owned(), 1, 1, 0));
     world.script = vec![first, says("done")];
     world.run_turn("go").await;
 }
@@ -689,17 +659,12 @@ pub(crate) fn the_calls_are_serialised(world: &mut Spec) {
 pub(crate) async fn a_tool_fails(world: &mut Spec) {
     world.script = vec![
         vec![
-            sa_core::llm::Delta::ToolCall(sa_core::llm::ToolCall {
-                id: "c1".to_owned(),
-                name: "read".to_owned(),
-                arguments: json!({"path": "missing.txt"}).to_string(),
-            }),
-            sa_core::llm::Delta::Done {
-                stop_reason: "tool_use".to_owned(),
-                prompt_tokens: 1,
-                completion_tokens: 1,
-                cached_tokens: 0,
-            },
+            sa_core::test_model::tool_call(
+                "c1".to_owned(),
+                "read".to_owned(),
+                json!({"path": "missing.txt"}).to_string(),
+            ),
+            sa_core::test_model::done("tool_use".to_owned(), 1, 1, 0),
         ],
         says("carried on"),
     ];

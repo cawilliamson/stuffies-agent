@@ -115,14 +115,9 @@ pub(crate) fn the_call_is_visible(world: &mut Spec) {
 
 pub(crate) async fn reasoning_deltas(world: &mut Spec) {
     world.script = vec![vec![
-        sa_core::llm::Delta::Reasoning("thinking".to_owned()),
-        sa_core::llm::Delta::Text("answer".to_owned()),
-        sa_core::llm::Delta::Done {
-            stop_reason: "stop".to_owned(),
-            prompt_tokens: 1,
-            completion_tokens: 1,
-            cached_tokens: 0,
-        },
+        sa_core::test_model::reasoning("thinking".to_owned()),
+        sa_core::test_model::text("answer".to_owned()),
+        sa_core::test_model::done("stop".to_owned(), 1, 1, 0),
     ]];
     world.run_turn("go").await;
 }

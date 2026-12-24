@@ -110,7 +110,9 @@ pub fn unknown_tool(name: &str, specs: &[ToolSpec]) -> String {
 /// # Errors
 ///
 /// Returns the correction to hand back: an unknown argument that could not be guessed, a
-/// missing required one, a value of the wrong type, or an enum value that is not offered.
+/// missing required one, or a value that does not fit the schema. schema checking is rig's
+/// [`validate`](rig_core::tool::validate::validate), so nested properties and the rest of the
+/// keywords it supports are checked here too; the typo corrections are ours.
 pub fn check(spec: &ToolSpec, raw: &str) -> Result<Checked, String> {
     let value = if raw.trim().is_empty() {
         Value::Object(Map::new())
@@ -132,7 +134,22 @@ pub fn check(spec: &ToolSpec, raw: &str) -> Result<Checked, String> {
     let mut notes = Vec::new();
     rename_unknown(spec, &mut args, &mut notes)?;
     require_present(spec, &args)?;
-    check_values(spec, &args)?;
+    if let Err(problems) =
+        rig_core::tool::validate::validate(&spec.parameters, &Value::Object(args.clone()))
+    {
+        let lines: Vec<String> = problems
+            .iter()
+            .map(|problem| {
+                let at = problem.at.trim_start_matches('/');
+                if at.is_empty() {
+                    problem.what.clone()
+                } else {
+                    format!("{at}: {}", problem.what)
+                }
+            })
+            .collect();
+        return Err(format!("{}\n\nexpected: {}", lines.join("\n"), usage(spec)));
+    }
     Ok(Checked {
         args: Value::Object(args),
         notes,
@@ -233,61 +250,6 @@ fn require_present(spec: &ToolSpec, args: &Map<String, Value>) -> Result<(), Str
     }
     let _ = write!(message, "\n\nexpected: {}", usage(spec));
     Err(message)
-}
-
-/// checks each given value against the type and values the schema declares.
-fn check_values(spec: &ToolSpec, args: &Map<String, Value>) -> Result<(), String> {
-    for (name, schema) in declared(spec) {
-        let Some(value) = args.get(name) else {
-            continue;
-        };
-        if let Some(expected) = schema.get("type").and_then(Value::as_str) {
-            if !has_type(value, expected) {
-                return Err(format!(
-                    "`{name}` must be {expected}, not {}.\n\nexpected: {}",
-                    kind_of(value),
-                    usage(spec)
-                ));
-            }
-        }
-        let choices: Vec<&str> = schema
-            .get("enum")
-            .and_then(Value::as_array)
-            .map(|values| values.iter().filter_map(Value::as_str).collect())
-            .unwrap_or_default();
-        if choices.is_empty() {
-            continue;
-        }
-        let Some(given) = value.as_str() else {
-            continue;
-        };
-        if choices.contains(&given) {
-            continue;
-        }
-        let mut message = format!(
-            "`{name}` is {given:?}, which is not one of: {}",
-            choices.join(", ")
-        );
-        if let Some(near) = nearest(given, choices.iter().copied()) {
-            let _ = write!(message, "\ndid you mean `{near}`?");
-        }
-        return Err(message);
-    }
-    Ok(())
-}
-
-/// whether a value is the JSON type the schema names.
-fn has_type(value: &Value, expected: &str) -> bool {
-    match expected {
-        "string" => value.is_string(),
-        "boolean" => value.is_boolean(),
-        "integer" => value.as_u64().is_some() || value.as_i64().is_some(),
-        "number" => value.is_number(),
-        "array" => value.is_array(),
-        "object" => value.is_object(),
-        "null" => value.is_null(),
-        _ => true,
-    }
 }
 
 /// what a value is, in the words of the schema.

@@ -174,13 +174,8 @@ pub(crate) fn the_change_is_recorded(world: &mut Spec) {
 
 pub(crate) async fn cached_tokens_are_reported(world: &mut Spec) {
     world.script = vec![vec![
-        sa_core::llm::Delta::Text("hi".to_owned()),
-        sa_core::llm::Delta::Done {
-            stop_reason: "stop".to_owned(),
-            prompt_tokens: 10,
-            completion_tokens: 2,
-            cached_tokens: 4,
-        },
+        sa_core::test_model::text("hi".to_owned()),
+        sa_core::test_model::done("stop".to_owned(), 10, 2, 4),
     ]];
     world.run_turn("go").await;
 }
@@ -242,17 +237,12 @@ pub(crate) fn no_cost(world: &mut Spec) {
 pub(crate) async fn a_second_turn_with_history(world: &mut Spec) {
     world.script = vec![
         vec![
-            sa_core::llm::Delta::ToolCall(sa_core::llm::ToolCall {
-                id: "c1".to_owned(),
-                name: "shell".to_owned(),
-                arguments: json!({"command": "echo hi"}).to_string(),
-            }),
-            sa_core::llm::Delta::Done {
-                stop_reason: "tool_use".to_owned(),
-                prompt_tokens: 1,
-                completion_tokens: 1,
-                cached_tokens: 0,
-            },
+            sa_core::test_model::tool_call(
+                "c1".to_owned(),
+                "shell".to_owned(),
+                json!({"command": "echo hi"}).to_string(),
+            ),
+            sa_core::test_model::done("tool_use".to_owned(), 1, 1, 0),
         ],
         says("done"),
         says("again"),

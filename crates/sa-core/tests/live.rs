@@ -3,47 +3,28 @@
 //! one at a time: a shared endpoint throttles parallel callers, which reads as a flake.
 #![allow(clippy::expect_used, clippy::panic, clippy::print_stderr)]
 
-use sa_core::llm::{message, ChatRequest, Delta, OpenAiProvider, Provider, ToolCall, ToolSpec};
+use rig_core::completion::message::ToolName;
+use rig_core::completion::{AssistantContent, CompletionRequest, Message, ToolDefinition};
+use sa_core::llm::{OpenAiProvider, Provider};
 use serde_json::json;
 
 #[tokio::test]
 #[ignore = "needs OPENAI_API_TOKEN; run with --ignored"]
 async fn the_provider_streams_an_answer() {
     let provider = OpenAiProvider::from_env().expect("credentials");
-    let mut rx = provider
-        .stream(ChatRequest {
-            model: std::env::var("SA_MODEL").unwrap_or_default(),
-            system: None,
-            messages: vec![message::user("Reply with exactly the word: hello")],
-            tools: Vec::new(),
-            max_tokens: Some(64),
-            reasoning_effort: None,
-            continue_final: false,
+    let model = provider.model(&std::env::var("SA_MODEL").unwrap_or_default());
+    let request =
+        CompletionRequest::new(Message::user("Reply with exactly the word: hello")).max_tokens(64);
+    let response = model.call(request).await.expect("completion");
+    let text: String = response
+        .choice
+        .iter()
+        .filter_map(|part| match part {
+            AssistantContent::Text(text) => Some(text.text.as_str()),
+            _ => None,
         })
-        .await
-        .expect("stream");
-
-    let mut text = String::new();
-    let mut done = false;
-    while let Some(delta) = rx.recv().await {
-        match delta {
-            Delta::Text(chunk) => text.push_str(&chunk),
-            Delta::Reasoning(chunk) => eprintln!("[reasoning] {chunk:?}"),
-            Delta::ToolCall(call) => eprintln!("[tool] {call:?}"),
-            Delta::Failed(reason) => panic!("provider failed: {reason}"),
-            Delta::Done {
-                stop_reason,
-                prompt_tokens,
-                completion_tokens,
-                ..
-            } => {
-                eprintln!("[done] {stop_reason} {prompt_tokens} in / {completion_tokens} out");
-                done = true;
-            }
-        }
-    }
+        .collect();
     eprintln!("TEXT: {text:?}");
-    assert!(done, "the stream must end with a done delta");
     assert!(!text.trim().is_empty(), "the model must answer");
 }
 
@@ -51,35 +32,30 @@ async fn the_provider_streams_an_answer() {
 #[ignore = "needs OPENAI_API_TOKEN; run with --ignored"]
 async fn a_tool_call_and_its_result_round_trip() {
     let provider = OpenAiProvider::from_env().expect("credentials");
-    let model = std::env::var("SA_MODEL").unwrap_or_default();
-    let tools = vec![ToolSpec {
-        name: "read".to_owned(),
-        description: "Read a file as text.".to_owned(),
-        parameters: json!({"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}),
-    }];
-    let ask = message::user("Read the file Cargo.toml with the read tool, then say what it is.");
+    let model_id = std::env::var("SA_MODEL").unwrap_or_default();
+    let model = provider.model(&model_id);
+    let tools = vec![ToolDefinition::new(
+        ToolName::new("read").expect("name"),
+        "Read a file as text.",
+        json!({"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}),
+    )];
+    let ask = Message::user("Read the file Cargo.toml with the read tool, then say what it is.");
 
     // a model may answer directly instead of calling the tool; that is a property of the
     // model, not of this code, so the phase is retried rather than failed.
     let mut calls = Vec::new();
     for _ in 0..5 {
-        let mut rx = provider
-            .stream(ChatRequest {
-                model: model.clone(),
-                system: None,
-                messages: vec![ask.clone()],
-                tools: tools.clone(),
-                max_tokens: Some(256),
-                reasoning_effort: None,
-                continue_final: false,
-            })
+        let response = model
+            .call(
+                CompletionRequest::new(ask.clone())
+                    .tools(tools.clone())
+                    .max_tokens(256),
+            )
             .await
-            .expect("stream");
-        while let Some(delta) = rx.recv().await {
-            match delta {
-                Delta::ToolCall(call) => calls.push(call),
-                Delta::Failed(reason) => panic!("provider failed: {reason}"),
-                _ => {}
+            .expect("completion");
+        for part in &response.choice {
+            if let AssistantContent::ToolCall(call) = part {
+                calls.push(call.clone());
             }
         }
         if !calls.is_empty() {
@@ -91,39 +67,37 @@ async fn a_tool_call_and_its_result_round_trip() {
     eprintln!("[call] {:?}", calls[0]);
 
     // the assistant turn must carry the call verbatim, and the result must name the tool.
-    let assistant =
-        message::assistant_with_calls("", std::slice::from_ref(&calls[0])).expect("assistant");
-    let result = message::tool_result(
-        &ToolCall {
-            id: calls[0].id.clone(),
-            name: calls[0].name.clone(),
-            arguments: calls[0].arguments.clone(),
-        },
+    let call = sa_core::llm::ToolCall {
+        id: calls[0].id.to_string(),
+        name: calls[0].function.name.to_string(),
+        arguments: serde_json::Value::Object(calls[0].function.arguments.clone()).to_string(),
+    };
+    let assistant = sa_core::llm::message::assistant_with_calls("", std::slice::from_ref(&call))
+        .expect("assistant");
+    let result = sa_core::llm::message::tool_result(
+        &call,
         "[package]\nname = \"sa\"\nversion = \"0.1.0\"",
         &[],
     )
     .expect("result");
 
-    let mut rx = provider
-        .stream(ChatRequest {
-            model,
-            system: None,
-            messages: vec![ask, assistant, result],
-            tools,
-            max_tokens: Some(256),
-            reasoning_effort: None,
-            continue_final: false,
-        })
+    let response = model
+        .call(
+            CompletionRequest::new(ask)
+                .messages([assistant, result])
+                .tools(tools)
+                .max_tokens(256),
+        )
         .await
-        .expect("stream");
-    let mut text = String::new();
-    while let Some(delta) = rx.recv().await {
-        match delta {
-            Delta::Text(chunk) => text.push_str(&chunk),
-            Delta::Failed(reason) => panic!("provider failed after the tool result: {reason}"),
-            _ => {}
-        }
-    }
+        .expect("completion after tool result");
+    let text: String = response
+        .choice
+        .iter()
+        .filter_map(|part| match part {
+            AssistantContent::Text(text) => Some(text.text.as_str()),
+            _ => None,
+        })
+        .collect();
     eprintln!("ANSWER: {text:?}");
     assert!(
         !text.trim().is_empty(),

@@ -6,8 +6,11 @@ use std::sync::{Arc, Mutex};
 use sa_core::agent::{
     Agent, AgentError, BoxFuture, EventSink, ToolExecutor, ToolOutcome, TurnRequest,
 };
-use sa_core::llm::{message, ChatRequest, Delta, Provider, ScriptedProvider, ToolCall, ToolSpec};
+use sa_core::llm::{message, Provider, ToolCall, ToolSpec};
 use sa_core::store::StoreError;
+use sa_core::test_model::{
+    done, model_from_receiver, text, tool_call, ScriptEvent, ScriptedProvider,
+};
 use serde_json::{json, Value};
 
 #[derive(Default)]
@@ -64,6 +67,7 @@ fn request() -> TurnRequest {
         reasoning_effort: None,
         images: Vec::new(),
         continue_final: false,
+        spill_dir: None,
     }
 }
 
@@ -71,26 +75,16 @@ fn request() -> TurnRequest {
 async fn tool_results_are_addressed_to_the_call_that_requested_them() {
     let provider = Arc::new(ScriptedProvider::new(vec![
         vec![
-            Delta::ToolCall(ToolCall {
-                id: "call_abc".to_owned(),
-                name: "read".to_owned(),
-                arguments: json!({"path": "main.rs"}).to_string(),
-            }),
-            Delta::Done {
-                stop_reason: "tool_calls".to_owned(),
-                prompt_tokens: 5,
-                completion_tokens: 5,
-                cached_tokens: 0,
-            },
+            tool_call(
+                "call_abc".to_owned(),
+                "read".to_owned(),
+                json!({"path": "main.rs"}).to_string(),
+            ),
+            done("tool_calls".to_owned(), 5, 5, 0),
         ],
         vec![
-            Delta::Text("it prints hello".to_owned()),
-            Delta::Done {
-                stop_reason: "stop".to_owned(),
-                prompt_tokens: 5,
-                completion_tokens: 5,
-                cached_tokens: 0,
-            },
+            text("it prints hello".to_owned()),
+            done("stop".to_owned(), 5, 5, 0),
         ],
     ]));
 
@@ -102,11 +96,11 @@ async fn tool_results_are_addressed_to_the_call_that_requested_them() {
     );
     agent.run_turn(request()).await.expect("turn");
 
-    let seen: Vec<ChatRequest> = provider.seen_requests();
+    let seen = provider.seen_requests();
     assert_eq!(seen.len(), 2, "the agent must continue after a tool call");
 
-    let messages = &seen[1].messages;
-    let calls = tool_calls(messages);
+    let messages = history(&seen[1]);
+    let calls = tool_calls(&messages);
     assert_eq!(calls.len(), 1, "the assistant turn carries the call");
     assert_eq!(calls[0].id.to_string(), "call_abc");
     assert_eq!(calls[0].function.name.to_string(), "read");
@@ -115,7 +109,7 @@ async fn tool_results_are_addressed_to_the_call_that_requested_them() {
         serde_json::json!({"path": "main.rs"})
     );
 
-    let results = tool_results(messages);
+    let results = tool_results(&messages);
     assert_eq!(results.len(), 1, "a tool result carrying the output");
     assert_eq!(
         results[0].call.to_string(),
@@ -152,27 +146,10 @@ async fn a_failed_tool_still_answers_the_call() {
 
     let provider = Arc::new(ScriptedProvider::new(vec![
         vec![
-            Delta::ToolCall(ToolCall {
-                id: "call_x".to_owned(),
-                name: "shell".to_owned(),
-                arguments: "{}".to_owned(),
-            }),
-            Delta::Done {
-                stop_reason: "tool_calls".to_owned(),
-                prompt_tokens: 1,
-                completion_tokens: 1,
-                cached_tokens: 0,
-            },
+            tool_call("call_x".to_owned(), "shell".to_owned(), "{}".to_owned()),
+            done("tool_calls".to_owned(), 1, 1, 0),
         ],
-        vec![
-            Delta::Text("gave up".to_owned()),
-            Delta::Done {
-                stop_reason: "stop".to_owned(),
-                prompt_tokens: 1,
-                completion_tokens: 1,
-                cached_tokens: 0,
-            },
-        ],
+        vec![text("gave up".to_owned()), done("stop".to_owned(), 1, 1, 0)],
     ]));
 
     let agent = Agent::new(
@@ -183,7 +160,8 @@ async fn a_failed_tool_still_answers_the_call() {
     agent.run_turn(request()).await.expect("turn");
 
     let seen = provider.seen_requests();
-    let results = tool_results(&seen[1].messages);
+    let messages = history(&seen[1]);
+    let results = tool_results(&messages);
     assert_eq!(results.len(), 1, "a result even when the tool fails");
     assert_eq!(results[0].call.to_string(), "call_x");
     assert!(
@@ -196,13 +174,14 @@ async fn a_failed_tool_still_answers_the_call() {
 struct StalledProvider;
 
 impl Provider for StalledProvider {
-    fn stream(&self, _request: ChatRequest) -> sa_core::llm::StreamFuture<'_> {
-        Box::pin(async {
-            let (tx, rx) = tokio::sync::mpsc::channel(4);
-            // leaked so the channel stays open: the stream simply stalls.
-            let _leaked = Box::leak(Box::new(tx));
-            Ok(rx)
-        })
+    fn model(
+        &self,
+        model: &str,
+    ) -> sa_core::rig_core::DynModel<sa_core::rig_core::operation::Completion> {
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        // leaked so the channel stays open: the stream simply stalls.
+        let _leaked = Box::leak(Box::new(tx));
+        model_from_receiver(model, rx)
     }
 }
 
@@ -284,12 +263,12 @@ fn an_image_rides_along_with_the_prompt() {
 
 #[tokio::test]
 async fn the_system_prompt_names_the_tools_the_rules_and_the_workspace() {
-    let provider = Arc::new(ScriptedProvider::new(vec![vec![Delta::Done {
-        stop_reason: "stop".to_owned(),
-        prompt_tokens: 1,
-        completion_tokens: 1,
-        cached_tokens: 0,
-    }]]));
+    let provider = Arc::new(ScriptedProvider::new(vec![vec![done(
+        "stop".to_owned(),
+        1,
+        1,
+        0,
+    )]]));
     let sink = Arc::new(RecordingSink::default());
     let agent = Agent::new(
         Arc::clone(&provider) as Arc<dyn Provider>,
@@ -302,8 +281,7 @@ async fn the_system_prompt_names_the_tools_the_rules_and_the_workspace() {
     let seen = provider.seen_requests();
     let system = seen
         .first()
-        .and_then(|request| request.system.as_ref())
-        .map(rig_core::completion::prompt::SystemPrompt::text)
+        .and_then(sa_core::rig_core::completion::CompletionRequest::system_instructions)
         .expect("a system prompt");
 
     assert!(
@@ -347,9 +325,13 @@ async fn a_flooding_tool_result_is_capped_and_marked() {
         }
         fn execute(&self, _call: ToolCall) -> BoxFuture<'_, Result<ToolOutcome, String>> {
             Box::pin(async {
+                // multi-byte lines, more than the line budget keeps.
+                let mut output = String::new();
+                for n in 0..3000 {
+                    let _ = std::fmt::Write::write_fmt(&mut output, format_args!("line {n} é\n"));
+                }
                 Ok(ToolOutcome {
-                    // multi-byte throughout, so a naive byte cut would panic.
-                    output: "é".repeat(sa_core::tools::MAX_TOOL_OUTPUT),
+                    output,
                     exit_code: Some(0),
                     images: Vec::new(),
                 })
@@ -359,24 +341,10 @@ async fn a_flooding_tool_result_is_capped_and_marked() {
 
     let provider = Arc::new(ScriptedProvider::new(vec![
         vec![
-            Delta::ToolCall(ToolCall {
-                id: "c1".to_owned(),
-                name: "shell".to_owned(),
-                arguments: json!({}).to_string(),
-            }),
-            Delta::Done {
-                stop_reason: "tool_calls".to_owned(),
-                prompt_tokens: 1,
-                completion_tokens: 1,
-                cached_tokens: 0,
-            },
+            tool_call("c1".to_owned(), "shell".to_owned(), json!({}).to_string()),
+            done("tool_calls".to_owned(), 1, 1, 0),
         ],
-        vec![Delta::Done {
-            stop_reason: "stop".to_owned(),
-            prompt_tokens: 1,
-            completion_tokens: 1,
-            cached_tokens: 0,
-        }],
+        vec![done("stop".to_owned(), 1, 1, 0)],
     ]));
     let sink = Arc::new(RecordingSink::default());
     let agent = Agent::new(
@@ -385,7 +353,10 @@ async fn a_flooding_tool_result_is_capped_and_marked() {
         Arc::clone(&sink) as Arc<dyn EventSink>,
     );
 
-    let _ = agent.run_turn(request()).await;
+    let spill = tempfile::tempdir().expect("spill");
+    let mut request = request();
+    request.spill_dir = Some(spill.path().to_path_buf());
+    let _ = agent.run_turn(request).await;
 
     let completed = sink
         .events
@@ -397,8 +368,18 @@ async fn a_flooding_tool_result_is_capped_and_marked() {
         .expect("a tool result");
     assert_eq!(completed["truncated"], json!(true), "the cut is recorded");
     let output = completed["output"].as_str().expect("output");
-    assert!(output.len() <= sa_core::tools::MAX_TOOL_OUTPUT + 16);
-    assert!(output.ends_with("[truncated]"), "the cut is marked");
+    assert!(
+        output.contains("full output at"),
+        "the spill file is named: {output}"
+    );
+    assert!(output.contains("line 2999"), "the tail is kept: {output}");
+    let spilled = std::fs::read_dir(spill.path())
+        .expect("spill dir")
+        .flatten()
+        .next()
+        .expect("a spill file");
+    let body = std::fs::read_to_string(spilled.path()).expect("spill body");
+    assert!(body.contains("line 0 "), "the whole output is kept");
 }
 
 /// a sink holding messages the operator typed while the turn was running.
@@ -429,24 +410,14 @@ impl EventSink for SteeringSink {
 async fn a_steering_message_reaches_the_next_model_round_trip() {
     let provider = Arc::new(ScriptedProvider::new(vec![
         vec![
-            Delta::ToolCall(ToolCall {
-                id: "call_1".to_owned(),
-                name: "read".to_owned(),
-                arguments: json!({"path": "main.rs"}).to_string(),
-            }),
-            Delta::Done {
-                stop_reason: "tool_calls".to_owned(),
-                prompt_tokens: 5,
-                completion_tokens: 5,
-                cached_tokens: 0,
-            },
+            tool_call(
+                "call_1".to_owned(),
+                "read".to_owned(),
+                json!({"path": "main.rs"}).to_string(),
+            ),
+            done("tool_calls".to_owned(), 5, 5, 0),
         ],
-        vec![Delta::Done {
-            stop_reason: "stop".to_owned(),
-            prompt_tokens: 1,
-            completion_tokens: 1,
-            cached_tokens: 0,
-        }],
+        vec![done("stop".to_owned(), 1, 1, 0)],
     ]));
     let sink = Arc::new(SteeringSink {
         pending: Mutex::new(vec!["stop and run the tests".to_owned()]),
@@ -461,13 +432,13 @@ async fn a_steering_message_reaches_the_next_model_round_trip() {
 
     let seen = provider.seen_requests();
     assert!(seen.len() >= 2, "the tool call forces another round trip");
-    let carried = user_texts(&seen[1].messages)
+    let carried = user_texts(&history(&seen[1]))
         .iter()
         .any(|text| text == "stop and run the tests");
     assert!(
         carried,
         "the steering message must reach the model: {:?}",
-        user_texts(&seen[1].messages)
+        user_texts(&history(&seen[1]))
     );
 }
 
@@ -477,28 +448,18 @@ async fn steering_is_delivered_one_message_per_round_trip() {
     // for the next round-trip, which is pi's one-at-a-time default.
     let tool_call = |id: &str| {
         vec![
-            Delta::ToolCall(ToolCall {
-                id: id.to_owned(),
-                name: "read".to_owned(),
-                arguments: json!({"path": "main.rs"}).to_string(),
-            }),
-            Delta::Done {
-                stop_reason: "tool_calls".to_owned(),
-                prompt_tokens: 1,
-                completion_tokens: 1,
-                cached_tokens: 0,
-            },
+            tool_call(
+                id.to_owned(),
+                "read".to_owned(),
+                json!({"path": "main.rs"}).to_string(),
+            ),
+            done("tool_calls".to_owned(), 1, 1, 0),
         ]
     };
     let provider = Arc::new(ScriptedProvider::new(vec![
         tool_call("call_1"),
         tool_call("call_2"),
-        vec![Delta::Done {
-            stop_reason: "stop".to_owned(),
-            prompt_tokens: 1,
-            completion_tokens: 1,
-            cached_tokens: 0,
-        }],
+        vec![done("stop".to_owned(), 1, 1, 0)],
     ]));
     let sink = Arc::new(SteeringSink {
         pending: Mutex::new(vec!["first".to_owned(), "second".to_owned()]),
@@ -514,24 +475,24 @@ async fn steering_is_delivered_one_message_per_round_trip() {
     let seen = provider.seen_requests();
     assert!(seen.len() >= 3, "two tool calls force three round trips");
     assert!(
-        user_texts(&seen[0].messages)
+        user_texts(&history(&seen[0]))
             .iter()
             .any(|text| text == "first"),
         "the first message lands on the first round trip"
     );
     assert!(
-        !user_texts(&seen[0].messages)
+        !user_texts(&history(&seen[0]))
             .iter()
             .any(|text| text == "second"),
         "the second waits its turn: {:?}",
-        user_texts(&seen[0].messages)
+        user_texts(&history(&seen[0]))
     );
     assert!(
-        user_texts(&seen[1].messages)
+        user_texts(&history(&seen[1]))
             .iter()
             .any(|text| text == "second"),
         "and lands on the next one: {:?}",
-        user_texts(&seen[1].messages)
+        user_texts(&history(&seen[1]))
     );
 }
 
@@ -563,27 +524,10 @@ impl ToolExecutor for HangingTool {
 async fn escape_abandons_a_running_tool_instead_of_waiting_for_it() {
     let provider = ScriptedProvider::new(vec![
         vec![
-            Delta::ToolCall(ToolCall {
-                id: "c1".to_owned(),
-                name: "read".to_owned(),
-                arguments: "{}".to_owned(),
-            }),
-            Delta::Done {
-                stop_reason: "tool_calls".to_owned(),
-                prompt_tokens: 1,
-                completion_tokens: 1,
-                cached_tokens: 0,
-            },
+            tool_call("c1".to_owned(), "read".to_owned(), "{}".to_owned()),
+            done("tool_calls".to_owned(), 1, 1, 0),
         ],
-        vec![
-            Delta::Text("done".to_owned()),
-            Delta::Done {
-                stop_reason: "stop".to_owned(),
-                prompt_tokens: 1,
-                completion_tokens: 1,
-                cached_tokens: 0,
-            },
-        ],
+        vec![text("done".to_owned()), done("stop".to_owned(), 1, 1, 0)],
     ]);
     let sink = Arc::new(CancellingSink {
         cancelled: std::sync::atomic::AtomicBool::new(false),
@@ -633,30 +577,16 @@ async fn escape_abandons_a_running_tool_instead_of_waiting_for_it() {
 async fn a_turn_runs_past_any_fixed_number_of_rounds() {
     // 60 tool rounds then an answer: more rounds than any cap we used to impose.
     let rounds = 60;
-    let mut script: Vec<Vec<Delta>> = Vec::new();
+    let mut script: Vec<Vec<ScriptEvent>> = Vec::new();
     for index in 0..rounds {
         script.push(vec![
-            Delta::ToolCall(ToolCall {
-                id: format!("c{index}"),
-                name: "read".to_owned(),
-                arguments: "{}".to_owned(),
-            }),
-            Delta::Done {
-                stop_reason: "tool_calls".to_owned(),
-                prompt_tokens: 1,
-                completion_tokens: 1,
-                cached_tokens: 0,
-            },
+            tool_call(format!("c{index}"), "read".to_owned(), "{}".to_owned()),
+            done("tool_calls".to_owned(), 1, 1, 0),
         ]);
     }
     script.push(vec![
-        Delta::Text("finally".to_owned()),
-        Delta::Done {
-            stop_reason: "stop".to_owned(),
-            prompt_tokens: 1,
-            completion_tokens: 1,
-            cached_tokens: 0,
-        },
+        text("finally".to_owned()),
+        done("stop".to_owned(), 1, 1, 0),
     ]);
 
     let provider = ScriptedProvider::new(script);
@@ -672,6 +602,27 @@ async fn a_turn_runs_past_any_fixed_number_of_rounds() {
         .await
         .expect("the turn must finish");
     assert_eq!(turn.text, "finally");
+}
+
+/// the conversation a recorded request carries, as owned messages.
+fn history(
+    request: &sa_core::rig_core::completion::CompletionRequest,
+) -> Vec<sa_core::rig_core::completion::Message> {
+    request
+        .chat_history
+        .iter()
+        .map(|message| (**message).clone())
+        .collect()
+}
+
+/// whether the recorded request asked the provider to continue the final message.
+fn continues_final(request: &sa_core::rig_core::completion::CompletionRequest) -> bool {
+    request
+        .additional_params
+        .as_ref()
+        .and_then(|params| params.get("continue_final_message"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
 }
 
 /// the tool calls an assistant turn asked for.
@@ -749,13 +700,8 @@ async fn a_follow_up_turn_sees_what_the_last_one_did() {
     // the regression: history was rebuilt from prompts and prose alone, so every turn began
     // with no record of the files it had read and re-derived the workspace from scratch.
     let provider = Arc::new(ScriptedProvider::new(vec![vec![
-        Delta::Text("nothing to do".to_owned()),
-        Delta::Done {
-            stop_reason: "stop".to_owned(),
-            prompt_tokens: 1,
-            completion_tokens: 1,
-            cached_tokens: 0,
-        },
+        text("nothing to do".to_owned()),
+        done("stop".to_owned(), 1, 1, 0),
     ]]));
     let agent = Agent::new(
         Arc::clone(&provider) as Arc<dyn Provider>,
@@ -792,16 +738,16 @@ async fn a_follow_up_turn_sees_what_the_last_one_did() {
     agent.run_turn(follow_up).await.expect("turn");
 
     let seen = provider.seen_requests();
-    let messages = &seen[0].messages;
-    let texts = user_texts(messages);
+    let messages = history(&seen[0]);
+    let texts = user_texts(&messages);
     assert!(
         texts.iter().any(|text| text == "read main.rs"),
         "the earlier prompt must be carried: {texts:?}"
     );
-    let calls = tool_calls(messages);
+    let calls = tool_calls(&messages);
     assert_eq!(calls.len(), 1, "the earlier tool call must be carried");
     assert_eq!(calls[0].id.to_string(), "call_abc");
-    let results = tool_results(messages);
+    let results = tool_results(&messages);
     assert_eq!(results.len(), 1, "the earlier tool result must be carried");
     assert!(
         format!("{:?}", results[0].content).contains("fn main() {}"),
@@ -816,13 +762,8 @@ async fn every_round_of_tool_calls_in_the_history_keeps_its_own_results() {
     // round's call was never announced and rig dropped its result as an orphan. the model
     // then re-read files it had already read.
     let provider = Arc::new(ScriptedProvider::new(vec![vec![
-        Delta::Text("done".to_owned()),
-        Delta::Done {
-            stop_reason: "stop".to_owned(),
-            prompt_tokens: 1,
-            completion_tokens: 1,
-            cached_tokens: 0,
-        },
+        text("done".to_owned()),
+        done("stop".to_owned(), 1, 1, 0),
     ]]));
     let agent = Agent::new(
         Arc::clone(&provider) as Arc<dyn Provider>,
@@ -874,15 +815,15 @@ async fn every_round_of_tool_calls_in_the_history_keeps_its_own_results() {
     agent.run_turn(follow_up).await.expect("turn");
 
     let seen = provider.seen_requests();
-    let messages = &seen[0].messages;
-    let calls = tool_calls(messages);
+    let messages = history(&seen[0]);
+    let calls = tool_calls(&messages);
     let ids: Vec<String> = calls.iter().map(|call| call.id.to_string()).collect();
     assert_eq!(
         ids,
         ["call_one", "call_two"],
         "both rounds must announce their own calls"
     );
-    let results = tool_results(messages);
+    let results = tool_results(&messages);
     assert_eq!(
         results.len(),
         2,
@@ -900,13 +841,8 @@ async fn a_round_that_reports_tool_calls_but_makes_none_ends_the_turn() {
     // the regression: a stop reason of tool_calls with no calls in it looped forever,
     // because the loop only ended when the reason was not tool_calls.
     let provider = Arc::new(ScriptedProvider::new(vec![vec![
-        Delta::Text("thinking".to_owned()),
-        Delta::Done {
-            stop_reason: "tool_calls".to_owned(),
-            prompt_tokens: 1,
-            completion_tokens: 1,
-            cached_tokens: 0,
-        },
+        text("thinking".to_owned()),
+        done("tool_calls".to_owned(), 1, 1, 0),
     ]]));
     let agent = Agent::new(
         Arc::clone(&provider) as Arc<dyn Provider>,
@@ -931,13 +867,8 @@ async fn a_round_that_reports_tool_calls_but_makes_none_ends_the_turn() {
 #[tokio::test]
 async fn a_truncated_answer_is_recorded_as_the_reason_it_stopped() {
     let provider = Arc::new(ScriptedProvider::new(vec![vec![
-        Delta::Text("half a sen".to_owned()),
-        Delta::Done {
-            stop_reason: "length".to_owned(),
-            prompt_tokens: 1,
-            completion_tokens: 1,
-            cached_tokens: 0,
-        },
+        text("half a sen".to_owned()),
+        done("length".to_owned(), 1, 1, 0),
     ]]));
     let sink = Arc::new(RecordingSink::default());
     let agent = Agent::new(
@@ -957,13 +888,8 @@ async fn a_continued_turn_carries_on_the_answer_that_was_cut_off() {
     // a bare dot resumes: the conversation ends on the answer being continued, and no
     // prompt is put in front of the model.
     let provider = Arc::new(ScriptedProvider::new(vec![vec![
-        Delta::Text("ku".to_owned()),
-        Delta::Done {
-            stop_reason: "stop".to_owned(),
-            prompt_tokens: 1,
-            completion_tokens: 1,
-            cached_tokens: 0,
-        },
+        text("ku".to_owned()),
+        done("stop".to_owned(), 1, 1, 0),
     ]]));
     let agent = Agent::new(
         Arc::clone(&provider) as Arc<dyn Provider>,
@@ -988,14 +914,14 @@ async fn a_continued_turn_carries_on_the_answer_that_was_cut_off() {
     let seen = provider.seen_requests();
     assert_eq!(seen.len(), 1);
     assert!(
-        seen[0].continue_final,
+        continues_final(&seen[0]),
         "the request asks the endpoint to continue the last message"
     );
-    let messages = &seen[0].messages;
+    let messages = history(&seen[0]);
     assert!(
-        !user_texts(messages).iter().any(|text| text == "."),
+        !user_texts(&messages).iter().any(|text| text == "."),
         "a bare dot is not sent to the model: {:?}",
-        user_texts(messages)
+        user_texts(&messages)
     );
     assert!(
         matches!(
@@ -1013,26 +939,16 @@ async fn a_continued_turn_stops_asking_to_continue_after_its_first_request() {
     // asked the endpoint to continue the wrong thing.
     let provider = Arc::new(ScriptedProvider::new(vec![
         vec![
-            Delta::ToolCall(ToolCall {
-                id: "call_abc".to_owned(),
-                name: "read".to_owned(),
-                arguments: json!({"path": "main.rs"}).to_string(),
-            }),
-            Delta::Done {
-                stop_reason: "tool_calls".to_owned(),
-                prompt_tokens: 5,
-                completion_tokens: 5,
-                cached_tokens: 0,
-            },
+            tool_call(
+                "call_abc".to_owned(),
+                "read".to_owned(),
+                json!({"path": "main.rs"}).to_string(),
+            ),
+            done("tool_calls".to_owned(), 5, 5, 0),
         ],
         vec![
-            Delta::Text("carried on".to_owned()),
-            Delta::Done {
-                stop_reason: "stop".to_owned(),
-                prompt_tokens: 5,
-                completion_tokens: 5,
-                cached_tokens: 0,
-            },
+            text("carried on".to_owned()),
+            done("stop".to_owned(), 5, 5, 0),
         ],
     ]));
     let agent = Agent::new(
@@ -1057,11 +973,11 @@ async fn a_continued_turn_stops_asking_to_continue_after_its_first_request() {
     let seen = provider.seen_requests();
     assert_eq!(seen.len(), 2, "the agent continues after the tool call");
     assert!(
-        seen[0].continue_final,
+        continues_final(&seen[0]),
         "the first request continues the interrupted answer"
     );
     assert!(
-        !seen[1].continue_final,
+        !continues_final(&seen[1]),
         "a later round-trip ends on a tool result, so it must not ask to continue"
     );
 }
@@ -1072,13 +988,8 @@ async fn a_prompt_repeated_from_an_earlier_turn_is_still_history() {
     // the earlier one from the model's view. the turn's own event is the one to drop, and
     // its id says which that is.
     let provider = Arc::new(ScriptedProvider::new(vec![vec![
-        Delta::Text("done".to_owned()),
-        Delta::Done {
-            stop_reason: "stop".to_owned(),
-            prompt_tokens: 1,
-            completion_tokens: 1,
-            cached_tokens: 0,
-        },
+        text("done".to_owned()),
+        done("stop".to_owned(), 1, 1, 0),
     ]]));
     let agent = Agent::new(
         Arc::clone(&provider) as Arc<dyn Provider>,
@@ -1110,7 +1021,7 @@ async fn a_prompt_repeated_from_an_earlier_turn_is_still_history() {
     agent.run_turn(request).await.expect("turn");
 
     let seen = provider.seen_requests();
-    let texts = user_texts(&seen[0].messages);
+    let texts = user_texts(&history(&seen[0]));
     assert_eq!(
         texts.iter().filter(|text| *text == "run the tests").count(),
         2,
@@ -1150,15 +1061,16 @@ async fn a_cancelled_turn_records_what_it_had_written() {
     struct HangingProvider;
 
     impl Provider for HangingProvider {
-        fn stream(&self, _request: ChatRequest) -> sa_core::llm::StreamFuture<'_> {
-            Box::pin(async {
-                let (tx, rx) = tokio::sync::mpsc::channel(8);
-                tokio::spawn(async move {
-                    let _ = tx.send(Delta::Text("an old".to_owned())).await;
-                    std::future::pending::<()>().await;
-                });
-                Ok(rx)
-            })
+        fn model(
+            &self,
+            model: &str,
+        ) -> sa_core::rig_core::DynModel<sa_core::rig_core::operation::Completion> {
+            let (tx, rx) = tokio::sync::mpsc::channel(8);
+            tokio::spawn(async move {
+                let _ = tx.send(text("an old")).await;
+                std::future::pending::<()>().await;
+            });
+            model_from_receiver(model, rx)
         }
     }
 
@@ -1219,26 +1131,16 @@ impl ToolExecutor for PictureTool {
 async fn a_tool_image_reaches_the_model_and_the_log() {
     let provider = Arc::new(ScriptedProvider::new(vec![
         vec![
-            Delta::ToolCall(ToolCall {
-                id: "call_img".to_owned(),
-                name: "read".to_owned(),
-                arguments: json!({"path": "shot.png"}).to_string(),
-            }),
-            Delta::Done {
-                stop_reason: "tool_calls".to_owned(),
-                prompt_tokens: 5,
-                completion_tokens: 5,
-                cached_tokens: 0,
-            },
+            tool_call(
+                "call_img".to_owned(),
+                "read".to_owned(),
+                json!({"path": "shot.png"}).to_string(),
+            ),
+            done("tool_calls".to_owned(), 5, 5, 0),
         ],
         vec![
-            Delta::Text("a screenshot".to_owned()),
-            Delta::Done {
-                stop_reason: "stop".to_owned(),
-                prompt_tokens: 5,
-                completion_tokens: 5,
-                cached_tokens: 0,
-            },
+            text("a screenshot".to_owned()),
+            done("stop".to_owned(), 5, 5, 0),
         ],
     ]));
     let sink = Arc::new(RecordingSink::default());
@@ -1251,7 +1153,7 @@ async fn a_tool_image_reaches_the_model_and_the_log() {
 
     let seen = provider.seen_requests();
     assert_eq!(seen.len(), 2, "the agent must continue after the call");
-    let carried: usize = seen[1].messages.iter().map(|m| m.images().count()).sum();
+    let carried: usize = history(&seen[1]).iter().map(|m| m.images().count()).sum();
     assert_eq!(carried, 1, "the picture rides with the tool result");
 
     let events = sink.events.lock().expect("events");

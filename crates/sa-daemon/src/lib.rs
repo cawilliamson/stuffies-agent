@@ -350,6 +350,7 @@ async fn host(
             gate: gate_from_env(),
             lock_dir: cfg.runtime_dir.join("locks"),
             checkpoint_dir: cfg.state_dir.join("checkpoints"),
+            spill_dir: cfg.state_dir.join("spill"),
             turn_timeout_secs: cfg.turn_timeout_secs,
             aux_budget_secs: cfg.aux_budget_secs,
         }),

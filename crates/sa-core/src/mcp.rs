@@ -8,15 +8,16 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use rig_rmcp::McpConnection;
-use rmcp::model::CallToolRequestParams;
+use rig_core::message::ToolName;
+use rig_core::tool::{DynamicTool, ToolContext};
+use rig_rmcp::{McpConnection, McpTool};
 use rmcp::service::ServiceExt;
 use rmcp::transport::streamable_http_client::{
     StreamableHttpClientTransport, StreamableHttpClientTransportConfig, StreamableHttpClientWorker,
 };
 use rmcp::transport::TokioChildProcess;
 use serde::Deserialize;
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 use crate::llm::ToolSpec;
 
@@ -184,12 +185,20 @@ pub struct ServerStatus {
     pub error: Option<String>,
 }
 
+struct ConnectedTool {
+    /// the model-facing name.
+    exposed: String,
+    /// the tool as rig's dynamic tool: schema, timeout, cancellation and result shaping are
+    /// rig-rmcp's.
+    tool: DynamicTool,
+    spec: ToolSpec,
+}
+
 struct Connected {
     name: String,
-    connection: McpConnection,
-    timeout: Duration,
-    /// the model-facing name, the name the server knows it by, and what the model is told.
-    tools: Vec<(String, String, ToolSpec)>,
+    /// kept open for the tools that reference it.
+    _connection: McpConnection,
+    tools: Vec<ConnectedTool>,
 }
 
 /// every server the daemon could reach, and the tools they offer.
@@ -230,7 +239,7 @@ impl Hub {
                         tools: connected
                             .tools
                             .iter()
-                            .map(|(exposed, _, _)| exposed.clone())
+                            .map(|tool| tool.exposed.clone())
                             .collect(),
                         error: None,
                     });
@@ -252,7 +261,7 @@ impl Hub {
     pub fn specs(&self) -> Vec<ToolSpec> {
         self.servers
             .iter()
-            .flat_map(|server| server.tools.iter().map(|(_, _, spec)| spec.clone()))
+            .flat_map(|server| server.tools.iter().map(|tool| tool.spec.clone()))
             .collect()
     }
 
@@ -264,58 +273,26 @@ impl Hub {
 
     /// calls a tool by its model-facing name.
     pub async fn call(&self, tool: &str, args: &Value) -> Result<String, String> {
-        let Some((server, real)) = self.servers.iter().find_map(|server| {
+        let Some((server, connected)) = self.servers.iter().find_map(|server| {
             server
                 .tools
                 .iter()
-                .find(|(exposed, _, _)| exposed == tool)
-                .map(|(_, real, _)| (server, real))
+                .find(|candidate| candidate.exposed == tool)
+                .map(|connected| (server, connected))
         }) else {
             return Err(format!("no mcp server offers {tool}"));
         };
 
-        let arguments: Map<String, Value> = args.as_object().cloned().unwrap_or_default();
-        let mut params = CallToolRequestParams::new(real.clone());
-        params.arguments = Some(arguments);
-
-        let call = server.connection.peer().call_tool(params);
-        let result = match tokio::time::timeout(server.timeout, call).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(err)) => return Err(format!("{}: {err}", server.name)),
-            Err(_) => {
-                return Err(format!(
-                    "{}: no answer within {}s",
-                    server.name,
-                    server.timeout.as_secs()
-                ));
-            }
-        };
-
-        if result.is_error.unwrap_or(false) {
-            return Err(render(&result));
-        }
-        Ok(render(&result))
-    }
-}
-
-/// the model sees the text blocks of a result; anything else is carried as json.
-fn render(result: &rmcp::model::CallToolResult) -> String {
-    let mut out = String::new();
-    for block in &result.content {
-        if !out.is_empty() {
-            out.push('\n');
-        }
-        match block {
-            rmcp::model::ContentBlock::Text(text) => out.push_str(&text.text),
-            other => out.push_str(&serde_json::to_string(other).unwrap_or_default()),
+        let mut context = ToolContext::new();
+        match connected.tool.run_with(&mut context, args.clone()).await {
+            Ok(output) => Ok(output.render()),
+            Err(error) => Err(format!(
+                "{}: {}",
+                server.name,
+                error.model_output().render()
+            )),
         }
     }
-    if out.is_empty() {
-        if let Some(structured) = &result.structured_content {
-            out.push_str(&serde_json::to_string(structured).unwrap_or_default());
-        }
-    }
-    out
 }
 
 const fn transport_name(entry: &ServerEntry) -> &'static str {
@@ -334,36 +311,42 @@ async fn connect_one(name: &str, entry: &ServerEntry) -> Result<Connected, Strin
         None => return Err("needs a command or a url, not both or neither".to_owned()),
     };
 
-    let listed = tokio::time::timeout(CONNECT_TIMEOUT, connection.tools())
+    let listed: Vec<McpTool> = tokio::time::timeout(CONNECT_TIMEOUT, connection.tools())
         .await
         .map_err(|_| "timed out listing tools".to_owned())?
         .map_err(|err| err.to_string())?;
 
-    let tools = listed
-        .into_iter()
-        .map(|tool| {
-            let definition = tool.definition();
-            let real = definition.name.to_string();
-            let exposed = tool_name(name, &real);
-            let spec = ToolSpec {
-                name: exposed.clone(),
-                description: format!(
-                    "{} (mcp: {name})",
-                    definition
-                        .description
-                        .as_deref()
-                        .unwrap_or("An mcp server tool.")
-                ),
-                parameters: Value::Object((*definition.input_schema).clone()),
-            };
-            (exposed, real, spec)
-        })
-        .collect();
+    let mut tools = Vec::with_capacity(listed.len());
+    for listed in listed {
+        let definition = listed.definition();
+        let real = definition.name.to_string();
+        let exposed = tool_name(name, &real);
+        let spec = ToolSpec {
+            name: exposed.clone(),
+            description: format!(
+                "{} (mcp: {name})",
+                definition
+                    .description
+                    .as_deref()
+                    .unwrap_or("An mcp server tool.")
+            ),
+            parameters: Value::Object((*definition.input_schema).clone()),
+        };
+        let name_for_model =
+            ToolName::new(exposed.clone()).map_err(|err| format!("{exposed}: {err}"))?;
+        let dynamic =
+            DynamicTool::try_from(listed.with_name(name_for_model).with_timeout(Some(timeout)))
+                .map_err(|err| format!("{exposed}: {err}"))?;
+        tools.push(ConnectedTool {
+            exposed,
+            tool: dynamic,
+            spec,
+        });
+    }
 
     Ok(Connected {
         name: name.to_owned(),
-        connection,
-        timeout,
+        _connection: connection,
         tools,
     })
 }

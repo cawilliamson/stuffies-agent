@@ -15,10 +15,12 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use rig_core::completion::message::{DocumentSourceKind, MimeType as _, ToolResultContent};
-use rig_core::tool::{ExitStatus, IntoToolOutput as _, Tool, ToolContext, ToolOutput};
+use rig_core::schemars::{self, JsonSchema};
+use rig_core::tool::{args_schema, ExitStatus, IntoToolOutput as _, Tool, ToolContext, ToolOutput};
 use rig_tools::process::Launcher;
 use rig_tools::workspace::Local;
 use rig_tools::{Delete, Edit, List, Live, Move, Read, Search, Seen, Shell, Write};
+use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::agent::{BoxFuture, ToolExecutor, ToolOutcome};
@@ -125,11 +127,13 @@ impl RigTools {
 
 /// the built-in tools, bound to one workspace.
 pub struct ToolRegistry {
-    workspace: PathBuf,
     /// the mcp servers this daemon reached, if any. their tools are the model's too.
     mcp: Option<Arc<crate::mcp::Hub>>,
-    /// the language servers this daemon started, if any. they answer about the code.
-    lsp: Option<Arc<crate::lsp::Hub>>,
+    /// the sa-specific tools, each a rig tool with its own typed arguments.
+    todo: TodoTool,
+    web_fetch: WebFetchTool,
+    web_search: WebSearchTool,
+    lsp_tool: LspTool,
     /// the rig-tools, built once and shared by every call.
     rig: RigTools,
     /// the tool list, built on first use.
@@ -141,10 +145,16 @@ impl ToolRegistry {
     #[must_use]
     pub fn new(workspace: PathBuf) -> Self {
         let rig = RigTools::new(&workspace);
-        Self {
+        let lsp_tool = LspTool {
+            hub: None,
             workspace,
+        };
+        Self {
             mcp: None,
-            lsp: None,
+            todo: TodoTool,
+            web_fetch: WebFetchTool,
+            web_search: WebSearchTool,
+            lsp_tool,
             rig,
             specs: OnceLock::new(),
         }
@@ -159,29 +169,19 @@ impl ToolRegistry {
         lsp: Arc<crate::lsp::Hub>,
     ) -> Self {
         let rig = RigTools::new(&workspace);
-        Self {
+        let lsp_tool = LspTool {
+            hub: Some(lsp),
             workspace,
+        };
+        Self {
             mcp: Some(mcp),
-            lsp: Some(lsp),
+            todo: TodoTool,
+            web_fetch: WebFetchTool,
+            web_search: WebSearchTool,
+            lsp_tool,
             rig,
             specs: OnceLock::new(),
         }
-    }
-
-    /// resolves a caller-supplied path against the workspace and refuses anything outside it.
-    fn resolve(&self, raw: &str) -> Result<PathBuf, ToolError> {
-        let joined = if Path::new(raw).is_absolute() {
-            PathBuf::from(raw)
-        } else {
-            self.workspace.join(raw)
-        };
-        let normalised = normalise(&joined);
-        let root = real(&self.workspace);
-        let checked = real(&normalised);
-        if !checked.starts_with(&root) {
-            return Err(ToolError::Escape(checked.display().to_string()));
-        }
-        Ok(normalised)
     }
 
     /// checks a call against the tool's own schema before it runs, so a mistake is
@@ -231,21 +231,16 @@ impl ToolRegistry {
         match call.name.as_str() {
             "delete" => invoke(&self.rig.delete, args.clone()).await,
             "edit" => invoke(&self.rig.edit, args.clone()).await,
-            "goal_done" => Self::goal_done(args, Some(sink)).map(text),
+            "goal_done" => Self::goal_done(args, Some(sink)),
             "list" => invoke(&self.rig.list, args.clone()).await,
-            "lsp" => self.lsp_call(args).await.map(text),
+            "lsp" => invoke(&self.lsp_tool, args.clone()).await,
             "move" => invoke(&self.rig.move_, args.clone()).await,
             "read" => invoke(&self.rig.read, args.clone()).await,
             "search" => invoke(&self.rig.search, args.clone()).await,
             "shell" => invoke(&self.rig.shell, args.clone()).await,
-            "todo" => Self::todo(args).map(text),
-            "web_fetch" => crate::web::fetch(required(args, "url")?).await.map(text),
-            "web_search" => {
-                let query = required(args, "query")?;
-                crate::web::search(query, crate::web::limit_from(args))
-                    .await
-                    .map(text)
-            }
+            "todo" => invoke(&self.todo, args.clone()).await,
+            "web_fetch" => invoke(&self.web_fetch, args.clone()).await,
+            "web_search" => invoke(&self.web_search, args.clone()).await,
             "write" => invoke(&self.rig.write, args.clone()).await,
             other => Err(ToolError::Unknown(other.to_owned())),
         }
@@ -262,15 +257,278 @@ impl ToolRegistry {
         (shell, rx)
     }
 
-    /// the queries an editor makes: what a symbol is, where it is defined, who uses it, and
-    /// what the file's declarations are.
-    async fn lsp_call(&self, args: &Value) -> Result<String, ToolError> {
+    /// marks the active goal done. the whole effect is the event it records: the daemon
+    /// reads its own log to decide whether another nudge is owed, so there is no second copy
+    /// of "is this finished" that can disagree with the transcript.
+    fn goal_done(
+        args: &Value,
+        sink: Option<&dyn crate::agent::OutputSink>,
+    ) -> Result<ToolOutcome, ToolError> {
+        let parsed: GoalDoneArgs = serde_json::from_value(args.clone())
+            .map_err(|error| ToolError::Args(format!("bad arguments: {error}")))?;
+        let summary = parsed.summary.trim();
+        if summary.is_empty() {
+            return Err(ToolError::Args("summary is empty".to_owned()));
+        }
+        if let Some(sink) = sink {
+            sink.event(
+                sa_proto::session::kinds::GOAL_DONE,
+                &json!({"summary": summary}),
+            );
+        }
+        Ok(text(format!("goal marked done: {summary}")))
+    }
+
+    /// the tool list, built from the rig-tools' own descriptions and schemas plus the
+    /// sa-specific tools and any connected mcp server's.
+    fn build_specs(&self) -> Vec<ToolSpec> {
+        let mut tools = vec![
+            spec_of(&self.rig.delete),
+            spec_of(&self.rig.edit),
+            spec(
+                "goal_done",
+                GOAL_DONE_DESCRIPTION,
+                args_schema::<GoalDoneArgs>(),
+            ),
+            spec_of(&self.rig.list),
+            spec_of(&self.lsp_tool),
+            spec_of(&self.rig.move_),
+            spec_of(&self.rig.read),
+            spec_of(&self.rig.search),
+            spec_of(&self.rig.shell),
+            spec_of(&self.todo),
+            spec_of(&self.web_fetch),
+            spec_of(&self.web_search),
+            spec_of(&self.rig.write),
+        ];
+        // every connected server's tools, named so they cannot shadow a built-in.
+        if let Some(hub) = self.mcp.as_deref() {
+            tools.extend(hub.specs());
+        }
+        tools
+    }
+}
+
+const GOAL_DONE_DESCRIPTION: &str = "Signal that the active goal is genuinely achieved, or \
+ that impossibility is confirmed. Give an honest one-line summary: exploratory progress \
+ (\"investigated\", \"explored as far as possible\") is not completion. A blocker is a result \
+ too, so say exactly what blocks it.";
+
+/// arguments of `goal_done`.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct GoalDoneArgs {
+    /// one honest line saying what was achieved or what blocks it.
+    summary: String,
+}
+
+/// renders the plan the model is working to. nothing is stored: the model sends the whole
+/// list each time and the transcript is where it lives, so a restart or a second client
+/// costs nothing.
+#[derive(Debug, Clone, Default)]
+struct TodoTool;
+
+/// arguments of `todo`.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct TodoArgs {
+    /// the whole plan, replacing the previous one.
+    items: Vec<TodoItem>,
+}
+
+/// one item of a plan.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct TodoItem {
+    /// what the step is.
+    content: String,
+    /// one of `completed`, `in_progress` or `pending`.
+    status: String,
+}
+
+impl Tool for TodoTool {
+    const NAME: &'static str = "todo";
+    type Args = TodoArgs;
+    type Output = String;
+    type Error = ToolError;
+
+    fn description(&self) -> String {
+        format!(
+            "Record the plan for a multi-step task and get it back as a checklist. Send the \
+             whole list every time: it replaces the previous one. `items` is a list of \
+             `{{content, status}}` where status is one of: `completed`, `in_progress`, \
+             `pending`. Keep at most one item `in_progress`. At most {MAX_TODOS} items."
+        )
+    }
+
+    fn parameters(&self) -> Value {
+        args_schema::<TodoArgs>()
+    }
+
+    async fn call(&self, _context: &mut ToolContext, args: TodoArgs) -> Result<String, ToolError> {
+        std::future::ready(()).await;
+        if args.items.len() > MAX_TODOS {
+            return Err(ToolError::Args(format!(
+                "at most {MAX_TODOS} items, got {}",
+                args.items.len()
+            )));
+        }
+        if args.items.is_empty() {
+            return Ok("no items".to_owned());
+        }
+        let mut out = String::new();
+        let mut done = 0usize;
+        for (index, item) in args.items.iter().enumerate() {
+            let content = item.content.trim();
+            if content.is_empty() {
+                return Err(ToolError::Args(format!("item {index} has no content")));
+            }
+            let mark = match item.status.as_str() {
+                "completed" => {
+                    done += 1;
+                    "[x]"
+                }
+                "in_progress" => "[~]",
+                "pending" => "[ ]",
+                other => {
+                    return Err(ToolError::Args(format!(
+                        "item {index}: status {other:?} is not one of {}",
+                        TODO_STATES.join(", ")
+                    )))
+                }
+            };
+            let _ = writeln!(out, "{}. {mark} {content}", index + 1);
+        }
+        let _ = write!(out, "{done}/{} done", args.items.len());
+        Ok(out)
+    }
+}
+
+/// fetches a web page as readable markdown.
+#[derive(Debug, Clone, Default)]
+struct WebFetchTool;
+
+/// arguments of `web_fetch`.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct WebFetchArgs {
+    /// the http or https url to fetch.
+    url: String,
+}
+
+impl Tool for WebFetchTool {
+    const NAME: &'static str = "web_fetch";
+    type Args = WebFetchArgs;
+    type Output = String;
+    type Error = ToolError;
+
+    fn description(&self) -> String {
+        "Fetch a web page through an emulated browser and return it as readable markdown. \
+         Only http and https are fetched; the page is capped at 4 MiB and marked when cut."
+            .to_owned()
+    }
+
+    fn parameters(&self) -> Value {
+        args_schema::<WebFetchArgs>()
+    }
+
+    async fn call(
+        &self,
+        _context: &mut ToolContext,
+        args: WebFetchArgs,
+    ) -> Result<String, ToolError> {
+        crate::web::fetch(&args.url).await
+    }
+}
+
+/// searches the web and returns a numbered list of results.
+#[derive(Debug, Clone, Default)]
+struct WebSearchTool;
+
+/// arguments of `web_search`.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct WebSearchArgs {
+    /// what to search for.
+    query: String,
+    /// how many results, five by default.
+    limit: Option<u64>,
+}
+
+impl Tool for WebSearchTool {
+    const NAME: &'static str = "web_search";
+    type Args = WebSearchArgs;
+    type Output = String;
+    type Error = ToolError;
+
+    fn description(&self) -> String {
+        "Search the web and return a numbered list of results. Five by default.".to_owned()
+    }
+
+    fn parameters(&self) -> Value {
+        args_schema::<WebSearchArgs>()
+    }
+
+    async fn call(
+        &self,
+        _context: &mut ToolContext,
+        args: WebSearchArgs,
+    ) -> Result<String, ToolError> {
+        crate::web::search(&args.query, crate::web::limit_from(args.limit)).await
+    }
+}
+
+/// the queries an editor makes: what a symbol is, where it is defined, who uses it, and what
+/// the file's declarations are.
+#[derive(Clone)]
+struct LspTool {
+    hub: Option<Arc<crate::lsp::Hub>>,
+    workspace: PathBuf,
+}
+
+/// arguments of `lsp`.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct LspArgs {
+    /// `diagnostics`, `definition`, `references`, `hover`, `symbols`, `rename` or `status`.
+    action: String,
+    /// the file to ask about, required except for `status`.
+    path: Option<String>,
+    /// the 0-based line, default the start of the file.
+    line: Option<u32>,
+    /// the 0-based character, default the start of the line.
+    character: Option<u32>,
+    /// the replacement name for `rename`.
+    new_name: Option<String>,
+}
+
+impl Tool for LspTool {
+    const NAME: &'static str = "lsp";
+    type Args = LspArgs;
+    type Output = String;
+    type Error = ToolError;
+
+    fn description(&self) -> String {
+        "Ask the project's language server about the code, the way an editor does. `action` is \
+         one of: `diagnostics` (what is wrong with a file), `definition`, `references`, \
+         `hover`, `symbols` (the declarations a file makes), `rename` (applies the rename \
+         across the project and reports the diff), or `status` (which servers are configured, \
+         installed and running). `line` and `character` are 0-based and default to the start \
+         of the file. `new_name` is the replacement for `rename`. `path` is required except \
+         for `status`."
+            .to_owned()
+    }
+
+    fn parameters(&self) -> Value {
+        args_schema::<LspArgs>()
+    }
+
+    async fn call(&self, _context: &mut ToolContext, args: LspArgs) -> Result<String, ToolError> {
         let hub = self
-            .lsp
+            .hub
             .as_ref()
             .ok_or_else(|| ToolError::Unknown("lsp".to_owned()))?;
-        let action = required(args, "action")?;
-        if action == "status" {
+        if args.action == "status" {
             let mut out = String::new();
             for server in hub.status() {
                 let state = if server.running {
@@ -287,19 +545,14 @@ impl ToolRegistry {
             }
             return Ok(out);
         }
-        let raw = required(args, "path")?;
-        let path = self.resolve(raw)?;
-        let line = args
-            .get("line")
-            .and_then(Value::as_u64)
-            .and_then(|n| u32::try_from(n).ok())
-            .unwrap_or(0);
-        let character = args
-            .get("character")
-            .and_then(Value::as_u64)
-            .and_then(|n| u32::try_from(n).ok())
-            .unwrap_or(0);
-        let answer = match action {
+        let raw = args
+            .path
+            .as_deref()
+            .ok_or_else(|| ToolError::Args("missing argument: path".to_owned()))?;
+        let path = resolve_path(&self.workspace, raw)?;
+        let line = args.line.unwrap_or(0);
+        let character = args.character.unwrap_or(0);
+        let answer = match args.action.as_str() {
             "definition" => {
                 hub.definition(&path, &self.workspace, line, character)
                     .await
@@ -320,152 +573,34 @@ impl ToolRegistry {
                     .await
             }
             "rename" => {
-                hub.rename(
-                    &path,
-                    &self.workspace,
-                    line,
-                    character,
-                    required(args, "new_name")?,
-                )
-                .await
+                let new_name = args
+                    .new_name
+                    .as_deref()
+                    .ok_or_else(|| ToolError::Args("missing argument: new_name".to_owned()))?;
+                hub.rename(&path, &self.workspace, line, character, new_name)
+                    .await
             }
             "symbols" => hub.symbols(&path, &self.workspace).await,
             other => return Err(ToolError::Args(format!("unknown lsp action: {other}"))),
         };
         answer.map_err(|error| ToolError::Args(error.to_string()))
     }
+}
 
-    /// marks the active goal done. the whole effect is the event it records: the daemon
-    /// reads its own log to decide whether another nudge is owed, so there is no second copy
-    /// of "is this finished" that can disagree with the transcript.
-    fn goal_done(
-        args: &Value,
-        sink: Option<&dyn crate::agent::OutputSink>,
-    ) -> Result<String, ToolError> {
-        let summary = required(args, "summary")?.trim();
-        if summary.is_empty() {
-            return Err(ToolError::Args("summary is empty".to_owned()));
-        }
-        if let Some(sink) = sink {
-            sink.event(
-                sa_proto::session::kinds::GOAL_DONE,
-                &json!({"summary": summary}),
-            );
-        }
-        Ok(format!("goal marked done: {summary}"))
+/// resolves a caller-supplied path against `workspace` and refuses anything outside it.
+fn resolve_path(workspace: &Path, raw: &str) -> Result<PathBuf, ToolError> {
+    let joined = if Path::new(raw).is_absolute() {
+        PathBuf::from(raw)
+    } else {
+        workspace.join(raw)
+    };
+    let normalised = normalise(&joined);
+    let root = real(workspace);
+    let checked = real(&normalised);
+    if !checked.starts_with(&root) {
+        return Err(ToolError::Escape(checked.display().to_string()));
     }
-
-    /// renders the plan the model is working to. nothing is stored: the model sends the
-    /// whole list each time and the transcript is where it lives, so a restart or a second
-    /// client costs nothing and there is no second copy of the truth.
-    fn todo(args: &Value) -> Result<String, ToolError> {
-        let items = args
-            .get("items")
-            .and_then(Value::as_array)
-            .ok_or_else(|| ToolError::Args("missing argument: items".to_owned()))?;
-        if items.len() > MAX_TODOS {
-            return Err(ToolError::Args(format!(
-                "at most {MAX_TODOS} items, got {}",
-                items.len()
-            )));
-        }
-        if items.is_empty() {
-            return Ok("no items".to_owned());
-        }
-        let mut out = String::new();
-        let mut done = 0usize;
-        for (index, item) in items.iter().enumerate() {
-            let content = item
-                .get("content")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|content| !content.is_empty())
-                .ok_or_else(|| ToolError::Args(format!("item {index} has no content")))?;
-            let status = item
-                .get("status")
-                .and_then(Value::as_str)
-                .ok_or_else(|| ToolError::Args(format!("item {index} has no status")))?;
-            let mark = match status {
-                "completed" => {
-                    done += 1;
-                    "[x]"
-                }
-                "in_progress" => "[~]",
-                "pending" => "[ ]",
-                other => {
-                    return Err(ToolError::Args(format!(
-                        "item {index}: status {other:?} is not one of {}",
-                        TODO_STATES.join(", ")
-                    )))
-                }
-            };
-            let _ = writeln!(out, "{}. {mark} {content}", index + 1);
-        }
-        let _ = write!(out, "{done}/{} done", items.len());
-        Ok(out)
-    }
-
-    /// the tool list, built from the rig-tools' own descriptions and schemas plus the
-    /// sa-specific tools and any connected mcp server's.
-    fn build_specs(&self) -> Vec<ToolSpec> {
-        let mut tools = vec![
-            spec_of(&self.rig.delete),
-            spec_of(&self.rig.edit),
-            spec(
-                "goal_done",
-                "Signal that the active goal is genuinely achieved, or that impossibility is \
-                 confirmed. Give an honest one-line summary: exploratory progress (\"investigated\", \
-                 \"explored as far as possible\") is not completion. A blocker is a result too, so \
-                 say exactly what blocks it.",
-                json!({"type": "object", "properties": {"summary": {"type": "string"}}, "required": ["summary"]}),
-            ),
-            spec_of(&self.rig.list),
-            spec(
-                "lsp",
-                "Ask the project's language server about the code, the way an editor does. \
-                 `action` is one of: `diagnostics` (what is wrong with a file), `definition`, \
-                 `references`, `hover`, `symbols` (the declarations a file makes), `rename` \
-                 (applies the rename across the project and reports the diff), or `status` \
-                 (which servers are configured, installed and running). `line` and `character` \
-                 are 0-based and default to the start of the file. `new_name` is the \
-                 replacement for `rename`. `path` is required except for `status`.",
-                json!({"type": "object", "properties": {"action": {"type": "string"}, "path": {"type": "string"}, "line": {"type": "integer"}, "character": {"type": "integer"}, "new_name": {"type": "string"}}, "required": ["action"]}),
-            ),
-            spec_of(&self.rig.move_),
-            spec_of(&self.rig.read),
-            spec_of(&self.rig.search),
-            spec_of(&self.rig.shell),
-            spec(
-                "todo",
-                &format!(
-                    "Record the plan for a multi-step task and get it back as a checklist. Send \
-                     the whole list every time: it replaces the previous one. `items` is a list \
-                     of `{{content, status}}` where status is one of: `completed`, \
-                     `in_progress`, `pending`. Keep at most one item `in_progress`. At most \
-                     {MAX_TODOS} items."
-                ),
-                json!({"type": "object", "properties": {"items": {"type": "array", "items": {"type": "object", "properties": {"content": {"type": "string"}, "status": {"type": "string"}}, "required": ["content", "status"]}}}, "required": ["items"]}),
-            ),
-            spec(
-                "web_fetch",
-                "Fetch a web page through an emulated browser and return it as readable \
-                 markdown. Only http and https are fetched; the page is capped at 4 MiB and \
-                 marked when cut.",
-                json!({"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]}),
-            ),
-            spec(
-                "web_search",
-                "Search the web and return a numbered list of results. Five by default.",
-                json!({"type": "object", "properties": {"query": {"type": "string"}, "limit": {"type": "integer"}}, "required": ["query"]}),
-            ),
-            spec_of(&self.rig.write),
-        ];
-        // every connected server's tools, named so they cannot shadow a built-in.
-        if let Some(hub) = self.mcp.as_deref() {
-            tools.extend(hub.specs());
-        }
-        tools
-    }
+    Ok(normalised)
 }
 
 /// runs one rig tool with the arguments a call carried, converting rig's output into the
@@ -605,12 +740,6 @@ pub fn diff(before: &str, after: &str, path: &str) -> String {
         .context_radius(3)
         .header(&format!("a/{path}"), &format!("b/{path}"))
         .to_string()
-}
-
-fn required<'a>(args: &'a Value, key: &str) -> Result<&'a str, ToolError> {
-    args.get(key)
-        .and_then(Value::as_str)
-        .ok_or_else(|| ToolError::Args(format!("missing argument: {key}")))
 }
 
 /// lexical normalisation: resolve `.` and `..` without touching the filesystem.

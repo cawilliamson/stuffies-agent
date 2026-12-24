@@ -40,17 +40,12 @@ pub(crate) fn the_version_is_complete(world: &mut Spec) {
 pub(crate) async fn run_with_tools(world: &mut Spec) {
     world.script = vec![
         vec![
-            sa_core::llm::Delta::ToolCall(sa_core::llm::ToolCall {
-                id: "c1".to_owned(),
-                name: "shell".to_owned(),
-                arguments: json!({"command": "echo hi"}).to_string(),
-            }),
-            sa_core::llm::Delta::Done {
-                stop_reason: "tool_use".to_owned(),
-                prompt_tokens: 1,
-                completion_tokens: 1,
-                cached_tokens: 0,
-            },
+            sa_core::test_model::tool_call(
+                "c1".to_owned(),
+                "shell".to_owned(),
+                json!({"command": "echo hi"}).to_string(),
+            ),
+            sa_core::test_model::done("tool_use".to_owned(), 1, 1, 0),
         ],
         crate::world::says("done"),
     ];

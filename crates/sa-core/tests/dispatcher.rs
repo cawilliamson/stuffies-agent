@@ -4,9 +4,10 @@
 use std::sync::{Arc, Mutex};
 
 use sa_core::dispatcher::{ConnState, Dispatcher};
-use sa_core::llm::{Provider, ScriptedProvider};
+use sa_core::llm::Provider;
 use sa_core::manager::{Manager, ManagerConfig};
 use sa_core::store::Store;
+use sa_core::test_model::ScriptedProvider;
 use sa_proto::rpc::{Id, Request};
 use serde_json::json;
 
@@ -23,6 +24,7 @@ fn handshaken() -> (Dispatcher, ConnState, Arc<Manager>, tempfile::TempDir) {
             max_tokens: None,
             lock_dir: dir.path().join("locks"),
             checkpoint_dir: dir.path().join("checkpoints"),
+            spill_dir: dir.path().join("spill"),
             turn_timeout_secs: 30,
             aux_budget_secs: 5,
             models: Arc::new(Mutex::new(Vec::new())),

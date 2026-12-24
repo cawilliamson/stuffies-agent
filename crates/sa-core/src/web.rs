@@ -8,7 +8,6 @@
 use std::fmt::Write as _;
 use std::time::Duration;
 
-use serde_json::Value;
 use wreq_util::Emulation;
 
 use crate::tools::ToolError;
@@ -312,13 +311,12 @@ fn looks_like_html(body: &str) -> bool {
     head.contains("<html") || head.contains("<!doctype html")
 }
 
-/// the tool arguments, as the registry parses them.
-pub fn limit_from(args: &Value) -> usize {
-    args.get("limit")
-        .and_then(Value::as_u64)
-        .map_or(DEFAULT_RESULTS, |limit| {
-            usize::try_from(limit).unwrap_or(DEFAULT_RESULTS)
-        })
+/// how many results a search asks for, five when it does not say.
+#[must_use]
+pub fn limit_from(limit: Option<u64>) -> usize {
+    limit.map_or(DEFAULT_RESULTS, |limit| {
+        usize::try_from(limit).unwrap_or(DEFAULT_RESULTS)
+    })
 }
 
 #[cfg(test)]

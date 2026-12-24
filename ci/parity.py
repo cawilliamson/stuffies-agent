@@ -139,7 +139,7 @@ class Mock:
                 if body.get("stream"):
                     self.stream_reply(mock.reply(body, number), usage)
                 else:
-                    self.json_reply(mock.reply(body, number))
+                    self.json_reply(mock.unary_reply(body, number, usage))
 
             def json_reply(self, payload: dict) -> None:
                 raw = json.dumps(payload).encode()
@@ -209,6 +209,37 @@ class Mock:
         if self.scenario == "tool" and number == 1:
             return self.tool_call(number)
         return self.simple("done")
+
+    def unary_reply(self, body: dict, number: int, usage: int) -> dict:
+        """the same answer as one non-streaming chat.completion, for a unary call."""
+        chunk = self.reply(body, number)
+        content = []
+        tool_calls = []
+        for delta in chunk["deltas"]:
+            if delta.get("content") is not None:
+                content.append(delta["content"])
+            tool_calls.extend(delta.get("tool_calls", []))
+        message = {"role": "assistant", "content": "".join(content) or None}
+        if tool_calls:
+            message["tool_calls"] = tool_calls
+        return {
+            "id": "chatcmpl-parity",
+            "object": "chat.completion",
+            "created": 0,
+            "model": MODEL,
+            "choices": [
+                {
+                    "index": 0,
+                    "message": message,
+                    "finish_reason": chunk["finish_reason"],
+                }
+            ],
+            "usage": {
+                "prompt_tokens": usage,
+                "completion_tokens": 2,
+                "total_tokens": usage + 2,
+            },
+        }
 
     @staticmethod
     def tool_call(number: int) -> dict:

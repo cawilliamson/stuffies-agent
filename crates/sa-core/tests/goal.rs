@@ -5,9 +5,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use sa_core::agent::{OutputSink, ToolExecutor};
-use sa_core::llm::{ChatRequest, Delta, ModelsFuture, Provider, StreamFuture, ToolCall};
+use sa_core::llm::{Provider, ToolCall};
 use sa_core::manager::{Manager, ManagerConfig, NewTurn};
 use sa_core::store::Store;
+use sa_core::test_model::{done, failed, model_from_receiver};
 use sa_core::tools::ToolRegistry;
 use sa_proto::session::kinds;
 use serde_json::{json, Value};
@@ -33,33 +34,25 @@ impl GatedProvider {
 }
 
 impl Provider for GatedProvider {
-    fn list_models(&self) -> ModelsFuture<'_> {
-        Box::pin(async { Ok(Vec::new()) })
-    }
-
-    fn stream(&self, _request: ChatRequest) -> StreamFuture<'_> {
+    fn model(
+        &self,
+        model: &str,
+    ) -> sa_core::rig_core::DynModel<sa_core::rig_core::operation::Completion> {
         let entered = Arc::clone(&self.entered);
         let release = Arc::clone(&self.release);
         let fail = self.fail.load(Ordering::SeqCst);
-        Box::pin(async move {
-            let (tx, rx) = mpsc::channel(8);
-            tokio::spawn(async move {
-                entered.notify_one();
-                release.notified().await;
-                let last = if fail {
-                    Delta::Failed("endpoint went away".to_owned())
-                } else {
-                    Delta::Done {
-                        stop_reason: "stop".to_owned(),
-                        prompt_tokens: 1,
-                        completion_tokens: 1,
-                        cached_tokens: 0,
-                    }
-                };
-                let _ = tx.send(last).await;
-            });
-            Ok(rx)
-        })
+        let (tx, rx) = mpsc::channel(8);
+        tokio::spawn(async move {
+            entered.notify_one();
+            release.notified().await;
+            let last = if fail {
+                failed("endpoint went away")
+            } else {
+                done("stop", 1, 1, 0)
+            };
+            let _ = tx.send(last).await;
+        });
+        model_from_receiver(model, rx)
     }
 }
 
@@ -73,6 +66,7 @@ fn manager(dir: &std::path::Path, provider: &Arc<GatedProvider>) -> Arc<Manager>
             max_tokens: None,
             lock_dir: dir.join("locks"),
             checkpoint_dir: dir.join("checkpoints"),
+            spill_dir: dir.join("spill"),
             turn_timeout_secs: 30,
             aux_budget_secs: 5,
             models: Arc::new(Mutex::new(Vec::new())),
