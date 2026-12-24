@@ -1065,6 +1065,13 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) -> Option<(u16, u16)> {
         "effort",
         app.tab().effort_suggestions(&levels),
     );
+    let models = app.model_ids();
+    suggestion_list(
+        frame,
+        screen.composer,
+        "model",
+        app.tab().model_suggestions(&models),
+    );
     frame.render_widget(
         Paragraph::new(status_bar(app, screen.status.width)),
         screen.status,

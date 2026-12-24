@@ -198,6 +198,39 @@ pub const EFFORT_CANDIDATES: [&str; 8] = [
 /// a value no server knows, used to see what "ignored" looks like.
 const EFFORT_SENTINEL: &str = "sa-probe-unknown-effort";
 
+/// how long a discovery request may take. it is a sentence-long call, not a turn.
+const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// the context window an endpoint advertises for a model, under the shapes seen in the
+/// wild. `max_model_len` is what a vllm-backed gateway reports, and it is the one rig's
+/// typed listing drops, which is why this reads the raw payload.
+#[must_use]
+fn advertised_context(model: &Value) -> Option<u64> {
+    const KEYS: [&str; 4] = [
+        "max_model_len",
+        "context_length",
+        "max_context_length",
+        "max_input_tokens",
+    ];
+    for key in KEYS {
+        if let Some(limit) = model.get(key).and_then(Value::as_u64) {
+            return Some(limit);
+        }
+    }
+    for nested in ["top_provider", "meta"] {
+        for key in KEYS {
+            if let Some(limit) = model
+                .get(nested)
+                .and_then(|value| value.get(key))
+                .and_then(Value::as_u64)
+            {
+                return Some(limit);
+            }
+        }
+    }
+    None
+}
+
 /// a model endpoint: the rig completion model for a model id, plus discovery.
 pub trait Provider: Send + Sync {
     /// the rig completion model for `model`, ready for a run or a compaction call.
@@ -226,22 +259,34 @@ pub trait Provider: Send + Sync {
 
 /// talks to any openai-compatible chat completions endpoint, through rig's provider.
 ///
-/// the wire work — sse framing, tool-call deltas, retries, reasoning fields, model listing
-/// and probes — is rig's client and wire.
+/// the wire work — sse framing, tool-call deltas, retries, reasoning fields and probes — is
+/// rig's client and wire. the one exception is the model listing, whose advertised context
+/// window rig drops (see `list_models`).
 pub struct OpenAiProvider {
     client: rig_core::providers::openai::OpenAI,
+    /// the same endpoint over plain http, for the one read rig's typed listing cannot make:
+    /// the fields a given server names its own way.
+    http: wreq::Client,
     endpoint: String,
+    api_key: String,
 }
 
 impl OpenAiProvider {
     /// a provider against `endpoint` using `api_key`.
     pub fn new(endpoint: impl Into<String>, api_key: impl Into<String>) -> Result<Self, LlmError> {
         let endpoint = endpoint.into();
-        let mut config = rig_core::providers::openai::OpenAIConfig::new(api_key.into());
+        let api_key = api_key.into();
+        let mut config = rig_core::providers::openai::OpenAIConfig::new(api_key.clone());
         config.base_url = endpoint.trim_end_matches('/').to_owned();
+        let http = wreq::Client::builder()
+            .timeout(PROBE_TIMEOUT)
+            .build()
+            .map_err(|err| LlmError::Http(err.to_string()))?;
         Ok(Self {
             client: config.client(),
+            http,
             endpoint,
+            api_key,
         })
     }
 
@@ -308,22 +353,48 @@ impl OpenAiProvider {
         Some(Profile { reasoning, content })
     }
 
-    /// the models the endpoint serves, through rig's client.
+    /// the models the endpoint serves, read from the raw payload: rig's typed listing keeps
+    /// the ids but drops `max_model_len`, which is the only field a vllm-backed gateway
+    /// reports the window in, and a window no client can see is one the bar cannot draw.
     pub async fn list_models(&self) -> Result<Vec<ModelInfo>, LlmError> {
-        let listed = self
-            .client
-            .list_models()
+        let url = format!("{}/models", self.endpoint.trim_end_matches('/'));
+        let response = self
+            .http
+            .get(&url)
+            .bearer_auth(&self.api_key)
+            .send()
             .await
-            .map_err(|err| LlmError::Stream(err.to_string()))?;
-        Ok(listed
-            .into_iter()
-            .map(|model| ModelInfo {
-                id: model.id,
-                context_limit: model.context_length.map(u64::from),
-                effort_levels: Vec::new(),
-                default_effort: None,
+            .map_err(|err| LlmError::Http(err.to_string()))?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(LlmError::Status {
+                status: status.as_u16(),
+                body: response.text().await.unwrap_or_default(),
+            });
+        }
+        let body: Value = response
+            .json()
+            .await
+            .map_err(|err| LlmError::Http(err.to_string()))?;
+        Ok(body
+            .get("data")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|model| {
+                        let id = model.get("id").and_then(Value::as_str)?;
+                        Some(ModelInfo {
+                            id: id.to_owned(),
+                            context_limit: advertised_context(model),
+                            // the endpoint publishes no effort list; the daemon probes it.
+                            effort_levels: Vec::new(),
+                            default_effort: None,
+                        })
+                    })
+                    .collect()
             })
-            .collect())
+            .unwrap_or_default())
     }
 }
 
@@ -553,6 +624,23 @@ mod tests {
             assistant,
             rig_core::completion::Message::Assistant(_)
         ));
+    }
+
+    #[test]
+    fn the_window_is_read_under_every_name_an_endpoint_uses() {
+        // a vllm-backed gateway reports only `max_model_len`, which is the shape that was
+        // lost: reading `context_length` alone left the bar with no window to draw.
+        let gateway = serde_json::json!({"id": "m", "object": "model", "max_model_len": 1_048_576});
+        assert_eq!(advertised_context(&gateway), Some(1_048_576));
+
+        let openrouter = serde_json::json!({"id": "m", "context_length": 128_000});
+        assert_eq!(advertised_context(&openrouter), Some(128_000));
+
+        let nested = serde_json::json!({"id": "m", "top_provider": {"context_length": 32_000}});
+        assert_eq!(advertised_context(&nested), Some(32_000));
+
+        let silent = serde_json::json!({"id": "m"});
+        assert_eq!(advertised_context(&silent), None, "no window is invented");
     }
 }
 

@@ -3095,6 +3095,44 @@ fn typing_an_effort_lists_and_completes_the_levels_the_endpoint_offers() {
 }
 
 #[test]
+fn typing_a_model_lists_and_completes_the_models_the_endpoint_serves() {
+    let mut app = App::new("s", "m");
+    for id in ["deepseek-v4-1-flash", "deepseek-v4-1-pro", "gpt-5"] {
+        app.served.insert(
+            id.to_owned(),
+            ServedModel {
+                context_limit: Some(1000),
+                effort_levels: Vec::new(),
+            },
+        );
+    }
+
+    typed(&mut app, "/model deepseek-v4-1");
+    let models = app.model_ids();
+    assert_eq!(
+        app.tab().model_suggestions(&models),
+        ["deepseek-v4-1-flash", "deepseek-v4-1-pro"],
+        "only the matching models are offered, in order"
+    );
+
+    // two matches share no more than one prefix, and that is what tab adds.
+    app.on_key(key(KeyCode::Tab));
+    assert_eq!(app.tab().input_text(), "/model deepseek-v4-1-");
+
+    typed(&mut app, "f");
+    app.on_key(key(KeyCode::Tab));
+    assert_eq!(app.tab().input_text(), "/model deepseek-v4-1-flash");
+
+    typed(&mut app, "zz");
+    app.on_key(key(KeyCode::Tab));
+    assert_eq!(
+        app.tab().input_text(),
+        "/model deepseek-v4-1-flashzz",
+        "nothing matches, so tab leaves the line alone"
+    );
+}
+
+#[test]
 fn a_busy_tab_animates_the_composer_edge() {
     let mut app = App::new("session-abcdef", "m");
     app.tab_mut().status.turn_running = true;

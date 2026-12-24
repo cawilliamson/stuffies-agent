@@ -294,7 +294,7 @@ session
 
 model
   /effort [level] — show or set the reasoning effort; tab completes the levels
-  /model <name> — switch the model for this tab
+  /model <name> — switch the model for this tab; tab completes the served models
 
 workspace
   /checkpoints — list this workspace's checkpoints, newest first
@@ -974,22 +974,35 @@ impl Tab {
         (!rest.is_empty()).then_some(rest)
     }
 
-    /// the effort levels that could complete the `/effort` argument being typed. the levels
-    /// are the endpoint's, so they are passed in rather than looked up here.
-    #[must_use]
-    pub fn effort_suggestions(&self, levels: &[String]) -> Vec<String> {
+    /// the candidates that could complete the argument of `command` being typed. the
+    /// candidates are the endpoint's, so they are passed in rather than looked up here.
+    fn argument_suggestions(&self, command: &str, candidates: &[String]) -> Vec<String> {
         let text = self.input_text();
         if self.cursor_offset() != text.chars().count() {
             return Vec::new();
         }
-        let Some(arg) = effort_arg(&text) else {
+        let Some(arg) = command_arg(&text, command) else {
             return Vec::new();
         };
-        levels
+        let mut matches: Vec<String> = candidates
             .iter()
-            .filter(|level| level.starts_with(arg))
+            .filter(|candidate| candidate.starts_with(arg))
             .cloned()
-            .collect()
+            .collect();
+        matches.truncate(SUGGESTION_LIMIT);
+        matches
+    }
+
+    /// the effort levels that could complete the `/effort` argument being typed.
+    #[must_use]
+    pub fn effort_suggestions(&self, levels: &[String]) -> Vec<String> {
+        self.argument_suggestions("/effort", levels)
+    }
+
+    /// the models that could complete the `/model` argument being typed.
+    #[must_use]
+    pub fn model_suggestions(&self, models: &[String]) -> Vec<String> {
+        self.argument_suggestions("/model", models)
     }
 
     /// the directories that could complete the `/cwd` argument being typed, in the form the
@@ -1004,7 +1017,7 @@ impl Tab {
             return Vec::new();
         };
         let mut matches = dir_matches(arg);
-        matches.truncate(CWD_SUGGESTION_LIMIT);
+        matches.truncate(SUGGESTION_LIMIT);
         matches
     }
 
@@ -1017,25 +1030,42 @@ impl Tab {
     /// whether the composer is typing the argument of `/effort`.
     #[must_use]
     pub fn is_effort_command(&self) -> bool {
-        effort_arg(&self.input_text()).is_some()
+        command_arg(&self.input_text(), "/effort").is_some()
     }
 
-    /// completes `/effort` to the only level it can mean, or to their shared prefix.
-    pub fn complete_effort(&mut self, levels: &[String]) -> bool {
+    /// whether the composer is typing the argument of `/model`.
+    #[must_use]
+    pub fn is_model_command(&self) -> bool {
+        command_arg(&self.input_text(), "/model").is_some()
+    }
+
+    /// completes the argument of `command` to the only candidate it can mean, or to their
+    /// shared prefix.
+    fn complete_argument(&mut self, command: &str, candidates: &[String]) -> bool {
         let text = self.input_text();
-        let Some(arg) = effort_arg(&text) else {
+        let Some(arg) = command_arg(&text, command) else {
             return false;
         };
-        let matches: Vec<&String> = levels
+        let matches: Vec<&String> = candidates
             .iter()
-            .filter(|level| level.starts_with(arg))
+            .filter(|candidate| candidate.starts_with(arg))
             .collect();
         let Some(completion) = shared_completion(&matches) else {
             return false;
         };
-        self.set_input(&format!("/effort {completion}"));
+        self.set_input(&format!("{command} {completion}"));
         self.cursor_to_end();
         true
+    }
+
+    /// completes `/effort` to the only level it can mean, or to their shared prefix.
+    pub fn complete_effort(&mut self, levels: &[String]) -> bool {
+        self.complete_argument("/effort", levels)
+    }
+
+    /// completes `/model` to the only model it can mean, or to their shared prefix.
+    pub fn complete_model(&mut self, models: &[String]) -> bool {
+        self.complete_argument("/model", models)
     }
 
     /// queues the text for after the running turn, as alt+enter does in pi.
@@ -1945,6 +1975,15 @@ impl App {
         levels
     }
 
+    /// the ids of every model the endpoint serves, sorted so the completion list reads the
+    /// same way twice.
+    #[must_use]
+    pub fn model_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self.served.keys().cloned().collect();
+        ids.sort();
+        ids
+    }
+
     /// the current revision of the app and the active tab.
     #[must_use]
     pub fn revision(&self) -> u64 {
@@ -2453,11 +2492,14 @@ impl App {
                 // `/cwd` names a directory, so it completes to directories only rather than
                 // falling back to file completion.
                 let levels = self.effort_levels(self.tab());
+                let models = self.model_ids();
                 let tab = self.tab_mut();
                 if tab.is_cwd_command() {
                     tab.complete_cwd();
                 } else if tab.is_effort_command() {
                     tab.complete_effort(&levels);
+                } else if tab.is_model_command() {
+                    tab.complete_model(&models);
                 } else if tab.complete_path() {
                     self.refresh_attachments();
                 }
@@ -3277,10 +3319,12 @@ fn complete_token(token: &str, dirs_only: bool) -> Option<String> {
     }
 }
 
-/// the argument of a `/effort` line, only while it is being typed at the end of the line.
+/// the argument of a `command` line, only while it is being typed at the end of the line.
 #[must_use]
-fn effort_arg(text: &str) -> Option<&str> {
-    text.strip_prefix("/effort ").map(str::trim_start)
+fn command_arg<'a>(text: &'a str, command: &str) -> Option<&'a str> {
+    text.strip_prefix(command)?
+        .strip_prefix(' ')
+        .map(str::trim_start)
 }
 
 /// the longest prefix every match shares, which is what a tab press can safely add.
@@ -3299,8 +3343,8 @@ fn shared_completion(matches: &[&String]) -> Option<String> {
     Some(shared)
 }
 
-/// how many `/cwd` suggestions are listed at once.
-const CWD_SUGGESTION_LIMIT: usize = 8;
+/// how many suggestions are listed at once.
+const SUGGESTION_LIMIT: usize = 8;
 
 /// every directory that matches the token being typed, in the form it was typed: `~/Proj`
 /// offers `~/Projects/`, not an absolute path.
