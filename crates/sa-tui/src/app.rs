@@ -554,6 +554,23 @@ pub struct Status {
     pub completion_tokens: u64,
 }
 
+/// one step of the plan the model recorded with the `todo` tool.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Todo {
+    /// what the step is.
+    pub content: String,
+    /// `completed`, `in_progress` or `pending`.
+    pub status: String,
+}
+
+impl Todo {
+    /// whether the step is still to do, which is what makes the plan worth showing.
+    #[must_use]
+    pub fn is_open(&self) -> bool {
+        self.status != "completed"
+    }
+}
+
 /// a message waiting for the running turn.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Queued {
@@ -622,6 +639,10 @@ pub struct Tab {
     pub history_at: Option<usize>,
     /// what was in the composer before browsing started, restored when browsing ends.
     history_draft: String,
+    /// the plan the model last recorded with the `todo` tool, in its own order. it is not
+    /// stored anywhere else: the model sends the whole list each time, so this is what the
+    /// newest call said and a plan it cleared is empty again.
+    pub todos: Vec<Todo>,
     /// messages the daemon is holding for the running turn, in delivery order.
     pub queued: Vec<Queued>,
     /// which queued message the operator is on, when the queue has focus.
@@ -638,6 +659,11 @@ pub struct Tab {
     pub follow: bool,
     /// the current generation rate, in tokens per second.
     pub tok_per_sec: f32,
+    /// the slowest rate measured in this tab. zero is "none seen yet", which no real rate
+    /// is.
+    pub rate_low: f32,
+    /// the fastest rate measured in this tab.
+    pub rate_high: f32,
     /// whether the rate should flash: it changed within the last moment.
     pub flash_highlight: bool,
     samples: std::collections::VecDeque<(std::time::Instant, f32)>,
@@ -696,11 +722,14 @@ impl Tab {
             history: Vec::new(),
             history_at: None,
             history_draft: String::new(),
+            todos: Vec::new(),
             queued: Vec::new(),
             queue_focus: None,
             max_scroll: 0,
             follow: true,
             tok_per_sec: 0.0,
+            rate_low: 0.0,
+            rate_high: 0.0,
             flash_highlight: false,
             samples: std::collections::VecDeque::new(),
             stream_tokens: 0.0,
@@ -1196,8 +1225,23 @@ impl Tab {
         let average = tokens / elapsed.as_secs_f32().max(MIN_SPAN.as_secs_f32());
         self.flash = Some((average, now));
         self.tok_per_sec = average;
+        self.note_rate(average);
         self.flash_highlight = true;
         self.touch();
+    }
+
+    /// widens the range the status bar's gauge spans, so the needle has something to sit
+    /// between.
+    fn note_rate(&mut self, rate: f32) {
+        if rate <= 0.0 {
+            return;
+        }
+        self.rate_low = if self.rate_low <= 0.0 {
+            rate
+        } else {
+            self.rate_low.min(rate)
+        };
+        self.rate_high = self.rate_high.max(rate);
     }
 
     /// advances the animations to now.
@@ -1281,7 +1325,9 @@ impl Tab {
                     .as_secs_f32()
                     .max(MIN_SPAN.as_secs_f32())
                     .min(RATE_WINDOW.as_secs_f32());
-                self.tok_per_sec = (last_tokens - first_tokens) / span;
+                let rate = (last_tokens - first_tokens) / span;
+                self.tok_per_sec = rate;
+                self.note_rate(rate);
             }
         }
 
@@ -1409,6 +1455,11 @@ impl Tab {
                     .get("tool")
                     .and_then(Value::as_str)
                     .unwrap_or("tool");
+                // the plan is state, not history: the newest list replaces the last, so a
+                // cleared plan is empty again rather than a list that never goes away.
+                if tool == "todo" {
+                    self.apply_todos(&payload["args"]);
+                }
                 let args = summarise(&payload["args"]);
                 let mut entry = Entry::new(Role::Tool, args);
                 entry.tool = Some(tool.to_owned());
@@ -1519,6 +1570,31 @@ impl Tab {
             }
             _ => {}
         }
+    }
+
+    /// takes the `todo` tool's arguments as the plan this tab is working to.
+    fn apply_todos(&mut self, args: &Value) {
+        let todos: Vec<Todo> = args["items"]
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .map(|item| Todo {
+                        content: item["content"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .trim()
+                            .to_owned(),
+                        status: item["status"].as_str().unwrap_or_default().to_owned(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        // an item with nothing in it is not a step, and a call the tool refused sends none.
+        self.todos = todos
+            .into_iter()
+            .filter(|todo| !todo.content.is_empty())
+            .collect();
     }
 
     /// no tool is still in flight: its frame stops claiming it is running.

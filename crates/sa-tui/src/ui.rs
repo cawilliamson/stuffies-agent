@@ -60,20 +60,11 @@ pub fn transcript(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
         .as_ref()
         .map(|c| c.lines.clone())
         .unwrap_or_default();
-    let width = usize::from(area.width).max(1);
-    let visual: usize = content
-        .iter()
-        .map(|line| {
-            let w = line.width();
-            if w == 0 {
-                1
-            } else {
-                w.div_ceil(width)
-            }
-        })
-        .sum();
+    // the paragraph draws one row per line and never wraps, so the number of rows is the
+    // number of lines. counting wrapped rows here overran the transcript by however much
+    // the wide glyphs overflowed, and a scroll to the bottom landed on blank rows.
     tab.max_scroll =
-        u16::try_from(visual.saturating_sub(usize::from(area.height))).unwrap_or(u16::MAX);
+        u16::try_from(content.len().saturating_sub(usize::from(area.height))).unwrap_or(u16::MAX);
     if tab.follow {
         tab.scroll = tab.max_scroll;
     } else {
@@ -450,6 +441,77 @@ pub fn tab_hits(app: &App, width: u16) -> Vec<(u16, u16, Hit)> {
     hits
 }
 
+/// the rows the pinned plan needs: its frame and one line per step.
+///
+/// zero when nothing is outstanding, so the transcript takes the band back.
+#[must_use]
+pub fn todo_height(app: &App) -> u16 {
+    let rows = todo_rows(app.tab());
+    if rows == 0 {
+        return 0;
+    }
+    u16::try_from(rows + 2).unwrap_or(1)
+}
+
+/// how many rows the plan takes, and therefore whether there is a plan to show at all. a
+/// finished plan is not work in progress, so it is not pinned to the screen.
+fn todo_rows(tab: &app::Tab) -> usize {
+    const SHOWN: usize = 6;
+    if !tab.todos.iter().any(app::Todo::is_open) {
+        return 0;
+    }
+    tab.todos.len().min(SHOWN) + usize::from(tab.todos.len() > SHOWN)
+}
+
+/// the plan the model is working to, pinned under the transcript: a checklist that is still
+/// on screen when the conversation has scrolled past the call that wrote it.
+pub fn todo_panel(frame: &mut Frame<'_>, area: Rect, app: &App) {
+    const SHOWN: usize = 6;
+    let tab = app.tab();
+    if area.height == 0 || todo_rows(tab) == 0 {
+        return;
+    }
+    let done = tab.todos.iter().filter(|todo| !todo.is_open()).count();
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(RULE))
+        .title(
+            Line::from(format!(" {done}/{} plan ", tab.todos.len()))
+                .style(Style::default().fg(app::DIM)),
+        );
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let mut lines: Vec<Line<'static>> = tab
+        .todos
+        .iter()
+        .take(SHOWN)
+        .map(|todo| {
+            let (mark, style) = match todo.status.as_str() {
+                "completed" => ("[x]", Style::default().fg(app::FAINT)),
+                "in_progress" => (
+                    "[~]",
+                    Style::default()
+                        .fg(app::ACCENT)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                _ => ("[ ]", Style::default().fg(app::INK)),
+            };
+            Line::from(Span::styled(format!(" {mark} {}", todo.content), style))
+        })
+        .collect();
+    // the list is capped so a long plan cannot take the screen, and the rows below the cap
+    // are counted rather than dropped silently.
+    if tab.todos.len() > SHOWN {
+        lines.push(Line::from(Span::styled(
+            format!(" \u{2026} {} more", tab.todos.len() - SHOWN),
+            Style::default().fg(app::FAINT),
+        )));
+    }
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
 /// the rows the queue needs: its frame, a heading per queue, a line per message and a line
 /// of keys. zero when nothing is queued, so the transcript takes the whole band back.
 #[must_use]
@@ -561,9 +623,9 @@ fn segment(text: String, fg: Color, bg: Color) -> (Vec<Span<'static>>, Color) {
 }
 
 /// a compact context meter: the used share filled in the pressure ink, the rest a dim
-/// track, then the share as a percentage. the two halves are drawn in different colours,
-/// because an empty cell in the same green as a filled one showed no edge at all: the bar
-/// read as one grey-green wash with the division somewhere inside it.
+/// track, then the share as a percentage. both halves are drawn with the same block and
+/// told apart by colour, because a shade glyph beside a solid one left a seam at the join
+/// that read as a divider between the two.
 fn context_meter(used: u64, limit: u64) -> Vec<Span<'static>> {
     const CELLS: usize = 10;
     // partial cells, an eighth at a time: on a million-token window a whole cell is a
@@ -613,10 +675,49 @@ fn context_meter(used: u64, limit: u64) -> Vec<Span<'static>> {
     vec![
         Span::styled(format!(" {filled}"), Style::default().fg(ink).bg(TRACK)),
         Span::styled(
-            "\u{2591}".repeat(CELLS - full - usize::from(partial)),
-            Style::default().fg(app::DIM).bg(TRACK),
+            "\u{2588}".repeat(CELLS - full - usize::from(partial)),
+            Style::default().fg(app::FAINT).bg(TRACK),
         ),
         Span::styled(format!(" {share} "), Style::default().fg(ink).bg(TRACK)),
+    ]
+}
+
+/// the cells the rate gauge spans: a rising ramp, one step per cell.
+const RAMP: [char; 7] = [
+    '\u{2581}', '\u{2582}', '\u{2583}', '\u{2584}', '\u{2585}', '\u{2586}', '\u{2587}',
+];
+
+/// the rate segment: the figure in cells per second, then a speedo showing where it sits
+/// between the slowest and fastest this tab has measured. a needle over a scale reads at a
+/// glance whether the model is having a good turn or a bad one, which a bare figure does
+/// not until there is something to compare it against.
+fn rate_segment(tab: &app::Tab, flash: bool, bg: Color) -> Vec<Span<'static>> {
+    let (lit, dark) = if flash {
+        (Color::Rgb(0xff, 0xff, 0xff), Color::Rgb(0xd8, 0x78, 0x78))
+    } else {
+        (Color::Rgb(0xff, 0xd8, 0xd8), Color::Rgb(0x8f, 0x50, 0x50))
+    };
+    let ink = Style::default().fg(lit).bg(bg);
+    let cells = RAMP.len();
+    let spread = tab.rate_high - tab.rate_low;
+    // a rate that is the only one measured is both the slowest and the fastest there is.
+    let at = if tab.tok_per_sec <= 0.0 || tab.rate_high <= 0.0 {
+        0
+    } else if spread <= 0.0 {
+        cells
+    } else {
+        let share = (tab.tok_per_sec - tab.rate_low) / spread;
+        ((share * cells as f32).ceil() as usize).clamp(1, cells)
+    };
+    let ramp: String = RAMP.iter().collect();
+    vec![
+        Span::styled(format!(" \u{f0e4} {:.1} t/s ", tab.tok_per_sec), ink),
+        Span::styled(ramp.chars().take(at).collect::<String>(), ink),
+        Span::styled(
+            ramp.chars().skip(at).collect::<String>(),
+            Style::default().fg(dark).bg(bg),
+        ),
+        Span::styled(" ", Style::default().bg(bg)),
     ]
 }
 
@@ -674,19 +775,14 @@ pub fn status_bar(app: &App, width: u16) -> Line<'static> {
             Color::Rgb(0x2f, 0x45, 0x66),
         ));
     }
-    segments.push(segment(
-        format!(" \u{f0e4} {:.1} t/s ", tab.tok_per_sec),
-        if tab.flash_highlight {
-            Color::Rgb(0xff, 0xff, 0xff)
-        } else {
-            Color::Rgb(0xff, 0xd8, 0xd8)
-        },
-        if tab.flash_highlight {
-            Color::Rgb(0xc0, 0x30, 0x30)
-        } else {
-            Color::Rgb(0x5c, 0x2f, 0x2f)
-        },
-    ));
+    // the rate, with a gauge beside it: a bare figure says how fast, the ramp says whether
+    // that is fast for this session.
+    let hot = if tab.flash_highlight {
+        Color::Rgb(0xc0, 0x30, 0x30)
+    } else {
+        Color::Rgb(0x5c, 0x2f, 0x2f)
+    };
+    segments.push((rate_segment(tab, tab.flash_highlight, hot), hot));
     // context pressure, not raw throughput: how much of the window is in use.
     segments.push((
         context_meter(tab.status.context_tokens, app.context_limit(tab)),
@@ -953,6 +1049,8 @@ pub struct Regions {
     pub tabs: Rect,
     /// the transcript pane.
     pub transcript: Rect,
+    /// the pinned plan, empty when nothing is outstanding.
+    pub todo: Rect,
     /// the queued messages, empty when there are none.
     pub queue: Rect,
     /// the prompt composer.
@@ -974,6 +1072,9 @@ pub fn regions(app: &App, area: Rect) -> Regions {
             // the transcript gives up the rows the queue needs: a pending message must not
             // be drawn over the conversation it is pending against.
             Constraint::Min(3),
+            // the plan is pinned under the conversation, so it stays in view however far
+            // the transcript has scrolled.
+            Constraint::Length(todo_height(app)),
             Constraint::Length(queue_height(app)),
             Constraint::Length(composer_height),
             Constraint::Length(1),
@@ -982,9 +1083,10 @@ pub fn regions(app: &App, area: Rect) -> Regions {
     Regions {
         tabs: rows[0],
         transcript: rows[1],
-        queue: rows[2],
-        composer: rows[3],
-        status: rows[4],
+        todo: rows[2],
+        queue: rows[3],
+        composer: rows[4],
+        status: rows[5],
     }
 }
 
@@ -1099,6 +1201,7 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) -> Option<(u16, u16)> {
         activity_bar(frame, screen.composer, app, working_label_cells(app.tab()));
     }
     queue_panel(frame, screen.queue, app);
+    todo_panel(frame, screen.todo, app);
     // the choices for the argument being typed sit directly above the composer, where the
     // operator is looking.
     suggestion_list(frame, screen.composer, "cwd", app.tab().cwd_suggestions());
