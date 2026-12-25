@@ -33,6 +33,7 @@ path = "src/main.rs"
 workspace = true
 
 [dev-dependencies]
+insta.workspace = true
 rusqlite.workspace = true
 sa-client.workspace = true
 tempfile = "3"

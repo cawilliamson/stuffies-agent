@@ -2,106 +2,23 @@
 #![allow(clippy::expect_used, clippy::panic)]
 
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
 
-use futures_util::{SinkExt, StreamExt};
-use sa_core::llm::Provider;
+use futures_util::{SinkExt as _, StreamExt as _};
 use sa_core::test_model::ScriptedProvider;
 use sa_daemon::{run, Config};
 use sa_proto::rpc::PROTOCOL_VERSION;
 use sa_proto::MAX_LINE_LEN;
 use serde_json::{json, Value};
-use tokio::net::UnixStream;
 use tokio_util::codec::{Framed, LinesCodec};
 
-struct TestDaemon {
-    dir: tempfile::TempDir,
-    socket: PathBuf,
-    stop: Option<tokio::sync::oneshot::Sender<()>>,
-    handle: tokio::task::JoinHandle<()>,
-}
+mod common;
 
-impl TestDaemon {
-    async fn start() -> Self {
-        Self::start_with(Arc::new(ScriptedProvider::new(Vec::new()))).await
-    }
-
-    async fn start_with(provider: Arc<dyn Provider>) -> Self {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let cfg = Config::at(dir.path());
-        let socket = cfg.socket_path.clone();
-        let (stop, wait) = tokio::sync::oneshot::channel();
-        let handle = tokio::spawn(async move {
-            run(cfg, provider, async move {
-                let _ = wait.await;
-            })
-            .await
-            .expect("daemon run");
-        });
-
-        for _ in 0..500 {
-            if socket.exists() {
-                return Self {
-                    dir,
-                    socket,
-                    stop: Some(stop),
-                    handle,
-                };
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        panic!("daemon socket never appeared at {}", socket.display());
-    }
-
-    async fn connect(&self) -> Framed<UnixStream, LinesCodec> {
-        let stream = UnixStream::connect(&self.socket).await.expect("connect");
-        Framed::new(stream, LinesCodec::new_with_max_length(MAX_LINE_LEN))
-    }
-
-    fn dir_path(&self) -> &Path {
-        self.dir.path()
-    }
-
-    async fn shutdown(mut self) {
-        if let Some(stop) = self.stop.take() {
-            let _ = stop.send(());
-        }
-        let _ = self.handle.await;
-    }
-}
-
-async fn call(
-    framed: &mut Framed<UnixStream, LinesCodec>,
-    id: i64,
-    method: &str,
-    params: Value,
-) -> Value {
-    let line = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
-    framed.send(line.to_string()).await.expect("send");
-    // a notification the daemon pushes while the call is in flight is not this call's
-    // reply, so it is read past rather than mistaken for one.
-    loop {
-        let raw = framed
-            .next()
-            .await
-            .expect("a frame")
-            .expect("a valid frame");
-        let frame: Value = serde_json::from_str(&raw).expect("json");
-        if frame.get("id").and_then(Value::as_i64) == Some(id) {
-            return frame;
-        }
-    }
-}
-
-fn hello(protocol: u32) -> Value {
-    json!({"protocol": protocol, "client": "test", "client_version": "0"})
-}
+use common::{call, hello, Daemon};
 
 #[tokio::test]
 async fn socket_is_0600_and_dir_is_0700() {
-    let daemon = TestDaemon::start().await;
+    let daemon = Daemon::start().await;
 
     let socket_mode = std::fs::metadata(&daemon.socket)
         .expect("socket metadata")
@@ -110,7 +27,7 @@ async fn socket_is_0600_and_dir_is_0700() {
         & 0o777;
     assert_eq!(socket_mode, 0o600, "socket mode");
 
-    let runtime_dir = daemon.dir_path().join("run");
+    let runtime_dir = daemon.root().join("run");
     let dir_mode = std::fs::metadata(&runtime_dir)
         .expect("dir metadata")
         .permissions()
@@ -118,12 +35,12 @@ async fn socket_is_0600_and_dir_is_0700() {
         & 0o777;
     assert_eq!(dir_mode, 0o700, "runtime dir mode");
 
-    daemon.shutdown().await;
+    daemon.stop().await;
 }
 
 #[tokio::test]
 async fn serves_ping_over_socket() {
-    let daemon = TestDaemon::start().await;
+    let daemon = Daemon::start().await;
     let mut framed = daemon.connect().await;
 
     let handshake = call(&mut framed, 1, "hello", hello(PROTOCOL_VERSION)).await;
@@ -134,23 +51,23 @@ async fn serves_ping_over_socket() {
     assert_eq!(ping["result"]["sessions"], 0);
     assert!(ping["result"]["version"].is_string());
 
-    daemon.shutdown().await;
+    daemon.stop().await;
 }
 
 #[tokio::test]
 async fn rejects_ping_before_hello() {
-    let daemon = TestDaemon::start().await;
+    let daemon = Daemon::start().await;
     let mut framed = daemon.connect().await;
 
     let response = call(&mut framed, 1, "ping", json!({})).await;
     assert_eq!(response["error"]["code"], -32003, "handshake_required");
 
-    daemon.shutdown().await;
+    daemon.stop().await;
 }
 
 #[tokio::test]
 async fn rejects_version_mismatch_naming_both() {
-    let daemon = TestDaemon::start().await;
+    let daemon = Daemon::start().await;
     let mut framed = daemon.connect().await;
 
     let response = call(&mut framed, 1, "hello", hello(PROTOCOL_VERSION + 1)).await;
@@ -160,12 +77,12 @@ async fn rejects_version_mismatch_naming_both() {
     assert!(text.contains(&PROTOCOL_VERSION.to_string()), "{text}");
     assert!(text.contains(&(PROTOCOL_VERSION + 1).to_string()), "{text}");
 
-    daemon.shutdown().await;
+    daemon.stop().await;
 }
 
 #[tokio::test]
 async fn rejects_oversized_line_and_closes() {
-    let daemon = TestDaemon::start().await;
+    let daemon = Daemon::start().await;
     let mut framed = daemon.connect().await;
 
     call(&mut framed, 1, "hello", hello(PROTOCOL_VERSION)).await;
@@ -184,12 +101,12 @@ async fn rejects_oversized_line_and_closes() {
     // the connection is closed afterwards, not left desynchronised.
     assert!(framed.next().await.is_none(), "connection must close");
 
-    daemon.shutdown().await;
+    daemon.stop().await;
 }
 
 #[tokio::test]
 async fn malformed_json_is_a_parse_error() {
-    let daemon = TestDaemon::start().await;
+    let daemon = Daemon::start().await;
     let mut framed = daemon.connect().await;
 
     framed.send("{not json".to_owned()).await.expect("send");
@@ -197,12 +114,12 @@ async fn malformed_json_is_a_parse_error() {
     let response: Value = serde_json::from_str(&raw).expect("json");
     assert_eq!(response["error"]["code"], -32700, "parse_error");
 
-    daemon.shutdown().await;
+    daemon.stop().await;
 }
 
 #[tokio::test]
 async fn a_json_frame_that_is_not_a_request_is_an_invalid_request() {
-    let daemon = TestDaemon::start().await;
+    let daemon = Daemon::start().await;
 
     for line in [
         // the wrong dialect.
@@ -223,24 +140,24 @@ async fn a_json_frame_that_is_not_a_request_is_an_invalid_request() {
         );
     }
 
-    daemon.shutdown().await;
+    daemon.stop().await;
 }
 
 #[tokio::test]
 async fn shutdown_removes_the_socket() {
-    let daemon = TestDaemon::start().await;
+    let daemon = Daemon::start().await;
     let socket = daemon.socket.clone();
     assert!(socket.exists());
 
-    daemon.shutdown().await;
+    daemon.stop().await;
     assert!(!socket.exists(), "socket must be removed on shutdown");
 }
 
 #[tokio::test]
 async fn refuses_to_bind_over_a_live_daemon() {
-    let daemon = TestDaemon::start().await;
+    let daemon = Daemon::start().await;
 
-    let cfg = Config::at(daemon.dir_path());
+    let cfg = daemon.config();
     let err = run(cfg, Arc::new(ScriptedProvider::new(Vec::new())), async {})
         .await
         .expect_err("must refuse");
@@ -249,7 +166,7 @@ async fn refuses_to_bind_over_a_live_daemon() {
         "unexpected error: {err}"
     );
 
-    daemon.shutdown().await;
+    daemon.stop().await;
 }
 
 #[tokio::test]

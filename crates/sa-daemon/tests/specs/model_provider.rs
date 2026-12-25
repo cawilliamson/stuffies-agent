@@ -53,26 +53,6 @@ pub(crate) fn the_token_is_unquoted(world: &mut Spec) {
     assert_eq!(world.rendered.as_deref(), Some("sk-quoted"));
 }
 
-#[allow(clippy::disallowed_methods)]
-pub(crate) fn no_token(world: &mut Spec) {
-    let dir = world.ensure_dir();
-    std::env::remove_var("OPENAI_API_TOKEN");
-    std::env::set_var("SA_TOKEN_FILE", dir.join("absent"));
-    world.error = Some(match sa_core::llm::OpenAiProvider::from_env() {
-        Ok(_) => "started".to_owned(),
-        Err(err) => err.to_string(),
-    });
-    std::env::remove_var("SA_TOKEN_FILE");
-}
-
-pub(crate) fn the_daemon_fails_to_start(world: &mut Spec) {
-    let error = world.error.clone().expect("a token step comes first");
-    assert!(
-        error.contains("token") || error.contains("credential"),
-        "{error}"
-    );
-}
-
 pub(crate) fn no_window_advertised(world: &mut Spec) {
     world.models = vec![model_with("silent", None, &[])];
     world.rpc("model.list", json!({}));
@@ -324,20 +304,6 @@ async fn a_quoted_value_is_unquoted() {
     let mut world = crate::world::Spec::default();
     crate::model_provider::a_quoted_token(&mut world);
     crate::model_provider::the_token_is_unquoted(&mut world);
-}
-
-/// A missing token is an error at start
-///
-/// Requirement: Credentials belong to the daemon
-/// The daemon SHALL read the endpoint from `OPENAI_API_ENDPOINT` and the token from
-/// `OPENAI_API_TOKEN`, or from the file named by `SA_TOKEN_FILE`. That file MAY hold the token
-/// alone or an environment file with an `OPENAI_API_TOKEN` or `VLLM_API_KEY` line, quoted or bare.
-/// Clients SHALL never see a key.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_missing_token_is_an_error_at_start() {
-    let mut world = crate::world::Spec::default();
-    crate::model_provider::no_token(&mut world);
-    crate::model_provider::the_daemon_fails_to_start(&mut world);
 }
 
 /// An unadvertised window is absent

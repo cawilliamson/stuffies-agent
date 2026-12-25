@@ -181,6 +181,27 @@ impl Spec {
         self.call_with_hubs("lsp", args).await;
     }
 
+    /// calls the web fetch tool's own rule, with the local-network permission passed in the
+    /// way the tool passes the environment's, so a page on loopback needs no environment set.
+    pub async fn call_web_fetch(&mut self, url: &str, allow_local: bool) {
+        self.ensure_dir();
+        self.outcome = Some(
+            sa_core::web::fetch_with(url, allow_local)
+                .await
+                .map_err(|err| err.to_string()),
+        );
+    }
+
+    /// searches the endpoint named, which is what the web search tool defaults to.
+    pub async fn call_web_search(&mut self, endpoint: &str, query: &str) {
+        self.ensure_dir();
+        self.outcome = Some(
+            sa_core::web::search_with(endpoint, query, 5)
+                .await
+                .map_err(|err| err.to_string()),
+        );
+    }
+
     /// the answer to the last tool call, or a panic naming what went wrong instead.
     pub fn answered(&self) -> &str {
         match self.outcome.as_ref().expect("a call step comes first") {
@@ -506,16 +527,8 @@ impl Spec {
 /// a local http server that answers every request with `body`, so a scenario about the
 /// network needs no network. it runs until the process ends, which for a scenario is the
 /// same thing.
-///
-/// the env var is the same affordance the search endpoint uses: the page is on loopback, and
-/// the tool refuses loopback unless told otherwise, so the apparatus that serves it says so.
-#[allow(clippy::disallowed_methods)]
 pub async fn serve(body: Vec<u8>) -> String {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-
-    // the page is served on loopback, which the web tool refuses by default: this is the
-    // test's own apparatus, so the test says so rather than the daemon assuming it.
-    std::env::set_var("SA_ALLOW_LOCAL_FETCH", "1");
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await

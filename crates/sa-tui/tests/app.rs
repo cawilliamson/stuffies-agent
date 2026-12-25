@@ -57,6 +57,16 @@ fn screen(app: &mut App, width: u16, height: u16) -> String {
         .collect()
 }
 
+/// the pane as a snapshot shows it: one row per line with the padding trimmed, so a change
+/// to the layout is a line in a diff rather than a wall of spaces.
+fn pane(app: &mut App, width: u16, height: u16) -> String {
+    rows(app, width, height)
+        .iter()
+        .map(|row| row.trim_end())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 #[test]
 fn typing_and_enter_submits_the_prompt() {
     let mut app = App::new("session-abcdef", "m");
@@ -793,13 +803,8 @@ fn reasoning_and_its_reply_share_one_split_frame() {
 fn reasoning_without_a_reply_keeps_its_own_frame() {
     let mut app = App::new("s", "deepseek-v4-flash");
     app.tab_mut().push(Role::Thinking, "still thinking");
-    let screen = screen(&mut app, 100, 20);
-    assert!(screen.contains("\u{256d}\u{2500} thinking"), "{screen}");
-    assert!(screen.contains("still thinking"), "{screen}");
-    assert!(
-        !screen.contains('\u{251c}'),
-        "no divider without a reply:\n{screen}"
-    );
+    let shown = pane(&mut app, 100, 20);
+    insta::assert_snapshot!(shown);
 }
 
 #[test]
@@ -1181,33 +1186,20 @@ fn a_long_tool_output_shows_its_tail_and_opens_on_ctrl_x() {
     app.tab_mut()
         .on_event("tool.completed", &json!({"output": output, "exit_code": 0}));
 
-    let collapsed = screen(&mut app, 100, 60);
-    assert!(
-        collapsed.contains("line 39"),
-        "the tail is what a collapsed output shows:\n{collapsed}"
-    );
-    assert!(
-        !collapsed.contains("line 0\n"),
-        "the earlier lines are folded away:\n{collapsed}"
-    );
-    assert!(
-        collapsed.contains("35 earlier line(s)"),
-        "the fold says how much it hid:\n{collapsed}"
-    );
-    assert!(
-        collapsed.contains("ctrl+x"),
-        "and the key that opens it is on screen:\n{collapsed}"
-    );
+    // the command's end is what says how it went, so a collapsed output shows that and
+    // offers the rest rather than spending the transcript on forty lines of noise. both
+    // panes are compared whole.
+    let collapsed = pane(&mut app, 100, 60);
+    insta::assert_snapshot!(collapsed);
 
-    // ctrl+x opens every line of it.
+    // ctrl+x opens every line of it, and the key is not a command: it is handled on screen.
     let action = app.on_key(crossterm::event::KeyEvent::new(
         crossterm::event::KeyCode::Char('x'),
         crossterm::event::KeyModifiers::CONTROL,
     ));
     assert_eq!(action, sa_tui::app::Action::None);
-    let opened = screen(&mut app, 100, 60);
-    assert!(opened.contains("line 0"), "every line is shown:\n{opened}");
-    assert!(opened.contains("line 39"), "{opened}");
+    let opened = pane(&mut app, 100, 60);
+    insta::assert_snapshot!(opened);
 }
 
 #[test]
@@ -1501,8 +1493,8 @@ fn the_meter_draws_the_used_share_in_green_and_the_rest_in_grey() {
     sa_tui::draw(&mut terminal, &mut app).expect("draw");
     let cells = terminal.backend().buffer().content();
 
-    // the filled part is the pressure colour, the track is the dim grey: an empty cell
-    // drawn in the same green as a filled one left the divider nowhere.
+    // both halves are the same block, told apart by colour alone: a shade glyph beside a
+    // solid one left a seam at the join that read as a divider.
     assert!(
         cells
             .iter()
@@ -1512,15 +1504,42 @@ fn the_meter_draws_the_used_share_in_green_and_the_rest_in_grey() {
     assert!(
         cells
             .iter()
-            .any(|c| c.symbol() == "\u{2591}" && c.fg == sa_tui::app::DIM),
+            .any(|c| c.symbol() == "\u{2588}" && c.fg == sa_tui::app::FAINT),
         "the track is grey"
     );
     assert!(
-        !cells
-            .iter()
-            .any(|c| c.symbol() == "\u{2591}" && c.fg == sa_tui::app::OK),
-        "no track cell may be drawn in the filled colour"
+        !cells.iter().any(|c| c.symbol() == "\u{2591}"),
+        "no shade glyphs to put a seam between the two halves"
     );
+}
+
+#[test]
+fn the_rate_gauge_marks_where_this_message_sits_in_its_range() {
+    use ratatui::style::Color;
+    let mut app = App::new("session-abcdef", "m");
+    app.tab_mut().rate_low = 10.0;
+    app.tab_mut().rate_high = 90.0;
+    app.tab_mut().tok_per_sec = 50.0;
+
+    let backend = TestBackend::new(160, 24);
+    let mut terminal = Terminal::new(backend).expect("terminal");
+    sa_tui::draw(&mut terminal, &mut app).expect("draw");
+    let ramp: Vec<_> = terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .filter(|c| {
+            c.symbol().chars().count() == 1
+                && ('\u{2581}'..='\u{2587}').contains(&c.symbol().chars().next().unwrap_or('\0'))
+        })
+        .collect();
+    assert_eq!(ramp.len(), 7, "a speedo of seven cells");
+    let lit = ramp
+        .iter()
+        .filter(|c| c.fg == Color::Rgb(0xff, 0xd8, 0xd8))
+        .count();
+    assert_eq!(lit, 4, "half the range, rounded up, is lit: {lit}");
 }
 
 #[test]
@@ -2492,14 +2511,6 @@ fn a_small_share_of_a_million_token_window_still_lights_the_bar() {
     );
     app.tab_mut().status.context_tokens = 30_000;
 
-    let status = status_row(&mut app, 160, 24);
-    assert!(
-        !status.contains(
-            "\u{2591}\u{2591}\u{2591}\u{2591}\u{2591}\u{2591}\u{2591}\u{2591}\u{2591}\u{2591}"
-        ),
-        "3% of a million tokens is lit, not an empty bar:\n{status}"
-    );
-
     // even a handful of tokens shows something next to the figure.
     app.tab_mut().status.context_tokens = 500;
     let status = status_row(&mut app, 160, 24);
@@ -2510,6 +2521,73 @@ fn a_small_share_of_a_million_token_window_still_lights_the_bar() {
         partials.iter().any(|cell| status.contains(*cell)),
         "a sliver of a bar, not a blank one:\n{status}"
     );
+}
+
+#[test]
+fn a_transcript_of_wide_glyphs_scrolls_to_its_last_line() {
+    let mut app = App::new("session-abcdef", "m");
+    app.tab_mut()
+        .on_event("turn.started", &json!({"prompt": "go"}));
+    let text = format!("{}\n", "\u{6f22}\u{5b57}".repeat(20)).repeat(60);
+    app.tab_mut().on_event("llm.delta", &json!({"text": text}));
+    app.tab_mut().on_event("llm.completed", &json!({}));
+    app.tab_mut().on_event("turn.completed", &json!({}));
+
+    let drawn = rows(&mut app, 80, 24);
+    let pane = sa_tui::ui::regions(&app, screen_area(80, 24)).transcript;
+    let bottom = usize::from(pane.y + pane.height - 2);
+    // the wide glyphs made lines wider than the pane, and counting wrapped rows scrolled
+    // the view off the end of the transcript into blank space.
+    assert!(
+        drawn[bottom - 1].contains('\u{6f22}'),
+        "the pane is full down to its bottom edge: {:?} / {:?}",
+        drawn[bottom - 1],
+        drawn[bottom]
+    );
+}
+
+#[test]
+fn the_plan_is_pinned_under_the_transcript() {
+    let mut app = App::new("session-abcdef", "m");
+    app.tab_mut()
+        .on_event("turn.started", &json!({"prompt": "go"}));
+    let text = "a line of text\n".repeat(120);
+    app.tab_mut().on_event("llm.delta", &json!({"text": text}));
+    app.tab_mut().on_event("llm.completed", &json!({}));
+    app.tab_mut().on_event("turn.completed", &json!({}));
+    app.tab_mut().on_event(
+        "tool.requested",
+        &json!({"tool": "todo", "args": {"items": [
+            {"content": "read the file", "status": "completed"},
+            {"content": "fix the bug", "status": "in_progress"},
+            {"content": "run the tests", "status": "pending"},
+        ]}}),
+    );
+    // scrolled to the top, so the plan cannot be riding along with the call that wrote it.
+    app.tab_mut().scroll_by(-1000);
+    let drawn = pane(&mut app, 100, 30);
+    insta::assert_snapshot!(drawn);
+
+    // a plan with nothing left to do is not work in progress: it stops taking rows.
+    app.tab_mut().on_event(
+        "tool.requested",
+        &json!({"tool": "todo", "args": {"items": [
+            {"content": "fix the bug", "status": "completed"},
+        ]}}),
+    );
+    app.tab_mut().scroll_by(-1000);
+    let drawn = rows(&mut app, 100, 30).join("\n");
+    assert!(
+        !drawn.contains("[~]") && !drawn.contains("[ ]"),
+        "a finished plan is not pinned:\n{drawn}"
+    );
+
+    // and an empty list clears it outright.
+    app.tab_mut().on_event(
+        "tool.requested",
+        &json!({"tool": "todo", "args": {"items": []}}),
+    );
+    assert!(app.tab().todos.is_empty(), "an empty list clears the plan");
 }
 
 #[test]
@@ -2526,7 +2604,7 @@ fn the_meter_uses_the_window_the_model_advertises() {
 
     let status = status_row(&mut app, 160, 24);
     assert!(
-        status.contains("\u{2591} 9%"),
+        status.contains(" 9%"),
         "90k of a 1m window is 9%, one space after the bar:\n{status}"
     );
 }
@@ -2873,7 +2951,7 @@ fn a_tiny_share_is_shown_to_a_tenth_so_the_meter_can_move() {
         "918 of a million is 0.1%, not a bare 0%:\n{status}"
     );
     assert!(
-        status.contains("\u{2591} 0.1%"),
+        status.contains(" 0.1%"),
         "one space between the bar and the figure, no padding:\n{status}"
     );
 }
@@ -2944,28 +3022,16 @@ fn a_running_shell_command_says_it_is_still_running() {
         &json!({"tool": "bash", "args": {"command": "sleep 60"}}),
     );
 
-    let running = screen(&mut app, 120, 24);
-    assert!(
-        running.contains("running bash"),
-        "the composer names the tool that is running:\n{running}"
-    );
-    assert!(
-        running.contains("sleep 60") && running.contains("(running)"),
-        "the frame marks the command as in flight:\n{running}"
-    );
+    // both states are compared whole: what the pane says while a command is in flight, and
+    // what it says once the exit code takes the mark's place.
+    let running = pane(&mut app, 120, 24);
+    insta::assert_snapshot!(running);
 
     // the mark clears when the command finishes, in favour of its exit code.
     app.tab_mut()
         .on_event("tool.completed", &json!({"output": "done", "exit_code": 0}));
-    let done = screen(&mut app, 120, 24);
-    assert!(
-        !done.contains("(running)"),
-        "a finished command is not still marked running:\n{done}"
-    );
-    assert!(
-        done.contains("(exit 0)"),
-        "the exit code takes its place:\n{done}"
-    );
+    let done = pane(&mut app, 120, 24);
+    insta::assert_snapshot!(done);
 }
 
 #[test]
@@ -3349,7 +3415,9 @@ fn the_context_listing_is_grouped_by_root_and_sorted() {
 
 #[test]
 fn the_context_listing_is_shown_when_a_session_starts() {
-    let home = std::env::var("HOME").expect("home");
+    // a path of the test's own rather than the operator's, so the snapshot is the same on
+    // every machine.
+    let home = "/home/ada";
     let mut app = App::new("session-abcdef", "m");
     app.tab_mut().on_replay(
         "context.loaded",
@@ -3361,30 +3429,10 @@ fn the_context_listing_is_shown_when_a_session_starts() {
             ]}],
         }),
     );
-    let shown = screen(&mut app, 100, 24);
-    assert!(shown.contains("Files loaded into context:"), "{shown}");
-    assert!(shown.contains("Total context added: 13 tokens"), "{shown}");
-    assert!(shown.contains("\u{f15c} AGENTS.md (9 tokens)"), "{shown}");
-
     // the listing is laid out by us, so each of its lines stays on its own row: markdown
-    // folding them into one paragraph is the regression this catches.
-    let rows = rows(&mut app, 100, 24);
-    let row_of = |needle: &str| {
-        rows.iter()
-            .position(|row| row.contains(needle))
-            .unwrap_or_else(|| panic!("{needle} is not on screen:\n{}", rows.join("\n")))
-    };
-    assert_ne!(
-        row_of("AGENTS.md"),
-        row_of("PERSONALITY.md"),
-        "two entries must not share a row:\n{}",
-        rows.join("\n")
-    );
-    assert!(
-        row_of("Total context added:") > row_of("PERSONALITY.md"),
-        "the total sits below the listing:\n{}",
-        rows.join("\n")
-    );
+    // folding them into one paragraph is the regression this snapshot catches.
+    let shown = pane(&mut app, 100, 24);
+    insta::assert_snapshot!(shown);
 }
 
 #[test]
@@ -3489,27 +3537,10 @@ fn a_markdown_table_is_drawn_as_a_table() {
         Role::Assistant,
         "before\n| name | tokens |\n| --- | ---: |\n| AGENTS.md | 1074 |\n| SOUL.md | 240 |\nafter",
     );
-    let shown = screen(&mut app, 100, 30);
-
-    assert!(shown.contains("before"), "{shown}");
-    assert!(
-        shown.contains("after"),
-        "text after the table survives:\n{shown}"
-    );
-    assert!(
-        !shown.contains("| --- |"),
-        "the separator is not shown raw:\n{shown}"
-    );
-    assert!(
-        shown.contains('\u{250c}'),
-        "a top border is drawn:\n{shown}"
-    );
-    assert!(
-        shown.contains('\u{2518}'),
-        "a bottom border is drawn:\n{shown}"
-    );
-    assert!(shown.contains("AGENTS.md"), "{shown}");
-    assert!(shown.contains("1074"), "{shown}");
+    // the whole pane is the claim: a table is laid out as a table, with the prose around it
+    // left where it was and the separator row never printed raw.
+    let shown = pane(&mut app, 100, 30);
+    insta::assert_snapshot!(shown);
 }
 
 #[test]
@@ -3698,13 +3729,8 @@ fn a_fenced_code_block_is_drawn_as_code_without_its_fences() {
         "Here is the file:\n\n```php\n<?php\necho 1;\n?>\n```\n",
     );
 
-    let shown = screen(&mut app, 80, 20);
-    assert!(shown.contains("<?php"), "the code is shown:\n{shown}");
-    assert!(shown.contains("echo 1;"), "every line of it:\n{shown}");
-    assert!(
-        !shown.contains("```"),
-        "the fence markers are the renderer's decoration, not the message:\n{shown}"
-    );
+    let shown = pane(&mut app, 80, 20);
+    insta::assert_snapshot!(shown);
 }
 
 #[test]
@@ -4021,11 +4047,8 @@ fn the_queue_is_shown_under_the_heading_it_is_delivered_under() {
         &queued_event(&["stop and run the tests"], &["then summarise"]),
     );
 
-    let screen = screen(&mut app, 100, 30);
-    assert!(screen.contains("steering"), "{screen}");
-    assert!(screen.contains("stop and run the tests"), "{screen}");
-    assert!(screen.contains("after this turn"), "{screen}");
-    assert!(screen.contains("then summarise"), "{screen}");
+    let shown = pane(&mut app, 100, 30);
+    insta::assert_snapshot!(shown);
 }
 
 #[test]
@@ -4629,40 +4652,18 @@ fn a_fetched_page_is_laid_out_as_prose() {
         &json!({"output": "url: https://example.com/a\nstatus: 200\n\n# Notes\n\nThe **prose** that matters.\n\n- one\n- two\n\n## Second\n\nmore text\n\nfooter line", "exit_code": 0}),
     );
 
-    let collapsed = screen(&mut app, 100, 40);
-    assert!(
-        collapsed.contains("Notes"),
-        "the page's title is drawn:\n{collapsed}"
-    );
-    assert!(
-        collapsed.contains("The prose that matters."),
-        "the emphasis is drawn, not printed:\n{collapsed}"
-    );
-    for marker in ["**", "## "] {
-        assert!(
-            !collapsed.contains(marker),
-            "{marker} is markup, not text:\n{collapsed}"
-        );
-    }
-
     // the preview is the page's opening: a page is read from the top and its last rows are
-    // the footer.
-    assert!(
-        !collapsed.contains("footer line"),
-        "the footer is folded away:\n{collapsed}"
-    );
-    assert!(
-        collapsed.contains("ctrl+x"),
-        "and the key that opens the rest is on screen:\n{collapsed}"
-    );
+    // the footer. the whole pane is compared, folded and opened.
+    let collapsed = pane(&mut app, 100, 40);
+    insta::assert_snapshot!(collapsed);
 
     // ctrl+x opens the whole page.
     app.on_key(crossterm::event::KeyEvent::new(
         crossterm::event::KeyCode::Char('x'),
         crossterm::event::KeyModifiers::CONTROL,
     ));
-    let opened = screen(&mut app, 100, 60);
-    assert!(opened.contains("footer line"), "{opened}");
+    let opened = pane(&mut app, 100, 60);
+    insta::assert_snapshot!(opened);
 }
 
 /// the preview shows what the composer will send, so it cannot outlive the text it came

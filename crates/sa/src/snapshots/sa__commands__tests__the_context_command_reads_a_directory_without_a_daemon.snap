@@ -1,0 +1,13 @@
+---
+source: crates/sa/src/commands.rs
+expression: redacted
+---
+roots, outermost scope first (each scope reads its deployed config, then the directory itself):
+  [CONFIG]
+  [TMP]
+
+context files, outermost scope first:
+  AGENTS.md          [TMP]/AGENTS.md (8 bytes)
+
+skills:
+  demo               [TMP]/skills/demo/SKILL.md — name: demo

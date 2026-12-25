@@ -59,10 +59,7 @@ fn client() -> Result<&'static wreq::Client, ToolError> {
 /// way into networks the model cannot otherwise reach: the daemon's own loopback, a cloud
 /// metadata endpoint, a router's admin page. what the tool speaks for is a browser on the
 /// public web, so that is what it may reach.
-fn checked(url: &str) -> Result<&str, ToolError> {
-    check(url, local_fetch_allowed())
-}
-
+///
 /// whether this process may reach a host on its own machine or network.
 ///
 /// off unless the operator says otherwise: a model that can reach loopback can reach
@@ -71,7 +68,8 @@ fn checked(url: &str) -> Result<&str, ToolError> {
 ///
 /// read per call rather than remembered: a cached permission is one that cannot be withdrawn,
 /// and it made the first refused fetch in a process decide the answer for every later one.
-fn local_fetch_allowed() -> bool {
+#[must_use]
+pub fn local_fetch_allowed() -> bool {
     std::env::var("SA_ALLOW_LOCAL_FETCH").is_ok_and(|value| !value.trim().is_empty())
 }
 
@@ -132,7 +130,16 @@ fn is_local_address(ip: std::net::IpAddr) -> bool {
 
 /// fetches a page and reduces it to readable markdown.
 pub async fn fetch(url: &str) -> Result<String, ToolError> {
-    let url = checked(url)?;
+    fetch_with(url, local_fetch_allowed()).await
+}
+
+/// fetches a page, with the permission to reach this machine's own network passed in rather
+/// than read from the environment.
+///
+/// the rule is the caller's to state, so a test can serve its page on loopback without
+/// changing what the whole process may reach.
+pub async fn fetch_with(url: &str, allow_local: bool) -> Result<String, ToolError> {
+    let url = check(url, allow_local)?;
     let response = client()?
         .get(url)
         .send()
@@ -160,20 +167,28 @@ pub async fn fetch(url: &str) -> Result<String, ToolError> {
 
 /// the endpoint a search is sent to. it is overridable so a scenario about an empty result
 /// needs no network, the same way the model endpoint is.
-fn search_endpoint() -> String {
+#[must_use]
+pub fn search_endpoint() -> String {
     std::env::var("SA_SEARCH_ENDPOINT")
         .unwrap_or_else(|_| "https://html.duckduckgo.com/html/".to_owned())
 }
 
 /// searches the web and returns the hits as a numbered list.
 pub async fn search(query: &str, limit: usize) -> Result<String, ToolError> {
+    search_with(&search_endpoint(), query, limit).await
+}
+
+/// searches an endpoint the caller names rather than the one the environment points at.
+///
+/// a scenario about an empty result needs no network.
+pub async fn search_with(endpoint: &str, query: &str, limit: usize) -> Result<String, ToolError> {
     let query = query.trim();
     if query.is_empty() {
         return Err(ToolError::Args("web_search: empty query".to_owned()));
     }
     let limit = limit.clamp(1, MAX_RESULTS);
     let response = client()?
-        .get(search_endpoint())
+        .get(endpoint)
         .query(&[("q", query)])
         .send()
         .await

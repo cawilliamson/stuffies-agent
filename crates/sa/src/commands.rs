@@ -429,12 +429,13 @@ pub async fn lsp_with(client: &mut Client) -> Result<()> {
         .call("lsp.list", json!({}))
         .await
         .map_err(|e| format!("lsp.list failed: {e}"))?;
-    print!("{}", render_lsp(&response));
+    print!("{}", render_lsp(&response, &sa_core::lsp::config_path()));
     Ok(())
 }
 
-/// the table `sa lsp` prints, so a test can read what it would show.
-fn render_lsp(response: &Value) -> String {
+/// the table `sa lsp` prints, so a test can read what it would show. the table it names is
+/// the caller's, so a snapshot does not carry the operator's own path.
+fn render_lsp(response: &Value, config: &std::path::Path) -> String {
     use std::fmt::Write as _;
 
     let Some(servers) = response["servers"]
@@ -463,7 +464,7 @@ fn render_lsp(response: &Value) -> String {
     let _ = writeln!(
         out,
         "\nthe table is {}; an entry there is merged over the built-in servers.",
-        sa_core::lsp::config_path().display()
+        config.display()
     );
     let searched = response["search_path"]
         .as_array()
@@ -492,22 +493,20 @@ pub async fn mcp_with(client: &mut Client) -> Result<()> {
         .call("mcp.list", json!({}))
         .await
         .map_err(|e| format!("mcp.list failed: {e}"))?;
-    print!("{}", render_mcp(&response));
+    print!("{}", render_mcp(&response, &sa_core::mcp::config_path()));
     Ok(())
 }
 
-/// the listing `sa mcp` prints, so a test can read what it would show.
-fn render_mcp(response: &Value) -> String {
+/// the listing `sa mcp` prints, so a test can read what it would show. the config file it
+/// names is the caller's, so a snapshot does not carry the operator's own path.
+fn render_mcp(response: &Value, config: &std::path::Path) -> String {
     use std::fmt::Write as _;
 
     let Some(servers) = response.as_array() else {
         return "no mcp servers configured\n".to_owned();
     };
     if servers.is_empty() {
-        return format!(
-            "no mcp servers configured in {}\n",
-            sa_core::mcp::config_path().display()
-        );
+        return format!("no mcp servers configured in {}\n", config.display());
     }
     let mut out = String::new();
     for server in servers {
@@ -1181,10 +1180,19 @@ mod tests {
         )
         .expect("write");
 
+        // the report is compared whole: what `sa context` prints for this directory is the
+        // thing an operator reads. the temporary directory, and the config directory named
+        // after it, are the only parts that move from one machine to the next.
         let shown = render_context(dir.path(), None);
-        assert!(shown.contains("AGENTS.md"), "{shown}");
-        assert!(shown.contains("demo"), "the skill is not listed: {shown}");
-        assert!(shown.contains("SKILL.md"), "{shown}");
+        let redacted = shown
+            .replace(
+                &sa_core::workspace::workspace_config_dir(dir.path())
+                    .display()
+                    .to_string(),
+                "[CONFIG]",
+            )
+            .replace(dir.path().to_str().expect("utf8"), "[TMP]");
+        insta::assert_snapshot!(redacted);
     }
 
     #[tokio::test]
@@ -1206,15 +1214,11 @@ mod tests {
             "state": "active",
             "effort": "high",
             "title": "work",
-            "updated_at": 0,
+            "updated_at": sa_core::store::now_seconds(),
         }]));
-        for field in ["7fd3a576", "active", "high", "work", "STATE", "TITLE"] {
-            assert!(shown.contains(field), "{field} is missing: {shown}");
-        }
-        assert!(
-            render_sessions(&json!([])).contains("no sessions"),
-            "an empty listing must say so"
-        );
+        insta::assert_snapshot!(shown);
+        let empty = render_sessions(&json!([]));
+        insta::assert_snapshot!(empty);
     }
 
     #[tokio::test]
@@ -1250,35 +1254,36 @@ mod tests {
 
     #[test]
     fn listing_language_servers_reports_their_state() {
-        let shown = render_lsp(&json!({"servers": [
-            {"name": "pyright", "installed": true, "running": true},
-            {"name": "zls", "installed": false, "running": false},
-        ], "search_path": ["/usr/bin"]}));
-        assert!(shown.contains("pyright"), "{shown}");
-        assert!(shown.contains("running"), "{shown}");
-        assert!(shown.contains("zls"), "{shown}");
-        assert!(shown.contains("missing"), "{shown}");
-        assert!(shown.contains("searched: /usr/bin"), "{shown}");
-        // no servers is not an error.
-        assert!(
-            render_lsp(&json!({"servers": []})).contains("no language servers configured"),
-            "an empty table must say so"
+        let shown = render_lsp(
+            &json!({"servers": [
+                {"name": "pyright", "installed": true, "running": true},
+                {"name": "zls", "installed": false, "running": false},
+            ], "search_path": ["/usr/bin"]}),
+            std::path::Path::new("/etc/sa/lsp.json"),
         );
+        insta::with_settings!({strip_ansi_escape_codes => true}, {
+            insta::assert_snapshot!(shown);
+        });
+        // no servers is not an error.
+        let empty = render_lsp(
+            &json!({"servers": []}),
+            std::path::Path::new("/etc/sa/lsp.json"),
+        );
+        insta::assert_snapshot!(empty);
     }
 
     #[test]
     fn listing_mcp_servers_reports_their_state_and_tools() {
-        let shown = render_mcp(&json!([
-            {"name": "filesystem", "transport": "stdio", "tools": ["mcp__filesystem__read_file"], "error": null},
-            {"name": "broken", "transport": "http", "tools": [], "error": "connection refused"},
-        ]));
-        assert!(shown.contains("filesystem"), "{shown}");
-        assert!(shown.contains("mcp__filesystem__read_file"), "{shown}");
-        assert!(shown.contains("unavailable: connection refused"), "{shown}");
-        // no servers is not an error.
-        assert!(
-            render_mcp(&json!([])).contains("no mcp servers configured"),
-            "an empty listing must say so"
+        let shown = render_mcp(
+            &json!([
+                {"name": "filesystem", "transport": "stdio", "tools": ["mcp__filesystem__read_file"], "error": null},
+                {"name": "broken", "transport": "http", "tools": [], "error": "connection refused"},
+            ]),
+            std::path::Path::new("/etc/sa/mcp.json"),
         );
+        insta::assert_snapshot!(shown);
+        // no servers is not an error.
+        let empty = render_mcp(&json!([]), std::path::Path::new("/etc/sa/mcp.json"));
+        insta::assert_snapshot!(empty);
     }
 }

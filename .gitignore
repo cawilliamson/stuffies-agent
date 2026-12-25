@@ -3,3 +3,7 @@
 result
 /mutants.out
 /mutants.out.old
+# insta writes these when a snapshot is recorded or has changed, and they are reviewed
+# with `cargo insta review` rather than committed.
+*.snap.new
+.pending-snap

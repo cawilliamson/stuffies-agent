@@ -1,152 +1,22 @@
 //! session, turn and recovery behaviour.
 #![allow(clippy::expect_used, clippy::panic)]
 
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use futures_util::{SinkExt, StreamExt};
+use futures_util::StreamExt as _;
 use sa_core::llm::Provider;
-use sa_core::test_model::{
-    done, model_from_receiver, text, tool_call, ScriptEvent, ScriptedProvider,
-};
-use sa_daemon::{run, Config};
+use sa_core::test_model::{done, model_from_receiver, text, tool_call, ScriptedProvider};
 use serde_json::{json, Value};
-use tokio::net::UnixStream;
-use tokio_util::codec::{Framed, LinesCodec};
 
-struct Harness {
-    dir: tempfile::TempDir,
-    socket: PathBuf,
-    stop: Option<tokio::sync::oneshot::Sender<()>>,
-    handle: tokio::task::JoinHandle<()>,
-}
+mod common;
 
-impl Harness {
-    async fn start(script: Vec<Vec<ScriptEvent>>) -> Self {
-        Self::start_with_models(script, Vec::new()).await
-    }
-
-    async fn start_with_models(script: Vec<Vec<ScriptEvent>>, models: Vec<String>) -> Self {
-        Self::start_with_models_pinned(script, models, "").await
-    }
-
-    async fn start_with_models_pinned(
-        script: Vec<Vec<ScriptEvent>>,
-        models: Vec<String>,
-        pinned: &str,
-    ) -> Self {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let mut cfg = Config::at(dir.path());
-        cfg.model = pinned.to_owned();
-        let socket = cfg.socket_path.clone();
-        let (stop, wait) = tokio::sync::oneshot::channel();
-        let provider: Arc<dyn Provider> =
-            Arc::new(ScriptedProvider::new(script).with_models(models));
-        let handle = tokio::spawn(async move {
-            run(cfg, provider, async move {
-                let _ = wait.await;
-            })
-            .await
-            .expect("daemon run");
-        });
-        for _ in 0..500 {
-            if socket.exists() {
-                return Self {
-                    dir,
-                    socket,
-                    stop: Some(stop),
-                    handle,
-                };
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        panic!("socket never appeared");
-    }
-
-    async fn connect(&self) -> Framed<UnixStream, LinesCodec> {
-        let stream = UnixStream::connect(&self.socket).await.expect("connect");
-        let mut framed = Framed::new(stream, LinesCodec::new_with_max_length(1024 * 1024));
-        let hello = json!({"jsonrpc":"2.0","id":0,"method":"hello",
-                           "params":{"protocol":1,"client":"test","client_version":"0"}});
-        framed.send(hello.to_string()).await.expect("hello");
-        let _ = framed.next().await.expect("hello response").expect("frame");
-        framed
-    }
-
-    fn root(&self) -> &std::path::Path {
-        self.dir.path()
-    }
-
-    async fn stop(mut self) {
-        if let Some(stop) = self.stop.take() {
-            let _ = stop.send(());
-        }
-        let _ = self.handle.await;
-    }
-}
-
-async fn call(
-    framed: &mut Framed<UnixStream, LinesCodec>,
-    id: i64,
-    method: &str,
-    params: Value,
-) -> Value {
-    let line = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
-    framed.send(line.to_string()).await.expect("send");
-    // announcements such as sessions.changed may arrive before the reply, exactly as they
-    // do for a real client, which skips them too.
-    loop {
-        let raw = framed.next().await.expect("frame").expect("valid frame");
-        let value: Value = serde_json::from_str(&raw).expect("json");
-        if value.get("method").is_some() {
-            continue;
-        }
-        return value;
-    }
-}
-
-async fn create(framed: &mut Framed<UnixStream, LinesCodec>, cwd: &str) -> String {
-    let response = call(
-        framed,
-        1,
-        "session.create",
-        json!({"cwd": cwd, "title": "t"}),
-    )
-    .await;
-    response["result"]["session_id"]
-        .as_str()
-        .expect("session id")
-        .to_owned()
-}
-
-async fn wait_for_kind(
-    framed: &mut Framed<UnixStream, LinesCodec>,
-    session: &str,
-    kind: &str,
-) -> Value {
-    for _ in 0..300 {
-        let replay = call(
-            framed,
-            9,
-            "events.replay",
-            json!({"session_id": session, "from_seq": 0, "limit": 5000}),
-        )
-        .await;
-        if let Some(events) = replay["result"]["events"].as_array() {
-            if let Some(event) = events.iter().find(|e| e["kind"] == kind) {
-                return event.clone();
-            }
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    panic!("event {kind} never appeared");
-}
+use common::{call, create, wait_for_kind, Daemon};
 
 #[tokio::test]
 async fn creates_lists_and_replays_a_session() {
-    let daemon = Harness::start(Vec::new()).await;
-    let mut client = daemon.connect().await;
+    let daemon = Daemon::start().await;
+    let mut client = daemon.client().await;
     let cwd = daemon.root().display().to_string();
 
     let session = create(&mut client, &cwd).await;
@@ -169,9 +39,9 @@ async fn creates_lists_and_replays_a_session() {
 
 #[tokio::test]
 async fn every_client_may_hold_the_same_session() {
-    let daemon = Harness::start(Vec::new()).await;
-    let mut first = daemon.connect().await;
-    let mut second = daemon.connect().await;
+    let daemon = Daemon::scripted(Vec::new(), Vec::new(), "").await;
+    let mut first = daemon.client().await;
+    let mut second = daemon.client().await;
     let cwd = daemon.root().display().to_string();
     let session = create(&mut first, &cwd).await;
 
@@ -193,9 +63,9 @@ async fn every_client_may_hold_the_same_session() {
 
 #[tokio::test]
 async fn a_new_session_is_announced_to_every_client() {
-    let daemon = Harness::start(Vec::new()).await;
-    let mut first = daemon.connect().await;
-    let mut second = daemon.connect().await;
+    let daemon = Daemon::scripted(Vec::new(), Vec::new(), "").await;
+    let mut first = daemon.client().await;
+    let mut second = daemon.client().await;
     let cwd = daemon.root().display().to_string();
 
     // both windows are idle and subscribed to nothing: the announcement is how a window
@@ -229,8 +99,8 @@ async fn a_turn_streams_into_the_log_and_completes() {
         text("world".to_owned()),
         done("stop".to_owned(), 11, 7, 0),
     ]];
-    let daemon = Harness::start(script).await;
-    let mut client = daemon.connect().await;
+    let daemon = Daemon::scripted(script, Vec::new(), "").await;
+    let mut client = daemon.client().await;
     let cwd = daemon.root().display().to_string();
     let session = create(&mut client, &cwd).await;
 
@@ -281,8 +151,8 @@ async fn a_turn_completes_with_no_client_attached() {
         text("done".to_owned()),
         done("stop".to_owned(), 1, 1, 0),
     ]];
-    let daemon = Harness::start(script).await;
-    let mut client = daemon.connect().await;
+    let daemon = Daemon::scripted(script, Vec::new(), "").await;
+    let mut client = daemon.client().await;
     let cwd = daemon.root().display().to_string();
     let session = create(&mut client, &cwd).await;
 
@@ -297,7 +167,7 @@ async fn a_turn_completes_with_no_client_attached() {
     drop(client);
 
     // a fresh connection with nothing attached must see the completed turn
-    let mut observer = daemon.connect().await;
+    let mut observer = daemon.client().await;
     let completed = wait_for_kind(&mut observer, &session, "turn.completed").await;
     assert_eq!(completed["payload"]["finish_reason"], "stop");
 
@@ -306,8 +176,8 @@ async fn a_turn_completes_with_no_client_attached() {
 
 #[tokio::test]
 async fn delete_is_a_tombstone() {
-    let daemon = Harness::start(Vec::new()).await;
-    let mut client = daemon.connect().await;
+    let daemon = Daemon::scripted(Vec::new(), Vec::new(), "").await;
+    let mut client = daemon.client().await;
     let cwd = daemon.root().display().to_string();
     let session = create(&mut client, &cwd).await;
 
@@ -352,31 +222,9 @@ async fn delete_is_a_tombstone() {
 #[tokio::test]
 async fn a_restart_appends_an_interruption_for_the_open_turn() {
     // a provider that never answers, so the turn is genuinely open when the daemon goes.
-    let dir = tempfile::tempdir().expect("tempdir");
-    let cfg = Config::at(dir.path());
-    let socket = cfg.socket_path.clone();
-    let (stop, wait) = tokio::sync::oneshot::channel();
-    let handle = tokio::spawn(async move {
-        run(cfg, Arc::new(HangingProvider), async move {
-            let _ = wait.await;
-        })
-        .await
-        .expect("daemon");
-    });
-    for _ in 0..500 {
-        if socket.exists() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    let stream = UnixStream::connect(&socket).await.expect("connect");
-    let mut client = Framed::new(stream, LinesCodec::new_with_max_length(1024 * 1024));
-    let hello = json!({"jsonrpc":"2.0","id":0,"method":"hello",
-                       "params":{"protocol":1,"client":"t","client_version":"0"}});
-    client.send(hello.to_string()).await.expect("hello");
-    let _ = client.next().await.expect("hello response").expect("frame");
-
-    let session = create(&mut client, &dir.path().display().to_string()).await;
+    let daemon = Daemon::with_provider(Arc::new(HangingProvider), |_| {}).await;
+    let mut client = daemon.client().await;
+    let session = create(&mut client, &daemon.root().display().to_string()).await;
     call(
         &mut client,
         2,
@@ -386,47 +234,20 @@ async fn a_restart_appends_an_interruption_for_the_open_turn() {
     .await;
     wait_for_kind(&mut client, &session, "turn.started").await;
 
-    // the daemon goes away with the turn still open.
+    // the daemon goes away with the turn still open, and another one opens the same store
+    // and closes what the dead one left behind.
     drop(client);
-    let _ = stop.send(());
-    let _ = handle.await;
-
-    // another daemon opens the same store and closes what the dead one left behind.
-    let cfg = Config::at(dir.path());
-    let socket = cfg.socket_path.clone();
-    let (stop, wait) = tokio::sync::oneshot::channel();
-    let handle = tokio::spawn(async move {
-        run(
-            cfg,
-            Arc::new(ScriptedProvider::new(Vec::new())),
-            async move {
-                let _ = wait.await;
-            },
-        )
-        .await
-        .expect("daemon");
-    });
-    for _ in 0..500 {
-        if socket.exists() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    let stream = UnixStream::connect(&socket).await.expect("connect");
-    let mut client = Framed::new(stream, LinesCodec::new_with_max_length(1024 * 1024));
-    let hello = json!({"jsonrpc":"2.0","id":0,"method":"hello",
-                       "params":{"protocol":1,"client":"t","client_version":"0"}});
-    client.send(hello.to_string()).await.expect("hello");
-    let _ = client.next().await.expect("hello response").expect("frame");
+    let daemon = daemon
+        .restart(Arc::new(ScriptedProvider::new(Vec::new())))
+        .await;
+    let mut client = daemon.client().await;
 
     let interrupted = wait_for_kind(&mut client, &session, "turn.interrupted").await;
     assert_eq!(
         interrupted["payload"]["cause"], "daemon_restart",
         "the open turn was not closed by recovery: {interrupted}"
     );
-
-    let _ = stop.send(());
-    let _ = handle.await;
+    daemon.stop().await;
 }
 
 #[tokio::test]
@@ -436,7 +257,7 @@ async fn sa_writes_nothing_into_the_workspace() {
         text("noted".to_owned()),
         done("stop".to_owned(), 1, 1, 0),
     ]];
-    let daemon = Harness::start(script).await;
+    let daemon = Daemon::scripted(script, Vec::new(), "").await;
 
     let work = daemon.root().join("work");
     std::fs::create_dir_all(&work).expect("workdir");
@@ -462,7 +283,7 @@ async fn sa_writes_nothing_into_the_workspace() {
         .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
         .collect();
 
-    let mut client = daemon.connect().await;
+    let mut client = daemon.client().await;
     let session = create(&mut client, &work.display().to_string()).await;
     call(
         &mut client,
@@ -517,34 +338,10 @@ impl Provider for HangingProvider {
 
 #[tokio::test]
 async fn a_stalled_stream_is_interrupted_by_the_turn_timeout() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let mut cfg = Config::at(dir.path());
-    cfg.turn_timeout_secs = 1;
-    let socket = cfg.socket_path.clone();
-
-    let (stop, wait) = tokio::sync::oneshot::channel();
-    let handle = tokio::spawn(async move {
-        run(cfg, Arc::new(HangingProvider), async move {
-            let _ = wait.await;
-        })
-        .await
-        .expect("daemon");
-    });
-    for _ in 0..500 {
-        if socket.exists() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-
-    let stream = UnixStream::connect(&socket).await.expect("connect");
-    let mut client = Framed::new(stream, LinesCodec::new_with_max_length(1024 * 1024));
-    let hello = json!({"jsonrpc":"2.0","id":0,"method":"hello",
-                       "params":{"protocol":1,"client":"t","client_version":"0"}});
-    client.send(hello.to_string()).await.expect("hello");
-    let _ = client.next().await.expect("hello response").expect("frame");
-
-    let session = create(&mut client, &dir.path().display().to_string()).await;
+    let daemon =
+        Daemon::with_provider(Arc::new(HangingProvider), |cfg| cfg.turn_timeout_secs = 1).await;
+    let mut client = daemon.client().await;
+    let session = create(&mut client, &daemon.root().display().to_string()).await;
     call(
         &mut client,
         2,
@@ -560,8 +357,7 @@ async fn a_stalled_stream_is_interrupted_by_the_turn_timeout() {
         .to_owned();
     assert!(cause.contains("timeout"), "unexpected cause: {cause}");
 
-    let _ = stop.send(());
-    let _ = handle.await;
+    daemon.stop().await;
 }
 
 /// a provider that asks for one `bash` call and then never answers again, so the turn is
@@ -595,40 +391,12 @@ impl Provider for ToolThenHang {
 /// future is gone, so nothing else can close it.
 #[tokio::test]
 async fn a_turn_that_times_out_mid_call_closes_the_call_it_announced() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let mut cfg = Config::at(dir.path());
-    cfg.turn_timeout_secs = 1;
-    let socket = cfg.socket_path.clone();
-
-    let (stop, wait) = tokio::sync::oneshot::channel();
-    let handle = tokio::spawn(async move {
-        run(
-            cfg,
-            Arc::new(ToolThenHang {
-                asked: std::sync::atomic::AtomicBool::new(false),
-            }),
-            async move {
-                let _ = wait.await;
-            },
-        )
-        .await
-        .expect("daemon");
+    let provider = Arc::new(ToolThenHang {
+        asked: std::sync::atomic::AtomicBool::new(false),
     });
-    for _ in 0..500 {
-        if socket.exists() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-
-    let stream = UnixStream::connect(&socket).await.expect("connect");
-    let mut client = Framed::new(stream, LinesCodec::new_with_max_length(1024 * 1024));
-    let hello = json!({"jsonrpc":"2.0","id":0,"method":"hello",
-                       "params":{"protocol":1,"client":"t","client_version":"0"}});
-    client.send(hello.to_string()).await.expect("hello");
-    let _ = client.next().await.expect("hello response").expect("frame");
-
-    let session = create(&mut client, &dir.path().display().to_string()).await;
+    let daemon = Daemon::with_provider(provider, |cfg| cfg.turn_timeout_secs = 1).await;
+    let mut client = daemon.client().await;
+    let session = create(&mut client, &daemon.root().display().to_string()).await;
     call(
         &mut client,
         2,
@@ -662,8 +430,7 @@ async fn a_turn_that_times_out_mid_call_closes_the_call_it_announced() {
         .expect("the call the timeout abandoned must have a terminal event");
     assert_eq!(closed["payload"]["class"], "interrupted");
 
-    let _ = stop.send(());
-    let _ = handle.await;
+    daemon.stop().await;
 }
 
 #[tokio::test]
@@ -676,35 +443,9 @@ async fn a_second_turn_sees_the_first_turns_context() {
         reply("a session title"),
     ];
     let provider = Arc::new(ScriptedProvider::new(script));
-    let dir = tempfile::tempdir().expect("tempdir");
-    let cfg = Config::at(dir.path());
-    let socket = cfg.socket_path.clone();
-    let (stop, wait) = tokio::sync::oneshot::channel();
-    let handle = {
-        let provider: Arc<dyn Provider> = Arc::clone(&provider) as Arc<dyn Provider>;
-        tokio::spawn(async move {
-            run(cfg, provider, async move {
-                let _ = wait.await;
-            })
-            .await
-            .expect("daemon");
-        })
-    };
-    for _ in 0..500 {
-        if socket.exists() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-
-    let stream = UnixStream::connect(&socket).await.expect("connect");
-    let mut client = Framed::new(stream, LinesCodec::new_with_max_length(1024 * 1024));
-    let hello = json!({"jsonrpc":"2.0","id":0,"method":"hello",
-                       "params":{"protocol":1,"client":"t","client_version":"0"}});
-    client.send(hello.to_string()).await.expect("hello");
-    let _ = client.next().await.expect("hello response").expect("frame");
-
-    let session = create(&mut client, &dir.path().display().to_string()).await;
+    let daemon = Daemon::with_provider(Arc::clone(&provider) as Arc<dyn Provider>, |_| {}).await;
+    let mut client = daemon.client().await;
+    let session = create(&mut client, &daemon.root().display().to_string()).await;
     call(
         &mut client,
         2,
@@ -747,18 +488,18 @@ async fn a_second_turn_sees_the_first_turns_context() {
         user_texts(&history(second))
     );
 
-    let _ = stop.send(());
-    let _ = handle.await;
+    daemon.stop().await;
 }
 
 #[tokio::test]
 async fn the_daemon_resolves_the_real_model_from_the_endpoint() {
-    let daemon = Harness::start_with_models(
+    let daemon = Daemon::scripted(
         Vec::new(),
         vec!["deepseek-v4-1-flash-1017-ablit".to_owned()],
+        "",
     )
     .await;
-    let mut client = daemon.connect().await;
+    let mut client = daemon.client().await;
     let cwd = daemon.root().display().to_string();
 
     let created = call(
@@ -801,8 +542,8 @@ async fn a_pinned_model_does_not_hide_the_endpoint_catalog() {
     ];
     let models: Vec<String> = served.iter().map(|id| (*id).to_owned()).collect();
     let pinned = "deepseek-v4-1-flash-1214-ablit";
-    let daemon = Harness::start_with_models_pinned(Vec::new(), models, pinned).await;
-    let mut client = daemon.connect().await;
+    let daemon = Daemon::scripted(Vec::new(), models, pinned).await;
+    let mut client = daemon.client().await;
     let cwd = daemon.root().display().to_string();
 
     let created = call(
@@ -847,8 +588,8 @@ async fn a_pinned_model_does_not_hide_the_endpoint_catalog() {
 
 #[tokio::test]
 async fn a_session_is_named_by_the_directory_it_works_in() {
-    let daemon = Harness::start(Vec::new()).await;
-    let mut client = daemon.connect().await;
+    let daemon = Daemon::scripted(Vec::new(), Vec::new(), "").await;
+    let mut client = daemon.client().await;
     let cwd = daemon.root().display().to_string();
     let created = call(&mut client, 1, "session.create", json!({"cwd": cwd})).await;
     let session = created["result"]["session_id"]
@@ -871,8 +612,8 @@ async fn a_session_is_named_by_the_directory_it_works_in() {
 
 #[tokio::test]
 async fn a_rename_is_pushed_to_subscribers() {
-    let daemon = Harness::start(Vec::new()).await;
-    let mut client = daemon.connect().await;
+    let daemon = Daemon::scripted(Vec::new(), Vec::new(), "").await;
+    let mut client = daemon.client().await;
     let cwd = daemon.root().display().to_string();
 
     let created = call(&mut client, 1, "session.create", json!({"cwd": cwd})).await;
@@ -923,8 +664,8 @@ async fn a_rename_is_pushed_to_subscribers() {
 
 #[tokio::test]
 async fn a_session_reports_and_moves_its_working_directory() {
-    let daemon = Harness::start(Vec::new()).await;
-    let mut client = daemon.connect().await;
+    let daemon = Daemon::scripted(Vec::new(), Vec::new(), "").await;
+    let mut client = daemon.client().await;
     let cwd = daemon.root().display().to_string();
     let session = create(&mut client, &cwd).await;
 
@@ -964,8 +705,8 @@ async fn a_session_reports_and_moves_its_working_directory() {
 
 #[tokio::test]
 async fn a_closed_session_can_be_brought_back() {
-    let daemon = Harness::start(Vec::new()).await;
-    let mut client = daemon.connect().await;
+    let daemon = Daemon::scripted(Vec::new(), Vec::new(), "").await;
+    let mut client = daemon.client().await;
     let cwd = daemon.root().display().to_string();
     let session = create(&mut client, &cwd).await;
 

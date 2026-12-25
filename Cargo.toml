@@ -44,6 +44,10 @@ htmd = "0.6"
 # ripgrep's walker: what a project's own ignore files exclude is not searched, so a
 # coding agent sees the files the developer sees rather than the build output.
 ignore = "0.4"
+# snapshot assertions: a rendered frame or a listing is compared with the golden beside the
+# test, so a change to what the operator sees shows up as a diff rather than passing silently.
+# filters strip the colours and paths a snapshot cannot carry from one machine to the next.
+insta = { version = "1", features = ["filters"] }
 # the language server protocol: framing, handshake, request typing and child supervision.
 # what stays ours is the server table, discovery and what a finding means.
 lspf = "1.0.3"

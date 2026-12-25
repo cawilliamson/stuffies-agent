@@ -1,0 +1,6 @@
+---
+source: crates/sa/src/commands.rs
+expression: shown
+---
+ID                                     STATE      EFFORT   AGE    TITLE
+7fd3a576                               active     high     0s     work

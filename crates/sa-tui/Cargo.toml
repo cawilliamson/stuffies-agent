@@ -35,4 +35,5 @@ tui-markdown.workspace = true
 workspace = true
 
 [dev-dependencies]
+insta.workspace = true
 tempfile = "3"

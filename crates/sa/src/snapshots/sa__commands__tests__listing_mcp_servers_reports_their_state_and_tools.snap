@@ -1,0 +1,7 @@
+---
+source: crates/sa/src/commands.rs
+expression: shown
+---
+filesystem           stdio  1 tools
+    mcp__filesystem__read_file
+broken               http   unavailable: connection refused

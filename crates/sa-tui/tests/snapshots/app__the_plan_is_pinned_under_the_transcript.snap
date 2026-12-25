@@ -1,0 +1,34 @@
+---
+source: crates/sa-tui/tests/app.rs
+expression: drawn
+---
+ 1 session- ✕  +
+╭──────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ ╭─ you ───────────────────────────────────────────────────────────────────────────────────────╮ ┃│
+│ │ go                                                                                          │ ┃│
+│ ╰─────────────────────────────────────────────────────────────────────────────────────────────╯ ┃│
+│                                                                                                 ┃│
+│ ╭─ m ─────────────────────────────────────────────────────────────────────────────────────────╮ ┃│
+│ │ a line of text a line of text a line of text a line of text a line of text a line of text   │ ┃│
+│ │ a line of text a line of text a line of text a line of text a line of text a line of text   │ ┃│
+│ │ a line of text a line of text a line of text a line of text a line of text a line of text   │ ┃│
+│ │ a line of text a line of text a line of text a line of text a line of text a line of text   │ ┃│
+│ │ a line of text a line of text a line of text a line of text a line of text a line of text   │ ┃│
+│ │ a line of text a line of text a line of text a line of text a line of text a line of text   │ ┃│
+│ │ a line of text a line of text a line of text a line of text a line of text a line of text   │ ┃│
+│ │ a line of text a line of text a line of text a line of text a line of text a line of text   │  │
+│ │ a line of text a line of text a line of text a line of text a line of text a line of text   │  │
+│ │ a line of text a line of text a line of text a line of text a line of text a line of text   │  │
+│ │ a line of text a line of text a line of text a line of text a line of text a line of text   │  │
+│ │ a line of text a line of text a line of text a line of text a line of text a line of text   │  │
+│ │ a line of text a line of text a line of text a line of text a line of text a line of text   │  │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
+╭ 1/3 plan ────────────────────────────────────────────────────────────────────────────────────────╮
+│ [x] read the file                                                                                │
+│ [~] fix the bug                                                                                  │
+│ [ ] run the tests                                                                                │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
+╭──────────────────────────────────────────────────────────────────────────────────────────────────╮
+│                                                                                                  │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
+    m   900.0 t/s ▁▂▃▄▅▆▇  0 tokens   ↑↓ history · ctrl+t new · ctrl+w close · ctrl+1..9 jump

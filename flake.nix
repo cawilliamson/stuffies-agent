@@ -60,6 +60,7 @@
               pkgs.ast-grep
               pkgs.cargo
               pkgs.cargo-deny
+              pkgs.cargo-insta
               pkgs.cargo-machete
               pkgs.cargo-mutants
               pkgs.cargo-outdated

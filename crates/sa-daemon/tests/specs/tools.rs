@@ -494,7 +494,7 @@ pub(crate) fn it_fails_as_an_argument(world: &mut Spec) {
 pub(crate) async fn a_page_exceeds_the_cap(world: &mut Spec) {
     // a local page of five mebibytes, so the cut is the thing under test rather than a site.
     let url = crate::world::serve(vec![b'x'; 5 * 1024 * 1024]).await;
-    world.call_tool("web_fetch", json!({"url": url})).await;
+    world.call_web_fetch(&url, true).await;
 }
 
 pub(crate) fn the_body_is_truncated(world: &mut Spec) {
@@ -507,16 +507,11 @@ pub(crate) fn the_body_is_truncated(world: &mut Spec) {
     );
 }
 
-#[allow(clippy::disallowed_methods)]
 pub(crate) async fn a_search_finds_nothing(world: &mut Spec) {
     // the endpoint is a local page with no hits in it, so the empty answer is the daemon's
     // rather than a site's.
     let url = crate::world::serve(b"<html><body><p>nothing here</p></body></html>".to_vec()).await;
-    std::env::set_var("SA_SEARCH_ENDPOINT", url);
-    world.ensure_dir();
-    world
-        .call_tool("web_search", json!({"query": "nothing at all"}))
-        .await;
+    world.call_web_search(&url, "nothing at all").await;
 }
 
 pub(crate) fn the_empty_search_says_so(world: &mut Spec) {

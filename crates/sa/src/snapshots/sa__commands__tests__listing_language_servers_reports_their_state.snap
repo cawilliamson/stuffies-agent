@@ -1,0 +1,9 @@
+---
+source: crates/sa/src/commands.rs
+expression: shown
+---
+pyright                      running
+zls                          missing
+
+the table is /etc/sa/lsp.json; an entry there is merged over the built-in servers.
+searched: /usr/bin

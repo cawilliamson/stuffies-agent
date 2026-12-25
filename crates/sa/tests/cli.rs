@@ -1,7 +1,7 @@
 //! end-to-end tests for the v1.0 cli client.
 #![allow(clippy::expect_used, clippy::panic)]
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read as _, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -485,6 +485,62 @@ fn first_run_needs_no_setup() {
     );
     let _ = child.kill();
     let _ = child.wait();
+}
+
+/// a missing token is an error at start: the daemon refuses to run rather than serving
+/// turns it cannot answer. the environment is the child process's own, so nothing here
+/// touches the environment the test runs in.
+///
+/// Requirement: Credentials belong to the daemon
+/// The daemon SHALL read the endpoint from `OPENAI_API_ENDPOINT` and the token from
+/// `OPENAI_API_TOKEN`, or from the file named by `SA_TOKEN_FILE`. That file MAY hold the token
+/// alone or an environment file with an `OPENAI_API_TOKEN` or `VLLM_API_KEY` line, quoted or bare.
+/// Clients SHALL never see a key.
+#[test]
+fn a_missing_token_is_an_error_at_start() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut child = Command::new(daemon_bin())
+        .env("SA_SOCKET", dir.path().join("daemon.sock"))
+        .env("XDG_RUNTIME_DIR", dir.path())
+        .env("XDG_CONFIG_HOME", dir.path().join("config"))
+        .env("SA_STATE_DIR", dir.path().join("state"))
+        .env("SA_TOKEN_FILE", dir.path().join("absent"))
+        .env_remove("OPENAI_API_TOKEN")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn daemon");
+
+    // a daemon that started anyway would run for ever, so the wait is bounded and the child
+    // is killed rather than left behind.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("try_wait") {
+            break Some(status);
+        }
+        if Instant::now() >= deadline {
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let Some(status) = status else {
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("the daemon started without a token and kept running");
+    };
+    assert!(!status.success(), "a missing token must fail the start");
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .expect("stderr")
+        .read_to_string(&mut stderr)
+        .expect("read stderr");
+    assert!(
+        stderr.contains("no model credentials"),
+        "the cause is not named: {stderr}"
+    );
 }
 
 /// a turn that never reached its own end is a failure, and the exit status is the only way
