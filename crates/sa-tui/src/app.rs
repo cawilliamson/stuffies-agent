@@ -659,11 +659,6 @@ pub struct Tab {
     pub follow: bool,
     /// the current generation rate, in tokens per second.
     pub tok_per_sec: f32,
-    /// the slowest rate measured in this tab. zero is "none seen yet", which no real rate
-    /// is.
-    pub rate_low: f32,
-    /// the fastest rate measured in this tab.
-    pub rate_high: f32,
     /// whether the rate should flash: it changed within the last moment.
     pub flash_highlight: bool,
     samples: std::collections::VecDeque<(std::time::Instant, f32)>,
@@ -728,8 +723,6 @@ impl Tab {
             max_scroll: 0,
             follow: true,
             tok_per_sec: 0.0,
-            rate_low: 0.0,
-            rate_high: 0.0,
             flash_highlight: false,
             samples: std::collections::VecDeque::new(),
             stream_tokens: 0.0,
@@ -1225,23 +1218,8 @@ impl Tab {
         let average = tokens / elapsed.as_secs_f32().max(MIN_SPAN.as_secs_f32());
         self.flash = Some((average, now));
         self.tok_per_sec = average;
-        self.note_rate(average);
         self.flash_highlight = true;
         self.touch();
-    }
-
-    /// widens the range the status bar's gauge spans, so the needle has something to sit
-    /// between.
-    fn note_rate(&mut self, rate: f32) {
-        if rate <= 0.0 {
-            return;
-        }
-        self.rate_low = if self.rate_low <= 0.0 {
-            rate
-        } else {
-            self.rate_low.min(rate)
-        };
-        self.rate_high = self.rate_high.max(rate);
     }
 
     /// advances the animations to now.
@@ -1327,7 +1305,6 @@ impl Tab {
                     .min(RATE_WINDOW.as_secs_f32());
                 let rate = (last_tokens - first_tokens) / span;
                 self.tok_per_sec = rate;
-                self.note_rate(rate);
             }
         }
 

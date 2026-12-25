@@ -1514,35 +1514,6 @@ fn the_meter_draws_the_used_share_in_green_and_the_rest_in_grey() {
 }
 
 #[test]
-fn the_rate_gauge_marks_where_this_message_sits_in_its_range() {
-    use ratatui::style::Color;
-    let mut app = App::new("session-abcdef", "m");
-    app.tab_mut().rate_low = 10.0;
-    app.tab_mut().rate_high = 90.0;
-    app.tab_mut().tok_per_sec = 50.0;
-
-    let backend = TestBackend::new(160, 24);
-    let mut terminal = Terminal::new(backend).expect("terminal");
-    sa_tui::draw(&mut terminal, &mut app).expect("draw");
-    let ramp: Vec<_> = terminal
-        .backend()
-        .buffer()
-        .content()
-        .iter()
-        .filter(|c| {
-            c.symbol().chars().count() == 1
-                && ('\u{2581}'..='\u{2587}').contains(&c.symbol().chars().next().unwrap_or('\0'))
-        })
-        .collect();
-    assert_eq!(ramp.len(), 7, "a speedo of seven cells");
-    let lit = ramp
-        .iter()
-        .filter(|c| c.fg == Color::Rgb(0xff, 0xd8, 0xd8))
-        .count();
-    assert_eq!(lit, 4, "half the range, rounded up, is lit: {lit}");
-}
-
-#[test]
 fn the_status_bar_shows_context_pressure() {
     let mut app = App::new("session-abcdef", "m");
     app.tab_mut().status.context_tokens = 64_000;

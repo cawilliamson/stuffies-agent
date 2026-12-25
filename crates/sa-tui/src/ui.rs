@@ -660,10 +660,7 @@ fn context_meter(used: u64, limit: u64) -> Vec<Span<'static>> {
     } else {
         app::OK
     };
-    let mut filled = "\u{2588}".repeat(full);
-    if partial {
-        filled.push(EIGHTHS[rem - 1]);
-    }
+    let empty = CELLS - full - usize::from(partial);
     // one space between the bar and the figure, no padding. below one percent the share is
     // shown to a tenth, because a real conversation on a million-token window sits at a
     // whole zero for a long time and a figure that never moves reads as broken.
@@ -672,53 +669,44 @@ fn context_meter(used: u64, limit: u64) -> Vec<Span<'static>> {
     } else {
         format!("{:.1}%", used as f64 * 100.0 / limit as f64)
     };
-    vec![
-        Span::styled(format!(" {filled}"), Style::default().fg(ink).bg(TRACK)),
-        Span::styled(
-            "\u{2588}".repeat(CELLS - full - usize::from(partial)),
-            Style::default().fg(app::FAINT).bg(TRACK),
-        ),
-        Span::styled(format!(" {share} "), Style::default().fg(ink).bg(TRACK)),
-    ]
+    let mut spans = vec![Span::styled(" ", Style::default().bg(TRACK))];
+    if full > 0 {
+        spans.push(Span::styled(
+            "\u{2588}".repeat(full),
+            Style::default().fg(ink).bg(TRACK),
+        ));
+    }
+    if partial {
+        // the shade glyph covers only the left slice of its cell, so the rest of that cell
+        // is background: it has to be the unfilled colour, or the bar shows a dark notch at
+        // the join.
+        spans.push(Span::styled(
+            EIGHTHS[rem - 1].to_string(),
+            Style::default().fg(ink).bg(app::FAINT),
+        ));
+    }
+    spans.push(Span::styled(
+        "\u{2588}".repeat(empty),
+        Style::default().fg(app::FAINT).bg(TRACK),
+    ));
+    spans.push(Span::styled(
+        format!(" {share} "),
+        Style::default().fg(ink).bg(TRACK),
+    ));
+    spans
 }
 
-/// the cells the rate gauge spans: a rising ramp, one step per cell.
-const RAMP: [char; 7] = [
-    '\u{2581}', '\u{2582}', '\u{2583}', '\u{2584}', '\u{2585}', '\u{2586}', '\u{2587}',
-];
-
-/// the rate segment: the figure in cells per second, then a speedo showing where it sits
-/// between the slowest and fastest this tab has measured. a needle over a scale reads at a
-/// glance whether the model is having a good turn or a bad one, which a bare figure does
-/// not until there is something to compare it against.
+/// the rate segment: the figure in tokens per second, lit while a message is streaming.
 fn rate_segment(tab: &app::Tab, flash: bool, bg: Color) -> Vec<Span<'static>> {
-    let (lit, dark) = if flash {
-        (Color::Rgb(0xff, 0xff, 0xff), Color::Rgb(0xd8, 0x78, 0x78))
+    let lit = if flash {
+        Color::Rgb(0xff, 0xff, 0xff)
     } else {
-        (Color::Rgb(0xff, 0xd8, 0xd8), Color::Rgb(0x8f, 0x50, 0x50))
+        Color::Rgb(0xff, 0xd8, 0xd8)
     };
-    let ink = Style::default().fg(lit).bg(bg);
-    let cells = RAMP.len();
-    let spread = tab.rate_high - tab.rate_low;
-    // a rate that is the only one measured is both the slowest and the fastest there is.
-    let at = if tab.tok_per_sec <= 0.0 || tab.rate_high <= 0.0 {
-        0
-    } else if spread <= 0.0 {
-        cells
-    } else {
-        let share = (tab.tok_per_sec - tab.rate_low) / spread;
-        ((share * cells as f32).ceil() as usize).clamp(1, cells)
-    };
-    let ramp: String = RAMP.iter().collect();
-    vec![
-        Span::styled(format!(" \u{f0e4} {:.1} t/s ", tab.tok_per_sec), ink),
-        Span::styled(ramp.chars().take(at).collect::<String>(), ink),
-        Span::styled(
-            ramp.chars().skip(at).collect::<String>(),
-            Style::default().fg(dark).bg(bg),
-        ),
-        Span::styled(" ", Style::default().bg(bg)),
-    ]
+    vec![Span::styled(
+        format!(" \u{f0e4} {:.1} t/s ", tab.tok_per_sec),
+        Style::default().fg(lit).bg(bg),
+    )]
 }
 
 /// a path as the status bar shows it: home-relative, and cut from the left so the leaf
@@ -775,8 +763,7 @@ pub fn status_bar(app: &App, width: u16) -> Line<'static> {
             Color::Rgb(0x2f, 0x45, 0x66),
         ));
     }
-    // the rate, with a gauge beside it: a bare figure says how fast, the ramp says whether
-    // that is fast for this session.
+    // the rate
     let hot = if tab.flash_highlight {
         Color::Rgb(0xc0, 0x30, 0x30)
     } else {
@@ -1224,4 +1211,27 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) -> Option<(u16, u16)> {
         screen.status,
     );
     cursor
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_partial_cell_sits_on_the_unfilled_colour() {
+        // 283 of 800 is 28 units of 80: three whole cells and half of the fourth, so the
+        // bar ends in a shade glyph. the part of that cell the glyph does not cover must be
+        // the unfilled colour, or the bar reads as broken at the join.
+        let spans = context_meter(283, 800);
+        let partial = spans
+            .iter()
+            .find(|s| s.content.contains('\u{258c}'))
+            .expect("a partial cell");
+        assert_eq!(
+            partial.style.bg,
+            Some(app::FAINT),
+            "the rest of a partial cell is unfilled bar"
+        );
+    }
 }
