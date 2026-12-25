@@ -44,6 +44,20 @@
             cmakeFlags = (o.cmakeFlags or [ ]) ++ [ "-DBUILD_SHARED_LIBS=OFF" ];
           });
 
+          # cargo-llvm-cov looks for llvm-cov/llvm-profdata in rustup's
+          # llvm-tools-preview component, which nixpkgs' rustc does not carry --
+          # every run bails with "failed to find llvm-tools-preview". point both
+          # at rustc's own llvm, which is what the profraw format has to agree
+          # with. remove once nixpkgs wraps the binary (NixOS/nixpkgs#197478).
+          cargo-llvm-cov = pkgs.cargo-llvm-cov.overrideAttrs (o: {
+            nativeBuildInputs = (o.nativeBuildInputs or [ ]) ++ [ pkgs.makeWrapper ];
+            postFixup = (o.postFixup or "") + ''
+              wrapProgram $out/bin/cargo-llvm-cov \
+                --set LLVM_COV ${pkgs.rustc.llvm}/bin/llvm-cov \
+                --set LLVM_PROFDATA ${pkgs.rustc.llvm}/bin/llvm-profdata
+            '';
+          });
+
           # the C dependencies the crates would otherwise compile from their
           # vendored copies. their dev outputs carry the .pc files the build
           # scripts probe for.
@@ -61,11 +75,13 @@
               pkgs.cargo
               pkgs.cargo-deny
               pkgs.cargo-insta
+              cargo-llvm-cov
               pkgs.cargo-machete
               pkgs.cargo-mutants
               pkgs.cargo-outdated
               pkgs.clang
               pkgs.clippy
+              pkgs.cmake
               pkgs.llvmPackages.libclang
               pkgs.marksman
               pkgs.pkg-config
