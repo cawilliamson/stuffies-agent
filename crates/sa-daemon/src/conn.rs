@@ -10,6 +10,7 @@ use sa_core::manager::Manager;
 use sa_proto::error::{code, RpcError};
 use sa_proto::rpc::{Request, Response};
 use sa_proto::MAX_LINE_LEN;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_util::codec::{Framed, LinesCodec};
 
 /// deadline for the mandatory first frame.
@@ -45,8 +46,14 @@ fn encode(response: &Response) -> io::Result<String> {
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
 }
 
+/// the transport a connection is carried on: any byte stream, so a unix socket, a tcp
+/// connection and an in-process socketpair are served by the same loop.
+pub trait Transport: AsyncRead + AsyncWrite + Unpin + Send {}
+
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> Transport for T {}
+
 /// writes one error frame and closes. used when a connection is refused before dispatch.
-pub async fn reject(stream: tokio::net::UnixStream, error: RpcError) -> Result<(), ConnError> {
+pub async fn reject<S: Transport>(stream: S, error: RpcError) -> Result<(), ConnError> {
     let mut framed = Framed::new(stream, codec());
     let response = encode(&Response::err(None, error))?;
     framed
@@ -56,8 +63,8 @@ pub async fn reject(stream: tokio::net::UnixStream, error: RpcError) -> Result<(
 }
 
 /// serves one client until it disconnects or a protocol error closes the connection.
-pub async fn serve(
-    stream: tokio::net::UnixStream,
+pub async fn serve<S: Transport>(
+    stream: S,
     dispatcher: Arc<Dispatcher>,
     manager: Arc<Manager>,
 ) -> Result<(), ConnError> {
@@ -70,8 +77,8 @@ pub async fn serve(
     result
 }
 
-async fn serve_inner(
-    stream: tokio::net::UnixStream,
+async fn serve_inner<S: Transport>(
+    stream: S,
     dispatcher: Arc<Dispatcher>,
     conn_id: u64,
     notifications: &mut tokio::sync::mpsc::Receiver<serde_json::Value>,

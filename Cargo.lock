@@ -4614,6 +4614,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "sa-transport"
+version = "0.1.0"
+dependencies = [
+ "rustls",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-rustls",
+]
+
+[[package]]
 name = "sa-tui"
 version = "0.1.0"
 dependencies = [

@@ -12,6 +12,7 @@ use sa_proto::rpc::{
 };
 use sa_proto::MAX_LINE_LEN;
 use serde_json::Value;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::UnixStream;
 use tokio_util::codec::{Framed, LinesCodec};
 
@@ -52,9 +53,12 @@ pub async fn connect_raw(path: &Path) -> Result<UnixStream, ClientError> {
     Ok(UnixStream::connect(path).await?)
 }
 
-/// a connection to the daemon: one framed socket, a request counter and a timeout.
-pub struct Client {
-    framed: Framed<UnixStream, LinesCodec>,
+/// a connection to the daemon: one framed stream, a request counter and a timeout.
+///
+/// the stream is a parameter so a unix socket, a tcp connection and an in-process socketpair
+/// are all driven by this one client.
+pub struct Client<S = UnixStream> {
+    framed: Framed<S, LinesCodec>,
     next_id: i64,
     /// notifications that arrived while a call was waiting for its answer.
     queued: std::collections::VecDeque<serde_json::Value>,
@@ -67,16 +71,18 @@ pub struct Client {
     timeout: std::time::Duration,
 }
 
-impl Client {
+impl Client<UnixStream> {
     /// connects to the daemon socket.
     pub async fn connect(path: &Path) -> Result<Self, ClientError> {
         Ok(Self::from_stream(connect_raw(path).await?))
     }
+}
 
+impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
     /// a client over an already-connected stream. used by the standalone backend, which
     /// stands itself on the other end of a socketpair, and by tests.
     #[must_use]
-    pub fn from_stream(stream: UnixStream) -> Self {
+    pub fn from_stream(stream: S) -> Self {
         Self {
             framed: Framed::new(stream, LinesCodec::new_with_max_length(MAX_LINE_LEN)),
             next_id: 0,
