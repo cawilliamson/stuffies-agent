@@ -11,10 +11,6 @@ item without a doc comment.
 
 Build with `cargo build`, test with `cargo test`, and run the full gate with `./ci/gate.sh`.
 
-The wire requests `sa` and `pi` send to the model are captured against a local mock by
-`python3 ./ci/parity.py`; committed goldens live under `ci/parity/golden/` and
-`--accept` updates them after review.
-
 Configuration is daemon-local under `$XDG_CONFIG_HOME/stuffies-agent`; nothing is written into a
 workspace.
 

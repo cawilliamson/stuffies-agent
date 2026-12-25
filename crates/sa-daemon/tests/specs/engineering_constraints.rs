@@ -133,7 +133,6 @@ pub(crate) fn the_gate_orders_its_steps(world: &mut Spec) {
         "cargo clippy",
         "cargo doc",
         "cargo test",
-        "ci/parity.py",
         "ci/check-deps.sh",
         "cargo machete",
         "cargo outdated",

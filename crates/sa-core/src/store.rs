@@ -381,6 +381,20 @@ impl Store {
         to_seq: Option<u64>,
         limit: usize,
     ) -> Result<(Vec<Event>, bool), StoreError> {
+        self.events_window(session_id, from_seq, to_seq, limit, Some(PAGE_BYTE_BUDGET))
+    }
+
+    /// one ordered read of the log. `budget` caps the serialised bytes of a page that has to
+    /// fit one frame; a reader that never puts the events on the wire passes `None`, so a
+    /// long session is not cut off at its oldest events.
+    fn events_window(
+        &self,
+        session_id: &str,
+        from_seq: u64,
+        to_seq: Option<u64>,
+        limit: usize,
+        budget: Option<usize>,
+    ) -> Result<(Vec<Event>, bool), StoreError> {
         let conn = self.conn()?;
         let mut stmt = conn.prepare(
             "SELECT session_id, seq, kind, payload, created_at
@@ -427,7 +441,9 @@ impl Store {
             let size = serde_json::to_string(&event)?.len() + 1;
             // one event is always returned, however large: without it the reader would be
             // handed an empty page with `more` set and never move off the same seq.
-            if events.len() >= limit || (!events.is_empty() && bytes + size > PAGE_BYTE_BUDGET) {
+            let over_budget =
+                budget.is_some_and(|budget| !events.is_empty() && bytes + size > budget);
+            if events.len() >= limit || over_budget {
                 more = true;
                 break;
             }
@@ -458,7 +474,9 @@ impl Store {
         let last = self.last_seq(session_id)?;
         let span = u64::try_from(limit).unwrap_or(u64::MAX);
         let from = last.saturating_sub(span);
-        self.events_between(session_id, from, None, limit)
+        // no frame budget here: this is a reader's view of the conversation, not a page
+        // sent to a client, so it must end on the newest event whatever the log's size.
+        self.events_window(session_id, from, None, limit, None)
             .map(|(events, _)| events)
     }
 

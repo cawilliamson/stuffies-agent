@@ -362,6 +362,102 @@ fn the_history_window_is_the_newest_events() {
     );
 }
 
+/// the tail is selected by count, not by what fits one wire frame: a session whose newest
+/// events run past the frame budget still ends on its newest events, not its oldest.
+#[test]
+fn the_history_window_ignores_the_wire_page_budget() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let manager = manager(dir.path(), vec![model("big", Some(1_000_000), &[])]);
+    let session = manager
+        .create_session(dir.path().to_str().expect("utf8"), None, "test")
+        .expect("create")
+        .session_id;
+    for n in 0..8 {
+        manager
+            .append(
+                &session,
+                sa_proto::session::kinds::LLM_COMPLETED,
+                &json!({"purpose": "turn", "text": format!("{n} {}", "x".repeat(200_000))}),
+            )
+            .expect("append");
+    }
+
+    let tail = manager.store().events_tail(&session, 8).expect("tail");
+    assert_eq!(
+        tail.len(),
+        8,
+        "the tail is cut by count, not by the wire frame budget"
+    );
+    assert_eq!(
+        tail.last().expect("an event").seq,
+        manager.store().last_seq(&session).expect("last seq"),
+        "the window ends on the newest event"
+    );
+}
+
+/// the model answers the prompt it was just given: a long session whose history runs past
+/// the wire frame budget still carries its recent turns, not only its first ones.
+#[tokio::test]
+async fn the_model_sees_the_recent_turns_of_a_long_session() {
+    use sa_core::manager::NewTurn;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (manager, scripted) = manager_scripted(
+        dir.path(),
+        Vec::new(),
+        vec![vec![
+            text("recent answer".to_owned()),
+            done("stop".to_owned(), 10, 2, 0),
+        ]],
+    );
+    let session = manager
+        .create_session(dir.path().to_str().expect("utf8"), None, "test")
+        .expect("create")
+        .session_id;
+    // each turn contributes an event over the frame budget once expanded.
+    for n in 0..8 {
+        append_turn(&manager, &session, n, 200_000);
+    }
+
+    manager
+        .start_turn(&NewTurn::new(&session, "the newest question"))
+        .expect("turn");
+    for _ in 0..200 {
+        if manager.turn_status(&session).state == "idle" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    let seen = scripted.seen_requests();
+    assert_eq!(seen.len(), 1, "one model call");
+    let texts: Vec<String> = seen[0]
+        .chat_history
+        .iter()
+        .flat_map(|message| match &**message {
+            sa_core::rig_core::completion::Message::User { content } => content
+                .iter()
+                .filter_map(|part| match part {
+                    sa_core::rig_core::completion::message::UserContent::Text(text) => {
+                        Some(text.text.clone())
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+            _ => Vec::new(),
+        })
+        .collect();
+    assert!(
+        texts.iter().any(|text| text == "step 7"),
+        "the last prior turn is in the model's history: {texts:?}"
+    );
+    assert_eq!(
+        texts.last().map(String::as_str),
+        Some("the newest question"),
+        "and the new prompt is the last message: {texts:?}"
+    );
+}
+
 /// a manager whose provider replays a script, for the calls that summarise.
 fn manager_scripted(
     dir: &std::path::Path,

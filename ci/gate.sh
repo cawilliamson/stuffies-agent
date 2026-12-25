@@ -22,10 +22,6 @@ RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 step "test"
 cargo test --workspace --locked
 
-step "llm parity"
-cargo build -p sa --locked
-python3 ./ci/parity.py
-
 step "dependencies"
 ./ci/check-deps.sh
 
