@@ -71,11 +71,11 @@ pub(crate) fn the_limit_is_absent(world: &mut Spec) {
     );
 }
 
-pub(crate) fn a_candidate_matches_the_sentinel(world: &mut Spec) {
+pub(crate) fn a_model_advertises_its_levels(world: &mut Spec) {
     world.models = vec![model_with("deepseek", Some(1_000), &["none", "high"])];
 }
 
-pub(crate) fn the_sentinel_is_excluded(world: &mut Spec) {
+pub(crate) fn the_levels_are_reported_as_advertised(world: &mut Spec) {
     let levels = world.ensure_manager().effort_levels("deepseek");
     assert_eq!(levels, vec!["none".to_owned(), "high".to_owned()]);
 }
@@ -83,14 +83,11 @@ pub(crate) fn the_sentinel_is_excluded(world: &mut Spec) {
 pub(crate) fn no_effort_levels(world: &mut Spec) {
     world.models = vec![model_with("silent", None, &[])];
     let manager = world.ensure_manager();
-    world.rendered = Some(format!(
-        "{:?}",
-        manager.reasoning_effort("silent", Some("high"))
-    ));
+    world.rendered = Some(manager.reasoning_effort("silent", Some("high")));
 }
 
-pub(crate) fn nothing_is_sent(world: &mut Spec) {
-    assert_eq!(world.rendered.as_deref(), Some("None"));
+pub(crate) fn the_choice_is_still_sent(world: &mut Spec) {
+    assert_eq!(world.rendered.as_deref(), Some("high"));
 }
 
 pub(crate) fn select_an_unknown_model(world: &mut Spec) {
@@ -320,30 +317,31 @@ async fn an_unadvertised_window_is_absent() {
     crate::model_provider::the_limit_is_absent(&mut world);
 }
 
-/// An ignored value is not reported as supported
+/// An advertised level is reported as given
 ///
 /// Requirement: Effort values are probed, not assumed
 /// The daemon SHALL learn a model's reasoning effort values by probing, comparing each candidate
-/// against a sentinel value no server knows, and caching the result per endpoint and model. It
-/// SHALL never impose a value the endpoint did not accept.
+/// against a request that names no effort at all, and caching the result per endpoint and model.
+/// It SHALL keep the levels the endpoint itself advertises.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_ignored_value_is_not_reported_as_supported() {
+async fn an_advertised_level_is_reported_as_given() {
     let mut world = crate::world::Spec::default();
-    crate::model_provider::a_candidate_matches_the_sentinel(&mut world);
-    crate::model_provider::the_sentinel_is_excluded(&mut world);
+    crate::model_provider::a_model_advertises_its_levels(&mut world);
+    crate::model_provider::the_levels_are_reported_as_advertised(&mut world);
 }
 
-/// No advertised levels means none is sent
+/// No advertised levels still sends the choice
 ///
 /// Requirement: Effort values are probed, not assumed
 /// The daemon SHALL learn a model's reasoning effort values by probing, comparing each candidate
-/// against a sentinel value no server knows, and caching the result per endpoint and model. It
-/// SHALL never impose a value the endpoint did not accept.
+/// against a request that names no effort at all, and caching the result per endpoint and model.
+/// A request SHALL always name an effort: a model the endpoint said nothing about keeps the
+/// choice it was given rather than having none sent.
 #[tokio::test(flavor = "multi_thread")]
-async fn no_advertised_levels_means_none_is_sent() {
+async fn no_advertised_levels_still_sends_the_choice() {
     let mut world = crate::world::Spec::default();
     crate::model_provider::no_effort_levels(&mut world);
-    crate::model_provider::nothing_is_sent(&mut world);
+    crate::model_provider::the_choice_is_still_sent(&mut world);
 }
 
 /// A typo is refused rather than stored

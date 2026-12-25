@@ -7,6 +7,7 @@ use std::future::Future;
 use std::pin::Pin;
 
 use rig_core::completion::message::Message;
+use rig_core::completion::options::{Effort, Reasoning};
 use rig_core::completion::{AssistantContent, CompletionRequest};
 use serde::Serialize;
 use serde_json::Value;
@@ -187,16 +188,23 @@ pub struct ModelInfo {
     pub default_effort: Option<String>,
 }
 
-/// the effort values worth trying when an endpoint advertises none.
+/// the effort values worth trying when an endpoint advertises none, least to most.
 ///
 /// they are candidates, not a list: only the ones a probe shows the server distinguishing
-/// are kept. ordered so a behaviour is named by its canonical value rather than an alias,
-/// so a server that treats `minimal` as `low` reports the level as `low`.
-pub const EFFORT_CANDIDATES: [&str; 8] = [
-    "none", "low", "high", "max", "minimal", "medium", "xhigh", "ultra",
-];
-/// a value no server knows, used to see what "ignored" looks like.
-const EFFORT_SENTINEL: &str = "sa-probe-unknown-effort";
+/// are kept. the words are rig's own [`Effort`] ladder, so a probed level is one rig can
+/// put on the wire rather than a value this client would have to hand-roll.
+pub const EFFORT_CANDIDATES: [&str; 7] =
+    ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+/// rig's typed reasoning for a ladder word. `none` is reasoning off rather than a level;
+/// a word rig cannot name is `None`, and a probe skips it rather than inventing a field.
+fn rig_effort(level: &str) -> Option<Reasoning> {
+    if level == "none" {
+        return Some(Reasoning::Off);
+    }
+    let effort: Effort = serde_json::from_value(Value::String(level.to_owned())).ok()?;
+    Some(Reasoning::Effort(effort))
+}
 
 /// how long a discovery request may take. it is a sentence-long call, not a turn.
 const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
@@ -302,18 +310,20 @@ impl OpenAiProvider {
     }
 
     /// asks the endpoint which effort values it honours, by sending the same probe with
-    /// each candidate and with a value no server knows. a value that behaves like the
-    /// unknown one is being ignored; one that behaves differently is real. this is the only
-    /// way to learn them from a server that publishes no list.
+    /// each candidate and once with no effort at all. the probe with no effort is the
+    /// server's own default, which is what a value that changes nothing behaves like, and
+    /// it is the only control every server answers: a made-up value is refused outright by
+    /// a strict one, which would leave the whole list unknown. this is the only way to
+    /// learn the levels from a server that publishes none.
     pub async fn discover_efforts(&self, model: &str) -> DiscoveredEfforts {
         use futures_util::future::join_all;
 
-        // every probe goes at once: one at a time costs nine round-trips before the
+        // every probe goes at once: one at a time costs eight round-trips before the
         // operator can see the levels, and each is a sentence-long request.
-        let control = self.probe_one(model, EFFORT_SENTINEL);
+        let control = self.probe_one(model, None);
         let candidates = EFFORT_CANDIDATES
             .iter()
-            .map(|candidate| self.probe_one(model, candidate));
+            .map(|candidate| self.probe_one(model, Some(candidate)));
         let mut answered = join_all(std::iter::once(control).chain(candidates)).await;
 
         let Some(control) = answered.remove(0) else {
@@ -332,14 +342,17 @@ impl OpenAiProvider {
 
     /// one probe: how much reasoning and answer text the model emits for this effort value,
     /// if it answers. reasoning length is the measure of effort; answer length breaks ties
-    /// between levels that think the same amount.
-    async fn probe_one(&self, model: &str, effort: &str) -> Option<Profile> {
-        let request = CompletionRequest::new(Message::user(
+    /// between levels that think the same amount. `None` sends no effort field, which is
+    /// the server's own default and the control the candidates are measured against.
+    async fn probe_one(&self, model: &str, effort: Option<&str>) -> Option<Profile> {
+        let mut request = CompletionRequest::new(Message::user(
             "Think it through, then answer: what is 17*23?",
         ))
         .max_tokens(96)
-        .temperature(0.0)
-        .additional_params(serde_json::json!({ "reasoning_effort": effort }));
+        .temperature(0.0);
+        if let Some(effort) = effort {
+            request = request.reasoning(rig_effort(effort)?);
+        }
         let response = self.client.chat(model).call(request).await.ok()?;
         let mut reasoning = 0;
         let mut content = 0;

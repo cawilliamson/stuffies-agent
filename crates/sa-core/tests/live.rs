@@ -119,3 +119,19 @@ async fn the_catalog_is_read_from_the_endpoint() {
         "the context window must be discovered, not assumed"
     );
 }
+
+#[tokio::test]
+#[ignore = "needs OPENAI_API_TOKEN; run with --ignored"]
+async fn the_effort_levels_are_probed_against_the_servers_own_default() {
+    let provider = OpenAiProvider::from_env().expect("credentials");
+    let model_id = std::env::var("SA_MODEL").unwrap_or_default();
+    let found = provider.discover_efforts(&model_id).await;
+    eprintln!(
+        "efforts for {model_id}: levels {:?}, default {:?}",
+        found.levels, found.default
+    );
+    assert!(
+        !found.levels.is_empty(),
+        "a server that publishes no list still has its levels probed"
+    );
+}

@@ -64,6 +64,28 @@ pub const VIEW_EVENTS: usize = 100_000;
 /// log without holding all of it in memory at once.
 pub const USAGE_PAGE: usize = 5_000;
 
+/// the effort a turn is sent with when nothing better is known: the level this model is
+/// known to think properly at, and never a request with no effort at all.
+pub const DEFAULT_EFFORT: &str = "high";
+
+/// the offered level closest to `wanted` on the ladder, the lower one on a tie so an
+/// unknown level never silently costs more than was asked for.
+fn nearest_level(levels: &[String], wanted: &str) -> String {
+    let rank = |level: &str| {
+        crate::llm::EFFORT_CANDIDATES
+            .iter()
+            .position(|candidate| *candidate == level)
+    };
+    let Some(target) = rank(wanted) else {
+        return levels.first().cloned().unwrap_or_else(|| wanted.to_owned());
+    };
+    levels
+        .iter()
+        .min_by_key(|level| rank(level).map_or(usize::MAX, |at| at.abs_diff(target)))
+        .cloned()
+        .unwrap_or_else(|| wanted.to_owned())
+}
+
 /// why a manager operation failed.
 #[derive(Debug, thiserror::Error)]
 pub enum ManagerError {
@@ -250,7 +272,7 @@ struct TurnRun {
     images: Vec<sa_proto::session::ImageAttachment>,
     row: SessionRow,
     model: String,
-    effort: Option<String>,
+    effort: String,
     cancel: Arc<AtomicBool>,
     detach: bool,
     continue_final: bool,
@@ -392,9 +414,11 @@ impl Manager {
                 let model = self.default_model();
                 (!model.is_empty()).then_some(model)
             },
-            // the level the server defaults to, when the probe found it; an operator
-            // override otherwise. never a value this build invented.
-            effort: self.default_effort_for(&self.default_model()),
+            // the level the server defaults to when the probe found it, and high when it
+            // did not: a request that carries no effort at all leaves the model to guess
+            // how hard to think, which is neither predictable nor what the operator asked
+            // for.
+            effort: Some(self.default_effort_for(&self.default_model())),
             owner_host: self.config.host_fingerprint.clone(),
             owner_epoch: 0,
         })?;
@@ -479,12 +503,14 @@ impl Manager {
         self.config.lsp.status()
     }
 
-    /// the effort a session should start on: the level the server itself defaults to. none
-    /// when the endpoint did not say, which leaves the server's own behaviour alone.
+    /// the effort a session should start on: the level the server itself defaults to,
+    /// falling back to [`DEFAULT_EFFORT`] when the endpoint did not say. a turn always
+    /// names a level, so no request is left for the model to decide.
     #[must_use]
-    pub fn default_effort_for(&self, model: &str) -> Option<String> {
+    pub fn default_effort_for(&self, model: &str) -> String {
         self.served_model(|known| known.id == model)
             .and_then(|known| known.default_effort)
+            .unwrap_or_else(|| DEFAULT_EFFORT.to_owned())
     }
 
     /// the least effort this model offers, for the calls that only need a sentence: a title
@@ -503,24 +529,21 @@ impl Manager {
             .unwrap_or_default()
     }
 
-    /// the effort to put on a request: the session's own choice when the model accepts it,
-    /// otherwise the model's first advertised value. nothing at all when it advertises none.
+    /// the effort to put on a request, always: the session's own choice when the model
+    /// accepts it, otherwise the closest level the model does offer, and the choice as it
+    /// stands when the endpoint advertises nothing. a request never goes out without one.
     #[must_use]
-    pub fn reasoning_effort(&self, model: &str, chosen: Option<&str>) -> Option<String> {
-        // nothing chosen means the server's own default: imposing the first advertised
-        // level would silently pick whatever the endpoint happens to list first.
-        let chosen = chosen?;
+    pub fn reasoning_effort(&self, model: &str, chosen: Option<&str>) -> String {
+        let wanted = chosen.unwrap_or(DEFAULT_EFFORT);
         let levels = self.effort_levels(model);
-        // nothing advertised means nothing is known about what the endpoint accepts, and
-        // sending a value would be claiming it does. the server's own default applies.
-        if levels.is_empty() {
-            return None;
+        // nothing advertised means nothing is known about what the endpoint takes, so the
+        // choice is sent as it stands rather than dropped.
+        if levels.is_empty() || levels.iter().any(|level| level == wanted) {
+            return wanted.to_owned();
         }
-        if levels.iter().any(|level| level == chosen) {
-            return Some(chosen.to_owned());
-        }
-        // a stored level the model no longer offers.
-        levels.first().cloned()
+        // a stored level the model no longer offers: the nearest it does, so a level the
+        // operator asked for is never quietly replaced by no thinking at all.
+        nearest_level(&levels, wanted)
     }
 
     /// changes a session's reasoning effort, recording it in the log.
@@ -582,7 +605,7 @@ impl Manager {
                     .model
                     .clone()
                     .unwrap_or_else(|| self.default_model());
-                session.effort = self.default_effort_for(&model);
+                session.effort = Some(self.default_effort_for(&model));
             }
         }
         Ok(sessions)
@@ -936,11 +959,9 @@ impl Manager {
                 // a replayed session reads the same as the live one.
                 "images": images,
                 "model": model,
+                "effort": effort,
                 "detach": detach,
             });
-            if let Some(effort) = &effort {
-                payload["effort"] = json!(effort);
-            }
             if let Some(client) = request.client {
                 payload["client"] = json!(client);
             }
@@ -1104,7 +1125,7 @@ impl Manager {
             images,
             max_tokens: self.config.max_tokens,
             // the value recorded with the turn, so the log and the request agree.
-            reasoning_effort: effort,
+            reasoning_effort: Some(effort),
             continue_final,
             spill_dir: Some(self.config.spill_dir.clone()),
         };

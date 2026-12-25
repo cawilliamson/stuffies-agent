@@ -118,36 +118,49 @@ fn the_effort_levels_are_the_ones_the_endpoint_lists() {
 }
 
 #[test]
-fn only_an_advertised_effort_is_ever_sent() {
+fn a_turn_always_carries_an_effort_the_model_takes() {
     let dir = tempfile::tempdir().expect("tempdir");
     let manager = manager(
         dir.path(),
-        vec![model("deepseek", Some(1_000_000), &["none", "high"])],
+        vec![model("deepseek", Some(1_000_000), &["none", "low", "high"])],
     );
 
     assert_eq!(
-        manager
-            .reasoning_effort("deepseek", Some("high"))
-            .as_deref(),
-        Some("high"),
+        manager.reasoning_effort("deepseek", Some("high")),
+        "high",
         "a choice the model accepts is kept"
     );
     assert_eq!(
-        manager
-            .reasoning_effort("deepseek", Some("medium"))
-            .as_deref(),
-        Some("none"),
-        "a level the model never listed falls back to its first"
+        manager.reasoning_effort("deepseek", Some("max")),
+        "high",
+        "a level the model never listed falls to the nearest it does, not to no thinking"
     );
     assert_eq!(
-        manager.reasoning_effort("silent", Some("high")).as_deref(),
-        None,
-        "a model that advertises nothing has nothing known to accept it"
+        manager.reasoning_effort("silent", Some("low")),
+        "low",
+        "a model that advertises nothing gets the choice as it stands"
     );
     assert_eq!(
         manager.reasoning_effort("silent", None),
-        None,
-        "with no choice, the server's own default applies"
+        sa_core::manager::DEFAULT_EFFORT,
+        "with no choice, the default effort is sent rather than nothing at all"
+    );
+}
+
+#[test]
+fn a_model_that_never_said_what_it_defaults_to_still_gets_the_default_effort() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let manager = manager(dir.path(), vec![model("m", None, &[])]);
+
+    assert_eq!(
+        manager.default_effort_for("m"),
+        sa_core::manager::DEFAULT_EFFORT,
+        "a silent endpoint falls back to the known-good level"
+    );
+    assert_eq!(
+        manager.default_effort_for("unlisted"),
+        sa_core::manager::DEFAULT_EFFORT,
+        "a model the endpoint never listed falls back the same way"
     );
 }
 
