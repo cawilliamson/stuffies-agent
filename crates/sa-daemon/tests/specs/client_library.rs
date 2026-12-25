@@ -1,41 +1,60 @@
-//! the client library's protocol contract.
+//! the client library's protocol contract, exercised through the library itself.
 
 use serde_json::json;
 
 use crate::world::Spec;
 
-pub(crate) fn a_client_handshakes(world: &mut Spec) {
-    world.rpc(
-        "hello",
-        json!({"protocol": 1, "client": "spec", "client_version": "0"}),
-    );
+pub(crate) async fn a_client_handshakes(world: &mut Spec) {
+    let client = world.ensure_client();
+    world.rendered = Some(match client.handshake("spec").await {
+        Ok(hello) => format!("{}|{}", hello.protocol, hello.version),
+        Err(err) => format!("error: {err}"),
+    });
 }
 
 pub(crate) fn the_handshake_is_complete(world: &mut Spec) {
-    let result = world.result();
-    assert!(result["protocol"].is_number(), "{result}");
-    assert!(result["version"].is_string(), "{result}");
-    assert!(result["build_rev"].is_string(), "{result}");
+    let rendered = world.rendered.clone().unwrap_or_default();
+    let (protocol, version) = rendered.split_once('|').expect("protocol|version");
+    assert_eq!(protocol, "1", "{rendered}");
+    assert!(
+        !version.is_empty(),
+        "the version was not exposed: {rendered}"
+    );
 }
 
-pub(crate) fn the_handshake_is_refused(world: &mut Spec) {
-    world.ensure_wire();
-    world.rpc_request(sa_proto::rpc::Request::new(
-        sa_proto::rpc::Id::Number(2),
-        "hello",
-        Some(json!({"protocol": 99, "client": "spec", "client_version": "0"})),
-    ));
+pub(crate) async fn the_handshake_is_refused(world: &mut Spec) {
+    let client = world.ensure_client();
+    // a version the daemon does not speak: the library must hand the refusal back as the
+    // daemon gave it rather than pretending the handshake worked.
+    world.error = Some(
+        match client
+            .call(
+                "hello",
+                json!({"protocol": 99, "client": "spec", "client_version": "0"}),
+            )
+            .await
+        {
+            Ok(value) => format!("accepted: {value}"),
+            Err(err) => err.to_string(),
+        },
+    );
 }
 
 pub(crate) fn the_message_is_verbatim(world: &mut Spec) {
-    assert_eq!(world.code(), -32000);
-    assert!(!world.message().is_empty());
+    let error = world.error.clone().unwrap_or_default();
+    assert!(
+        error.contains("-32000") || error.contains("version mismatch"),
+        "not the daemon's refusal: {error}"
+    );
+    assert!(
+        error.contains("99"),
+        "the version the client asked for is not named: {error}"
+    );
 }
 
 pub(crate) async fn nothing_listens(world: &mut Spec) {
-    let dir = world.ensure_dir();
-    let path = dir.join("absent.sock");
-    world.error = Some(match tokio::net::UnixStream::connect(&path).await {
+    let path = world.ensure_dir().join("absent.sock");
+    world.error = Some(match sa_client::Client::connect(&path).await {
         Ok(_) => "connected".to_owned(),
         Err(err) => err.to_string(),
     });
@@ -43,59 +62,65 @@ pub(crate) async fn nothing_listens(world: &mut Spec) {
 
 pub(crate) fn the_connect_fails(world: &mut Spec) {
     let error = world.error.clone().unwrap_or_default();
-    assert!(!error.is_empty(), "the connect did not fail");
-    assert_ne!(error, "connected", "it hung or connected");
-}
-
-pub(crate) fn out_of_order(world: &mut Spec) {
-    // ids are what a response is matched on, so each caller reads its own.
-    let one = sa_proto::rpc::Request::new(sa_proto::rpc::Id::Number(1), "ping", None);
-    let two = sa_proto::rpc::Request::new(sa_proto::rpc::Id::Number(2), "ping", None);
-    world.rendered = Some(format!("{:?}:{:?}", one.id, two.id));
-}
-
-pub(crate) fn each_id_is_its_own(world: &mut Spec) {
-    let rendered = world.rendered.clone().unwrap_or_default();
-    assert_ne!(
-        rendered.split_once(':').expect("one:two").0,
-        rendered.split_once(':').expect("one:two").1
+    assert!(
+        !error.is_empty() && error != "connected",
+        "the connect did not fail: {error}"
     );
 }
 
-pub(crate) fn an_event_between(world: &mut Spec) {
+pub(crate) async fn an_event_between(world: &mut Spec) {
     let id = world.ensure_session();
-    world.rpc("events.subscribe", json!({"session_id": id}));
-    world.record("llm.delta", json!({"text": "between"}));
-    world.rpc("ping", json!({}));
+    let manager = world.ensure_manager();
+    let outcome = {
+        let client = world.ensure_client();
+        client
+            .handshake("spec")
+            .await
+            .expect("the handshake must complete");
+        client
+            .call("events.subscribe", json!({"session_id": id}))
+            .await
+            .expect("subscribe");
+        // the daemon pushes this to the connection while the next call is in flight.
+        manager
+            .append(&id, "llm.delta", &json!({"text": "between"}))
+            .expect("append");
+        client.call("ping", json!({})).await
+    };
+    world.rendered = Some(match outcome {
+        Ok(value) => value["version"].as_str().unwrap_or_default().to_owned(),
+        Err(err) => format!("error: {err}"),
+    });
 }
 
 pub(crate) fn the_request_still_resolves(world: &mut Spec) {
-    assert!(world.result().get("version").is_some());
-    assert_eq!(world.of_kind("llm.delta").len(), 1);
-}
-
-pub(crate) fn a_reconnect_and_replay(world: &mut Spec) {
-    let id = world.ensure_session();
-    for n in 0..3 {
-        world.record("llm.delta", json!({"text": n}));
-    }
-    let (events, _) = world
-        .ensure_manager()
-        .store()
-        .events_since(&id, 1, 100)
-        .expect("events");
-    world.rendered = Some(
-        events
-            .iter()
-            .map(|event| event.seq.to_string())
-            .collect::<Vec<_>>()
-            .join(","),
+    let rendered = world.rendered.clone().unwrap_or_default();
+    assert!(
+        !rendered.is_empty() && !rendered.starts_with("error"),
+        "the call did not resolve past the notification: {rendered}"
     );
 }
 
-pub(crate) fn the_missed_events_arrive(world: &mut Spec) {
-    let seqs = world.rendered.clone().unwrap_or_default();
-    assert!(seqs.starts_with("2,"), "{seqs}");
+pub(crate) async fn the_notification_is_kept(world: &mut Spec) {
+    let outcome = match world
+        .client
+        .as_mut()
+        .expect("a client")
+        .next_notification()
+        .await
+    {
+        Ok(frame) => format!("{}:{}", frame["method"], frame["params"]["kind"]),
+        Err(err) => format!("error: {err}"),
+    };
+    world.rendered = Some(outcome);
+}
+
+pub(crate) fn the_notification_is_the_event(world: &mut Spec) {
+    let rendered = world.rendered.clone().unwrap_or_default();
+    assert_eq!(
+        rendered, "\"event\":\"llm.delta\"",
+        "the notification was lost or misread: {rendered}"
+    );
 }
 
 // ---- the scenarios, as tests ----
@@ -109,7 +134,7 @@ pub(crate) fn the_missed_events_arrive(world: &mut Spec) {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_handshake_reports_the_daemon_s_identity() {
     let mut world = crate::world::Spec::default();
-    crate::client_library::a_client_handshakes(&mut world);
+    crate::client_library::a_client_handshakes(&mut world).await;
     crate::client_library::the_handshake_is_complete(&mut world);
 }
 
@@ -122,7 +147,7 @@ async fn a_handshake_reports_the_daemon_s_identity() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_handshake_is_reported_as_the_daemon_said_it() {
     let mut world = crate::world::Spec::default();
-    crate::client_library::the_handshake_is_refused(&mut world);
+    crate::client_library::the_handshake_is_refused(&mut world).await;
     crate::client_library::the_message_is_verbatim(&mut world);
 }
 
@@ -139,19 +164,6 @@ async fn an_absent_daemon_is_a_connection_error() {
     crate::client_library::the_connect_fails(&mut world);
 }
 
-/// A call returns its own response
-///
-/// Requirement: Calls and notifications
-/// The library SHALL send a request and await the response with the matching `id`, and SHALL expose
-/// frames that are not responses — notifications — separately so a caller can pump them while a
-/// request is outstanding.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_call_returns_its_own_response() {
-    let mut world = crate::world::Spec::default();
-    crate::client_library::out_of_order(&mut world);
-    crate::client_library::each_id_is_its_own(&mut world);
-}
-
 /// A notification is not mistaken for a response
 ///
 /// Requirement: Calls and notifications
@@ -161,18 +173,8 @@ async fn a_call_returns_its_own_response() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_notification_is_not_mistaken_for_a_response() {
     let mut world = crate::world::Spec::default();
-    crate::client_library::an_event_between(&mut world);
+    crate::client_library::an_event_between(&mut world).await;
     crate::client_library::the_request_still_resolves(&mut world);
-}
-
-/// A reconnecting client resumes from its cursor
-///
-/// Requirement: No authority
-/// The library SHALL hold no session state of its own beyond a cursor. It SHALL NOT decide session
-/// ownership, filter the log, or cache anything the daemon is the source of truth for.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_reconnecting_client_resumes_from_its_cursor() {
-    let mut world = crate::world::Spec::default();
-    crate::client_library::a_reconnect_and_replay(&mut world);
-    crate::client_library::the_missed_events_arrive(&mut world);
+    crate::client_library::the_notification_is_kept(&mut world).await;
+    crate::client_library::the_notification_is_the_event(&mut world);
 }

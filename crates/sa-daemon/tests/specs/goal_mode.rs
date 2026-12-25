@@ -1,5 +1,7 @@
 //! the goal loop: a session is nudged until `goal_done`, and stops when it should.
 
+use std::sync::Arc;
+
 use serde_json::json;
 
 use crate::world::{says, Spec};
@@ -13,31 +15,50 @@ pub(crate) fn a_restart_with_an_open_goal(world: &mut Spec) {
 }
 
 pub(crate) fn the_goal_survives_a_restart(world: &mut Spec) {
-    // the state is derived from the log, so a second read is the same read.
     let id = world.session.clone().expect("a session");
-    let first = world.ensure_manager().goal_status(&id).expect("status");
-    let again = world.ensure_manager().goal_status(&id).expect("status");
-    assert_eq!(first.text, again.text);
-    assert_eq!(first.iterations, again.iterations);
-    assert_eq!(first.max_iterations, again.max_iterations);
-    assert_eq!(first.text, "ship the thing");
+    let before = world.ensure_manager().goal_status(&id).expect("status");
+    // the daemon is gone and another one opens the same store: nothing the old manager held
+    // in memory crosses over, so what the new one reports it read back from the log.
+    let manager = world.restart_manager();
+    let after = manager.goal_status(&id).expect("status");
+    assert_eq!(before.text, "ship the thing");
+    assert_eq!(after.text, before.text);
+    assert_eq!(after.iterations, before.iterations);
+    assert_eq!(after.max_iterations, before.max_iterations);
 }
 
 pub(crate) fn two_clients_ask(world: &mut Spec) {
     let id = world.ensure_session();
-    world
-        .ensure_manager()
-        .set_goal(&id, "ship the thing", 5)
-        .expect("goal");
-    let one = world.ensure_manager().goal_status(&id).expect("status");
-    let two = world.ensure_manager().goal_status(&id).expect("status");
-    world.rendered = Some(format!("{}:{}", one.iterations, two.iterations));
+    let manager = world.ensure_manager();
+    manager.set_goal(&id, "ship the thing", 5).expect("goal");
+    // two connections over one daemon, as two windows on the same loop.
+    let dispatcher = sa_core::dispatcher::Dispatcher::new(Arc::clone(&manager));
+    let ask = |number: u64| -> serde_json::Value {
+        let mut conn = sa_core::dispatcher::ConnState::new(number);
+        let hello = sa_proto::rpc::Request::new(
+            sa_proto::rpc::Id::Number(1),
+            "hello",
+            Some(json!({"protocol": 1, "client": "spec", "client_version": "0"})),
+        );
+        let _ = dispatcher.handle(&mut conn, hello);
+        let request = sa_proto::rpc::Request::new(
+            sa_proto::rpc::Id::Number(2),
+            "goal.status",
+            Some(json!({"session_id": id})),
+        );
+        let frame = dispatcher.handle(&mut conn, request).expect("a reply");
+        let frame = serde_json::to_value(frame).expect("frame");
+        frame["result"].clone()
+    };
+    world.rendered = Some(format!("{}|{}", ask(1), ask(2)));
 }
 
 pub(crate) fn both_are_the_same(world: &mut Spec) {
     let rendered = world.rendered.clone().expect("a status step comes first");
-    let (one, two) = rendered.split_once(':').expect("one:two");
-    assert_eq!(one, two);
+    let (one, two) = rendered.split_once('|').expect("one|two");
+    assert_eq!(one, two, "the two windows were told different things");
+    let status: serde_json::Value = serde_json::from_str(one).expect("json");
+    assert_eq!(status["text"], json!("ship the thing"), "{status}");
 }
 
 pub(crate) fn a_blank_goal(world: &mut Spec) {

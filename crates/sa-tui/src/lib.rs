@@ -921,6 +921,68 @@ mod daemon_tests {
         })
     }
 
+    fn session_row_created(id: &str, cwd: &str, created_at: i64) -> Value {
+        json!({
+            "id": id,
+            "title": "work",
+            "state": "active",
+            "cwd": cwd,
+            "model": "m",
+            "effort": "high",
+            "created_at": created_at,
+            "updated_at": created_at,
+        })
+    }
+
+    #[tokio::test]
+    async fn tabs_do_not_reorder_under_the_operator() {
+        // the daemon lists by most recently updated, so the session touched a moment ago
+        // comes first. the strip is ordered by creation, so touching one never moves it.
+        let rows = json!([
+            session_row_created("alpha", "/work/alpha", 200),
+            session_row_created("beta", "/work/beta", 100),
+        ]);
+        let (mut client, _server) = daemon(vec![
+            (
+                "model.list",
+                json!([{"id": "m", "context_limit": 1_000_000}]),
+            ),
+            ("session.list", rows),
+            ("events.replay", json!({"events": []})),
+            ("events.subscribe", json!({"subscription_id": 1})),
+        ]);
+        let backend = ratatui::backend::TestBackend::new(100, 24);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+        let quit = Event::Key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('c'),
+            crossterm::event::KeyModifiers::CONTROL,
+        ));
+        run_with(
+            &mut client,
+            Some("beta".to_owned()),
+            false,
+            &mut terminal,
+            keys(vec![quit]),
+        )
+        .await
+        .expect("run");
+
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(ratatui::buffer::Cell::symbol)
+            .collect();
+        let strip: String = screen.chars().take(100).collect();
+        let beta = strip.find("beta").expect("the beta tab");
+        let alpha = strip.find("alpha").expect("the alpha tab");
+        assert!(
+            beta < alpha,
+            "the tab strip is not in creation order: {strip}"
+        );
+    }
+
     #[tokio::test]
     async fn open_tab_hydrates_a_tab_that_already_exists() {
         // the regression: the app's own first slot is a tab object with no history, and it

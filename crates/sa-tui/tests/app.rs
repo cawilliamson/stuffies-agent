@@ -569,7 +569,25 @@ fn the_layout_renders_at_several_sizes() {
             "a reply long enough to wrap in a narrow pane",
         );
         app.tab_mut().push(Role::ToolOutput, "output line");
-        let _ = screen(&mut app, width, height);
+        let rendered = rows(&mut app, width, height);
+        assert_eq!(
+            rendered.len(),
+            height as usize,
+            "{width}x{height} did not draw every row"
+        );
+        assert!(
+            rendered
+                .iter()
+                .all(|row| row.chars().count() == width as usize),
+            "{width}x{height} drew a row of the wrong width: {rendered:?}"
+        );
+        if width >= 100 && height >= 30 {
+            let joined = rendered.join("\n");
+            assert!(
+                joined.contains("a reply long enough"),
+                "{width}x{height} lost the transcript: {joined}"
+            );
+        }
     }
 }
 
@@ -586,13 +604,13 @@ fn the_status_bar_names_the_branch_and_the_commit() {
             .expect("git");
         String::from_utf8_lossy(&output.stdout).trim().to_owned()
     };
-    if std::process::Command::new("git")
-        .arg("--version")
-        .output()
-        .is_err()
-    {
-        return;
-    }
+    assert!(
+        std::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .is_ok(),
+        "git is needed: the workspace suite shells out to it too"
+    );
     let dir = tempfile::tempdir().expect("tempdir");
     git(dir.path(), &["init", "-q", "-b", "main"]);
     // an unborn branch has a name and no commit yet.
@@ -1521,8 +1539,6 @@ fn the_status_bar_shows_context_pressure() {
 
 #[test]
 fn context_pressure_turns_red_near_the_limit() {
-    use ratatui::style::Color;
-
     let mut app = App::new("session-abcdef", "m");
     app.tab_mut().status.context_tokens = 120_000;
     app.tab_mut().status.context_limit = 128_000;
@@ -1537,7 +1553,6 @@ fn context_pressure_turns_red_near_the_limit() {
         .iter()
         .any(|c| c.symbol() == "\u{2588}" && c.fg == sa_tui::app::BAD);
     assert!(hot, "a nearly full window must read as danger");
-    let _ = Color::Reset;
 }
 
 fn flatten(lines: &[ratatui::text::Line<'static>]) -> String {

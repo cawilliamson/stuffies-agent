@@ -32,6 +32,12 @@ pub struct Spec {
     /// the script the provider replays, consumed one stream at a time.
     pub script: Vec<Vec<ScriptEvent>>,
     pub models: Vec<ModelInfo>,
+    /// the deadline for one turn, in seconds.
+    pub turn_timeout_secs: u64,
+    /// a provider that accepts a request and never answers, for the timeout scenario.
+    pub hang: bool,
+    /// the mcp hub the manager's tool registry carries, for a scenario with a broken server.
+    pub mcp: Option<Arc<sa_core::mcp::Hub>>,
     pub manager: Option<Arc<Manager>>,
     /// the provider the manager replays, kept so a later step can feed it another stream.
     pub provider: Option<Arc<ScriptedProvider>>,
@@ -49,6 +55,8 @@ pub struct Spec {
     )>,
     /// the last response frame the wire produced.
     pub response: Option<Value>,
+    /// a real client over a socketpair, served by this scenario's daemon.
+    pub client: Option<sa_client::Client>,
 }
 
 impl std::fmt::Debug for Spec {
@@ -153,7 +161,7 @@ impl Spec {
     }
 
     /// calls a tool that needs the daemon's hubs, which the plain registry does not carry.
-    pub async fn call_lsp(&mut self, args: Value) {
+    pub async fn call_with_hubs(&mut self, name: &str, args: Value) {
         self.ensure_dir();
         let registry = ToolRegistry::with_hubs(
             self.root(),
@@ -162,23 +170,15 @@ impl Spec {
         );
         let call = sa_core::llm::ToolCall {
             id: "spec".to_owned(),
-            name: "lsp".to_owned(),
+            name: name.to_owned(),
             arguments: args.to_string(),
         };
         self.outcome = Some(registry.execute(call).await.map(|outcome| outcome.output));
     }
 
-    /// the answer to the last call, or `None` when the language server could not be reached.
-    /// a server that never answered says nothing about the file, so the claim is not tested
-    /// rather than tested and failed: the machine's language server is the variable.
-    pub fn answered_with_server(&self) -> Option<&str> {
-        match self.outcome.as_ref()? {
-            Ok(text) => Some(text),
-            Err(error) => {
-                eprintln!("no language server answered, skipping: {error}");
-                None
-            }
-        }
+    /// calls the `lsp` tool, which needs the hub the plain registry does not carry.
+    pub async fn call_lsp(&mut self, args: Value) {
+        self.call_with_hubs("lsp", args).await;
     }
 
     /// the answer to the last tool call, or a panic naming what went wrong instead.
@@ -206,22 +206,40 @@ impl Spec {
         }
         self.ensure_dir();
         let state = tempfile::tempdir().expect("state");
-        let store = Store::open(&state.path().join("sa.db")).expect("store");
+        let dir = state.path().to_path_buf();
+        self.state = Some(state);
+        self.manager_at(&dir)
+    }
+
+    /// a manager over the store at `dir`.
+    fn manager_at(&mut self, dir: &std::path::Path) -> Arc<Manager> {
+        let store = Store::open(&dir.join("sa.db")).expect("store");
         let scripted = Arc::new(ScriptedProvider::new(std::mem::take(&mut self.script)));
-        let provider: Arc<dyn Provider> = scripted.clone();
+        let provider: Arc<dyn Provider> = if self.hang {
+            Arc::new(HangingProvider)
+        } else {
+            scripted.clone()
+        };
         let manager = Arc::new(Manager::new(
             store,
             Arc::new(ManagerConfig {
                 host_fingerprint: "test-host".to_owned(),
                 provider,
                 max_tokens: None,
-                lock_dir: state.path().join("locks"),
-                checkpoint_dir: state.path().join("checkpoints"),
-                spill_dir: state.path().join("spill"),
-                turn_timeout_secs: 30,
+                lock_dir: dir.join("locks"),
+                checkpoint_dir: dir.join("checkpoints"),
+                spill_dir: dir.join("spill"),
+                turn_timeout_secs: if self.turn_timeout_secs == 0 {
+                    30
+                } else {
+                    self.turn_timeout_secs
+                },
                 aux_budget_secs: 5,
                 models: Arc::new(std::sync::Mutex::new(std::mem::take(&mut self.models))),
-                mcp: Arc::new(sa_core::mcp::Hub::empty()),
+                mcp: self
+                    .mcp
+                    .clone()
+                    .unwrap_or_else(|| Arc::new(sa_core::mcp::Hub::empty())),
                 lsp: Arc::new(sa_core::lsp::Hub::new()),
                 // the goal scenarios script this project's own gate, so the workspace under
                 // test is given it: nothing in the manager assumes a command any more.
@@ -231,10 +249,33 @@ impl Spec {
                 }),
             }),
         ));
-        self.state = Some(state);
         self.provider = Some(scripted);
         self.manager = Some(Arc::clone(&manager));
         manager
+    }
+
+    /// a manager over the same store, as a daemon restart makes one: nothing held in memory
+    /// survives and everything the manager knows is read back from the database.
+    pub fn restart_manager(&mut self) -> Arc<Manager> {
+        let dir = self.state_dir();
+        self.manager = None;
+        self.provider = None;
+        self.manager_at(&dir)
+    }
+
+    /// a real client library connection over a socketpair, served by the daemon this scenario
+    /// built, so the library's own contract is exercised rather than the dispatcher's.
+    pub fn ensure_client(&mut self) -> &mut sa_client::Client {
+        if self.client.is_none() {
+            let manager = self.ensure_manager();
+            let dispatcher = Arc::new(sa_core::dispatcher::Dispatcher::new(Arc::clone(&manager)));
+            let (ours, theirs) = tokio::net::UnixStream::pair().expect("socketpair");
+            tokio::spawn(async move {
+                let _ = sa_daemon::conn::serve(theirs, dispatcher, manager).await;
+            });
+            self.client = Some(sa_client::Client::from_stream(ours));
+        }
+        self.client.as_mut().expect("a client")
     }
 
     /// a session in the workspace, made on first use.
@@ -516,6 +557,21 @@ fn turn_is_terminal(manager: &Manager, id: &str) -> bool {
         .flatten()
         // no turn at all is a session with nothing in flight, which is idle.
         .is_none_or(|event| event.kind != sa_proto::session::kinds::TURN_STARTED)
+}
+
+/// a provider that accepts a request and never answers, so the turn is stalled while the
+/// clock runs. the sender is leaked, so the stream never closes on its own.
+struct HangingProvider;
+
+impl Provider for HangingProvider {
+    fn model(
+        &self,
+        model: &str,
+    ) -> sa_core::rig_core::DynModel<sa_core::rig_core::operation::Completion> {
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let _leaked = Box::leak(Box::new(tx));
+        sa_core::test_model::model_from_receiver(model, rx)
+    }
 }
 
 /// a scripted stream that answers with one sentence and stops.

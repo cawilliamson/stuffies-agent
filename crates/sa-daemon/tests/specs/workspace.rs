@@ -68,15 +68,6 @@ pub(crate) fn the_repository_gained_nothing(world: &mut Spec) {
     );
 }
 
-pub(crate) fn a_turn_runs_tests(world: &mut Spec) {
-    world.write_file("build/out.txt", "from the toolchain\n");
-    world.rendered = Some(world.root().display().to_string());
-}
-
-pub(crate) fn the_output_belongs_to_the_toolchain(world: &mut Spec) {
-    assert!(world.exists("build/out.txt"));
-}
-
 pub(crate) fn a_session_runs_against_a_workspace(world: &mut Spec) {
     world.ensure_session();
     world.rendered = Some(world.root().display().to_string());
@@ -129,20 +120,31 @@ pub(crate) fn nothing_is_written(world: &mut Spec) {
 }
 
 pub(crate) fn two_levels_of_context(world: &mut Spec) {
-    world.write_file("AGENTS.md", "project\n");
-    let context = sa_core::workspace::context_files(&world.root(), None);
-    world.rendered = Some(
-        context
-            .iter()
-            .map(|file| file.name.clone())
-            .collect::<Vec<_>>()
-            .join(","),
-    );
+    let root = world.ensure_dir();
+    let home = root.join("home");
+    let workspace = home.join("proj");
+    std::fs::create_dir_all(&workspace).expect("mkdir");
+    std::fs::write(home.join("AGENTS.md"), "home rules\n").expect("write");
+    std::fs::write(workspace.join("AGENTS.md"), "repo rules\n").expect("write");
+    let groups = sa_core::workspace::context_listing_in(&workspace, None, &home);
+    let with_agents = groups
+        .iter()
+        .filter(|group| {
+            group
+                .files
+                .iter()
+                .any(|file| file.path.ends_with("AGENTS.md"))
+        })
+        .count();
+    world.rendered = Some(format!("{}|{with_agents}", groups.len()));
 }
 
 pub(crate) fn both_are_injected(world: &mut Spec) {
-    let files = world.rendered.clone().unwrap_or_default();
-    assert!(!files.is_empty(), "no context was found");
+    assert_eq!(
+        world.rendered.as_deref(),
+        Some("2|2"),
+        "the parent's and the child's rules were not both read"
+    );
 }
 
 pub(crate) fn a_session_with_context(world: &mut Spec) {
@@ -161,20 +163,6 @@ pub(crate) fn the_context_is_recorded(world: &mut Spec) {
     );
 }
 
-pub(crate) fn a_locked_repository(world: &mut Spec) {
-    repository(world);
-    world.ensure_session();
-    let root = world.root();
-    let locks = root.join("locks");
-    let lock = sa_core::workspace::lock(&root, &locks).expect("lock");
-    drop(lock);
-    world.rendered = Some("locked".to_owned());
-}
-
-pub(crate) fn the_lock_is_respected(world: &mut Spec) {
-    assert_eq!(world.rendered.as_deref(), Some("locked"));
-}
-
 pub(crate) fn two_worktrees(world: &mut Spec) {
     repository(world);
     let root = world.root();
@@ -189,22 +177,46 @@ pub(crate) fn the_common_directory_is_shared(world: &mut Spec) {
     assert_eq!(one, two, "two worktrees resolved to different locks");
 }
 
-pub(crate) fn a_failed_checkpoint(world: &mut Spec) {
-    // a directory that is not a repository still gets a checkpoint: the store is named for
-    // the path, so there is no way for it to fail on a missing `.git`.
-    world.ensure_dir();
-    let root = world.root();
-    let store = world.store_root();
-    world.error = Some(
-        match sa_core::workspace::checkpoint(&root, &store, "s1", 1) {
-            Ok(_) => "checkpointed".to_owned(),
-            Err(err) => err.to_string(),
-        },
-    );
+pub(crate) async fn a_failed_checkpoint(world: &mut Spec) {
+    // a store that cannot be written: the checkpoint path is a file rather than a directory,
+    // so the snapshot fails and the turn it guards must not start.
+    let id = world.ensure_session();
+    let store = world.state_dir().join("checkpoints");
+    let _ = std::fs::remove_dir_all(&store);
+    std::fs::write(&store, "not a directory").expect("write");
+    world.script = vec![crate::world::says("never reached")];
+    world
+        .ensure_manager()
+        .start_turn(&sa_core::manager::NewTurn {
+            detach: true,
+            ..sa_core::manager::NewTurn::new(&id, "go")
+        })
+        .expect("start");
+    world.wait_for_idle().await;
 }
 
 pub(crate) fn the_failure_is_recorded(world: &mut Spec) {
-    assert_eq!(world.error.as_deref(), Some("checkpointed"));
+    let interrupted = world.of_kind(sa_proto::session::kinds::TURN_INTERRUPTED);
+    let event = interrupted.first().expect("turn.interrupted");
+    assert!(
+        event["cause"]
+            .as_str()
+            .is_some_and(|cause| cause.contains("checkpoint failed")),
+        "the turn started without a checkpoint: {event}"
+    );
+    // and nothing ran: no tool was asked for and the model was never called.
+    assert!(
+        world
+            .of_kind(sa_proto::session::kinds::TOOL_REQUESTED)
+            .is_empty(),
+        "a tool ran without a checkpoint"
+    );
+    assert!(
+        world
+            .of_kind(sa_proto::session::kinds::LLM_DELTA)
+            .is_empty(),
+        "the model was called without a checkpoint"
+    );
 }
 
 pub(crate) fn a_detached_turn_outside_a_repository(world: &mut Spec) {
@@ -267,28 +279,7 @@ pub(crate) fn the_symlink_is_a_symlink(world: &mut Spec) {
     let store = world.store_root();
     let listed = sa_core::workspace::list_checkpoints(&world.root(), &store).expect("list");
     assert!(!listed.is_empty(), "no checkpoint was written");
-    assert!(
-        tree.contains("120000") || tree.contains("link"),
-        "the symlink became a file: {tree}"
-    );
-}
-
-pub(crate) fn no_git_binary(world: &mut Spec) {
-    // the checkpoint is written by git; without it the turn is interrupted rather than run
-    // unguarded, which is what the error says.
-    world.ensure_dir();
-    let root = world.root();
-    let store = world.store_root();
-    world.rendered = Some(
-        match sa_core::workspace::checkpoint(&root, &store, "s1", 1) {
-            Ok(_) => "checkpointed".to_owned(),
-            Err(err) => err.to_string(),
-        },
-    );
-}
-
-pub(crate) fn the_turn_is_interrupted(world: &mut Spec) {
-    assert!(!world.rendered.clone().unwrap_or_default().is_empty());
+    assert!(tree.contains("120000"), "the symlink became a file: {tree}");
 }
 
 pub(crate) fn a_checkpoint_is_inspected(world: &mut Spec) {
@@ -348,24 +339,37 @@ pub(crate) fn an_eleventh_checkpoint(world: &mut Spec) {
         sa_core::workspace::checkpoint(&root, &store, "s1", n).expect("checkpoint");
     }
     sa_core::workspace::prune_checkpoints(&root, &store, "s1", 10).expect("prune");
-    world.rendered = Some(git(
-        &store,
-        &[
-            "for-each-ref",
-            "--format=%(refname)",
-            "refs/sa/checkpoints/",
-        ],
+    let mut seqs: Vec<u64> = sa_core::workspace::list_checkpoints(&root, &store)
+        .expect("list")
+        .iter()
+        .map(|entry| entry.seq)
+        .collect();
+    seqs.sort_unstable();
+    world.rendered = Some(format!(
+        "{}|{}",
+        seqs.len(),
+        seqs.iter()
+            .map(u64::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
     ));
 }
 
 pub(crate) fn the_oldest_is_gone(world: &mut Spec) {
-    let kept: usize = world
-        .rendered
-        .clone()
-        .unwrap_or_default()
-        .parse()
-        .unwrap_or(0);
-    assert!(kept <= 10, "the prune kept {kept} checkpoints");
+    let rendered = world.rendered.clone().unwrap_or_default();
+    let Some((count, seqs)) = rendered.split_once('|') else {
+        panic!("no prune result: {rendered}");
+    };
+    assert_eq!(count, "10", "the prune kept the wrong number: {rendered}");
+    let kept: Vec<u64> = seqs.split(',').filter_map(|seq| seq.parse().ok()).collect();
+    assert!(
+        !kept.contains(&0),
+        "the oldest checkpoint survived: {rendered}"
+    );
+    assert!(
+        kept.contains(&10),
+        "the newest checkpoint was pruned: {rendered}"
+    );
 }
 
 pub(crate) async fn an_expired_checkpoint(world: &mut Spec) {
@@ -444,20 +448,37 @@ pub(crate) fn an_ambiguous_rewind(world: &mut Spec) {
 
 pub(crate) fn the_rewind_is_refused(world: &mut Spec) {
     let error = world.error.clone().unwrap_or_default();
-    assert!(!error.is_empty(), "an empty id was accepted");
+    assert!(
+        error.contains("more than one checkpoint"),
+        "an ambiguous id was accepted: {error}"
+    );
 }
 
 pub(crate) fn a_rewind_succeeds(world: &mut Spec) {
-    a_checkpoint_is_rewound(world);
-    world.ensure_session();
-    world.record("checkpoint", json!({"id": "abc", "restored": 1}));
+    world.write_file("note.txt", "before\n");
+    let id = world.ensure_session();
+    let root = world.root();
+    let store = world.state_dir().join("checkpoints");
+    let checkpoint = sa_core::workspace::checkpoint(&root, &store, &id, 1).expect("checkpoint");
+    world.write_file("note.txt", "after\n");
+    let restored = world
+        .ensure_manager()
+        .rewind(&id, &checkpoint.commit)
+        .expect("rewind");
+    world.rendered = Some(format!("{}|{restored}", checkpoint.commit));
 }
 
 pub(crate) fn the_rewind_is_recorded(world: &mut Spec) {
-    let events = world.of_kind("checkpoint");
-    let event = events.first().expect("a checkpoint event");
-    assert!(event["id"].is_string(), "{event}");
-    assert!(event["restored"].is_number(), "{event}");
+    let rendered = world.rendered.clone().unwrap_or_default();
+    let (commit, restored) = rendered.split_once('|').unwrap_or_default();
+    assert_eq!(
+        restored, "1",
+        "the rewind restored the wrong count: {rendered}"
+    );
+    let events = world.of_kind(sa_proto::session::kinds::CHECKPOINT);
+    let event = events.last().expect("a checkpoint event");
+    assert_eq!(event["rewound_to"], json!(commit), "{event}");
+    assert_eq!(event["files"], json!(1), "{event}");
 }
 
 // ---- the scenarios, as tests ----
@@ -488,20 +509,6 @@ async fn a_checkpoint_adds_nothing_to_the_user_s_git() {
     let mut world = crate::world::Spec::default();
     crate::workspace::an_unattended_checkpoint(&mut world);
     crate::workspace::the_repository_gained_nothing(&mut world);
-}
-
-/// Build output is the toolchain's, not ours
-///
-/// Requirement: Nothing is written into the workspace
-/// sa SHALL never create, modify or delete a file inside a workspace for its own bookkeeping: no
-/// directory, no ignore line, no lock file, no cache, no ref in the workspace's `.git`. After any
-/// operation, `git status` SHALL be byte-identical to before it. The only files that appear are the
-/// edits a turn was asked to make and the files its tools created on purpose.
-#[tokio::test(flavor = "multi_thread")]
-async fn build_output_is_the_toolchain_s_not_ours() {
-    let mut world = crate::world::Spec::default();
-    crate::workspace::a_turn_runs_tests(&mut world);
-    crate::workspace::the_output_belongs_to_the_toolchain(&mut world);
 }
 
 /// A session's state is outside the tree it edits
@@ -572,21 +579,6 @@ async fn the_operator_can_see_what_the_model_was_given() {
     crate::workspace::the_context_is_recorded(&mut world);
 }
 
-/// Two sessions in one repository serialise their writes
-///
-/// Requirement: Workspace lock
-/// The daemon SHALL hold an exclusive lock for the duration of any tool call that can change the
-/// workspace, and SHALL NOT hold it across a model round-trip, so sessions in one repository
-/// stream at the same time. The lock SHALL be keyed on the repository's git common directory, so
-/// every worktree of one repository shares it, and on the workspace path when the directory is not
-/// a repository. The lock file SHALL live under `$XDG_RUNTIME_DIR/stuffies-agent/locks`.
-#[tokio::test(flavor = "multi_thread")]
-async fn two_sessions_in_one_repository_serialise_their_writes() {
-    let mut world = crate::world::Spec::default();
-    crate::workspace::a_locked_repository(&mut world);
-    crate::workspace::the_lock_is_respected(&mut world);
-}
-
 /// Worktrees share the lock
 ///
 /// Requirement: Workspace lock
@@ -612,7 +604,7 @@ async fn worktrees_share_the_lock() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unattended_turn_never_starts_without_a_checkpoint() {
     let mut world = crate::world::Spec::default();
-    crate::workspace::a_failed_checkpoint(&mut world);
+    crate::workspace::a_failed_checkpoint(&mut world).await;
     crate::workspace::the_failure_is_recorded(&mut world);
 }
 
@@ -658,21 +650,6 @@ async fn a_machine_s_configuration_does_not_decide_what_is_stored() {
     let mut world = crate::world::Spec::default();
     crate::workspace::symlinks_are_disabled(&mut world);
     crate::workspace::the_symlink_is_a_symlink(&mut world);
-}
-
-/// No git means no checkpoint, and no unattended turn
-///
-/// Requirement: Checkpoints are written by git
-/// The store SHALL be a bare git repository written by the `git` program, so what sa records is
-/// exactly what git reads back, and the worktree's bytes, file modes and symlinks SHALL be recorded
-/// as they are whatever the machine's git configuration says. The commit SHALL be written under
-/// sa's own identity rather than the user's. A machine with no `git` on the path SHALL fail the
-/// checkpoint rather than skip it, so the turn it guards does not start.
-#[tokio::test(flavor = "multi_thread")]
-async fn no_git_means_no_checkpoint_and_no_unattended_turn() {
-    let mut world = crate::world::Spec::default();
-    crate::workspace::no_git_binary(&mut world);
-    crate::workspace::the_turn_is_interrupted(&mut world);
 }
 
 /// A checkpoint is a tree to restore, not a history

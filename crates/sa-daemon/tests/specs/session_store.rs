@@ -32,12 +32,29 @@ pub(crate) fn the_database_is_outside(world: &mut Spec) {
 }
 
 pub(crate) fn a_standalone_command_runs(world: &mut Spec) {
-    // standalone opens in memory: nothing of ours appears on disk.
-    let store = sa_core::store::Store::open_in_memory().expect("store");
-    let id = store
+    // a daemon's on-disk database with a session of its own, so "never touches it" has
+    // something to be true about.
+    let path = world.store_root().join("sa.db");
+    let disk = sa_core::store::Store::open(&path).expect("disk store");
+    let disk_id = disk
         .create_session(&sa_core::store::NewSession {
-            id: "s1".to_owned(),
-            title: "t".to_owned(),
+            id: "on-disk".to_owned(),
+            title: "d".to_owned(),
+            cwd: world.ensure_dir().display().to_string(),
+            repo_id: None,
+            model: None,
+            effort: None,
+            owner_host: "test-host".to_owned(),
+            owner_epoch: 0,
+        })
+        .expect("create")
+        .id;
+    // the standalone path opens its own store in memory and sees nothing of the daemon's.
+    let memory = sa_core::store::Store::open_in_memory().expect("memory store");
+    let id = memory
+        .create_session(&sa_core::store::NewSession {
+            id: "standalone".to_owned(),
+            title: "s".to_owned(),
             cwd: world.ensure_dir().display().to_string(),
             repo_id: None,
             model: None,
@@ -47,17 +64,22 @@ pub(crate) fn a_standalone_command_runs(world: &mut Spec) {
         })
         .expect("create");
     world.session = Some(id.id);
-    world.rendered = Some(world.root().display().to_string());
+    world.rendered = Some(format!("{}|{disk_id}", path.display()));
 }
 
 pub(crate) fn it_opens_in_memory(world: &mut Spec) {
-    let root = world
+    let rendered = world
         .rendered
         .clone()
         .expect("a standalone step comes first");
-    assert!(
-        !std::path::Path::new(&root).join("sa.db").exists(),
-        "standalone wrote a database"
+    let (path, disk_id) = rendered.split_once('|').expect("path|id");
+    let disk = sa_core::store::Store::open(std::path::Path::new(path)).expect("disk store");
+    let rows = disk.list_sessions(true).expect("list");
+    let ids: Vec<&str> = rows.iter().map(|row| row.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec![disk_id],
+        "the standalone session landed in the daemon's database: {ids:?}"
     );
 }
 
@@ -159,17 +181,25 @@ pub(crate) fn a_large_tool_output(world: &mut Spec) {
 }
 
 pub(crate) fn the_payload_is_a_blob(world: &mut Spec) {
-    let payload = world
-        .of_kind("tool.completed")
-        .into_iter()
-        .next()
-        .expect("an event");
-    let _reference = payload["output"]["blob"]
-        .as_str()
-        .or_else(|| payload["output"].as_str())
-        .unwrap_or_else(|| panic!("no blob reference: {payload}"));
-    // the payload is re-inlined on read, so the reference is what the row holds, and the
-    // original text is what the caller gets back.
+    // what the row holds: the reference, and the one copy of the text in the blob table.
+    let conn = rusqlite::Connection::open(world.state_dir().join("sa.db")).expect("open");
+    let raw: String = conn
+        .query_row(
+            "SELECT payload FROM events WHERE kind = 'tool.completed'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("the row");
+    assert!(
+        raw.contains("$blob"),
+        "the large output was stored inline: {} bytes",
+        raw.len()
+    );
+    let blobs: i64 = conn
+        .query_row("SELECT count(*) FROM blobs", [], |row| row.get(0))
+        .expect("count");
+    assert_eq!(blobs, 1, "the output was not stored once in the blob table");
+    // and the payload is re-inlined on read, so the caller gets the original text.
     assert!(
         world.of_kind("tool.completed")[0]["output"]
             .as_str()
@@ -205,25 +235,37 @@ pub(crate) fn events_are_read_to_seq(world: &mut Spec) {
         world.record("llm.delta", json!({"text": n}));
     }
     let id = world.session.clone().expect("a session");
-    let (events, _) = world
-        .ensure_manager()
-        .store()
-        .events_since(&id, 0, 3)
-        .expect("events");
-    world.rendered = Some(
+    let store = world.ensure_manager().store().clone();
+    let seqs = |events: &[sa_proto::session::Event]| {
         events
             .iter()
             .map(|event| event.seq.to_string())
             .collect::<Vec<_>>()
-            .join(","),
-    );
+            .join(",")
+    };
+    // a limit, and an upper bound: the requirement names both, so the scenario drives both.
+    let (limited, more) = store.events_since(&id, 0, 3).expect("events");
+    let (bounded, _) = store.events_between(&id, 0, Some(3), 10).expect("events");
+    world.rendered = Some(format!("{}|{more}|{}", seqs(&limited), seqs(&bounded)));
 }
 
 pub(crate) fn nothing_past_the_bound(world: &mut Spec) {
-    let seqs = world.rendered.clone().expect("a window step comes first");
-    assert!(
-        !seqs.split(',').any(|seq| seq == "4" || seq == "5"),
-        "{seqs}"
+    let rendered = world.rendered.clone().expect("a window step comes first");
+    let mut parts = rendered.split('|');
+    assert_eq!(
+        parts.next(),
+        Some("1,2,3"),
+        "the limit did not stop at three events: {rendered}"
+    );
+    assert_eq!(
+        parts.next(),
+        Some("true"),
+        "more events remain and were not reported: {rendered}"
+    );
+    assert_eq!(
+        parts.next(),
+        Some("1,2,3"),
+        "the upper bound did not stop at seq 3: {rendered}"
     );
 }
 

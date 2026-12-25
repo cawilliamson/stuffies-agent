@@ -1443,9 +1443,25 @@ mod tests {
         let dir = repo();
         let locks = tempfile::tempdir().expect("locks");
         let first = lock(dir.path(), locks.path()).expect("first lock");
+
+        // a second holder waits rather than sharing the workspace. flock blocks, so the
+        // waiter is a thread and the proof is that it has not got in while the first is held.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let path = dir.path().to_path_buf();
+        let lock_dir = locks.path().to_path_buf();
+        let waiter = std::thread::spawn(move || {
+            let _second = lock(&path, &lock_dir).expect("second lock");
+            let _ = tx.send(());
+        });
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(150))
+                .is_err(),
+            "a second lock was taken while the first was held"
+        );
         drop(first);
-        let second = lock(dir.path(), locks.path()).expect("relock after release");
-        drop(second);
+        rx.recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the waiter took the lock once it was freed");
+        waiter.join().expect("join");
     }
 
     /// a directory that is not a repository is a perfectly good place to work. the store is
@@ -1465,15 +1481,25 @@ mod tests {
         assert_eq!(listed[0].id, checkpoint.commit);
     }
 
-    /// a plain directory is locked by its own path, so two sessions there still serialise.
+    /// a plain directory is locked by its own path, so two sessions there still serialise
+    /// and two different directories do not exclude one another.
     #[test]
     fn a_directory_that_is_not_a_repository_can_be_locked() {
-        let dir = tempfile::tempdir().expect("plain dir");
+        let one = tempfile::tempdir().expect("plain dir");
+        let two = tempfile::tempdir().expect("another plain dir");
         let locks = tempfile::tempdir().expect("locks");
-        let first = lock(dir.path(), locks.path()).expect("a plain directory locks");
+        let first = lock(one.path(), locks.path()).expect("a plain directory locks");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let path = two.path().to_path_buf();
+        let lock_dir = locks.path().to_path_buf();
+        let other = std::thread::spawn(move || {
+            let _second = lock(&path, &lock_dir).expect("the other directory locks");
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(5))
+            .expect("two plain directories must not exclude one another");
+        other.join().expect("join");
         drop(first);
-        let second = lock(dir.path(), locks.path()).expect("relock after release");
-        drop(second);
     }
 
     #[test]

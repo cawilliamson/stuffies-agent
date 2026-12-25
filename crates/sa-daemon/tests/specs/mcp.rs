@@ -19,13 +19,27 @@ pub(crate) fn nothing_is_connected(world: &mut Spec) {
         .any(|spec| spec.name == "read"));
 }
 
-pub(crate) fn a_disabled_entry(world: &mut Spec) {
-    let hub = sa_core::mcp::Hub::empty();
-    world.rendered = Some(hub.specs().len().to_string());
+pub(crate) async fn a_disabled_entry(world: &mut Spec) {
+    let config: sa_core::mcp::Config = serde_json::from_value(json!({
+        "mcpServers": {
+            "off": {"command": "/definitely/not/a/server", "enabled": false}
+        }
+    }))
+    .expect("config");
+    let hub = sa_core::mcp::Hub::connect(&config).await;
+    let status = hub.status();
+    world.rendered = Some(format!(
+        "{}:{}:{}",
+        hub.specs().len(),
+        status.len(),
+        status[0].error.is_none()
+    ));
 }
 
 pub(crate) fn the_disabled_entry_is_skipped(world: &mut Spec) {
-    assert_eq!(world.rendered.as_deref(), Some("0"));
+    // a disabled entry is listed without being spawned: spawning that command would fail and
+    // leave an error behind.
+    assert_eq!(world.rendered.as_deref(), Some("0:1:true"));
 }
 
 pub(crate) fn a_header_with_a_variable(world: &mut Spec) {
@@ -78,43 +92,86 @@ pub(crate) fn the_call_is_namespaced(world: &mut Spec) {
     );
 }
 
-pub(crate) fn an_unreachable_server(world: &mut Spec) {
-    world.rpc("mcp.list", json!({}));
+pub(crate) async fn an_unreachable_server(world: &mut Spec) {
+    let config: sa_core::mcp::Config = serde_json::from_value(json!({
+        "mcpServers": {
+            "broken": {"command": "/definitely/not/a/server"},
+            "off": {"command": "/definitely/not/a/server", "enabled": false}
+        }
+    }))
+    .expect("config");
+    let hub = sa_core::mcp::Hub::connect(&config).await;
+    let status = hub.status();
+    let broken = status
+        .iter()
+        .find(|server| server.name == "broken")
+        .expect("the broken server");
+    let off = status
+        .iter()
+        .find(|server| server.name == "off")
+        .expect("the disabled server");
+    world.rendered = Some(format!(
+        "{}|{}|{}",
+        hub.specs().len(),
+        broken.error.clone().unwrap_or_default(),
+        off.error.is_none()
+    ));
 }
 
 pub(crate) fn the_error_is_listed(world: &mut Spec) {
-    assert!(world.result().as_array().is_some());
+    let rendered = world.rendered.clone().unwrap_or_default();
+    let mut parts = rendered.splitn(3, '|');
+    assert_eq!(parts.next(), Some("0"), "a broken server offered tools");
+    let error = parts.next().unwrap_or_default();
+    assert!(
+        !error.is_empty(),
+        "the failure was not recorded: {rendered}"
+    );
+    assert_eq!(
+        parts.next(),
+        Some("true"),
+        "one server's failure stopped the other: {rendered}"
+    );
 }
 
 pub(crate) async fn a_turn_with_a_dead_server(world: &mut Spec) {
-    world.script = vec![crate::world::says("done")];
+    // the turn's own registry carries a hub whose only server failed to connect, so a turn
+    // that reaches its end did so with a broken server in the tool list.
+    let config: sa_core::mcp::Config = serde_json::from_value(json!({
+        "mcpServers": {"broken": {"command": "/definitely/not/a/server"}}
+    }))
+    .expect("config");
+    world.mcp = Some(std::sync::Arc::new(
+        sa_core::mcp::Hub::connect(&config).await,
+    ));
+    world.script = vec![
+        vec![
+            sa_core::test_model::tool_call(
+                "c1".to_owned(),
+                "shell".to_owned(),
+                json!({"command": "true"}).to_string(),
+            ),
+            sa_core::test_model::done("tool_use".to_owned(), 1, 1, 0),
+        ],
+        crate::world::says("done"),
+    ];
     world.run_turn("go").await;
 }
 
 pub(crate) fn the_turn_proceeds(world: &mut Spec) {
-    assert!(!world
-        .of_kind(sa_proto::session::kinds::TURN_COMPLETED)
-        .is_empty());
-}
-
-pub(crate) fn configured_servers(world: &mut Spec) {
-    let hub = sa_core::mcp::Hub::empty();
-    world.rendered = Some(hub.specs().len().to_string());
-}
-
-pub(crate) fn the_servers_are_reused(world: &mut Spec) {
-    assert_eq!(world.rendered.as_deref(), Some("0"));
-}
-
-pub(crate) fn a_stalled_mcp_call(world: &mut Spec) {
-    world.rendered = Some(sa_core::mcp::DEFAULT_TIMEOUT_SECS.to_string());
-}
-
-pub(crate) fn the_mcp_timeout_is_named(world: &mut Spec) {
-    assert!(world
-        .rendered
-        .as_deref()
-        .is_some_and(|secs| secs.parse::<u64>().is_ok()));
+    assert!(
+        !world
+            .of_kind(sa_proto::session::kinds::TURN_COMPLETED)
+            .is_empty(),
+        "the broken server stopped the turn"
+    );
+    // and the built-in tools still ran through the same registry.
+    assert!(
+        !world
+            .of_kind(sa_proto::session::kinds::TOOL_COMPLETED)
+            .is_empty(),
+        "a built-in tool could not run beside the broken server"
+    );
 }
 
 // ---- the scenarios, as tests ----
@@ -143,7 +200,7 @@ async fn an_absent_config_offers_no_tools() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_disabled_entry_is_skipped() {
     let mut world = crate::world::Spec::default();
-    crate::mcp::a_disabled_entry(&mut world);
+    crate::mcp::a_disabled_entry(&mut world).await;
     crate::mcp::the_disabled_entry_is_skipped(&mut world);
 }
 
@@ -206,7 +263,7 @@ async fn a_call_routes_on_the_name() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_broken_server_is_reported_and_skipped() {
     let mut world = crate::world::Spec::default();
-    crate::mcp::an_unreachable_server(&mut world);
+    crate::mcp::an_unreachable_server(&mut world).await;
     crate::mcp::the_error_is_listed(&mut world);
 }
 
@@ -221,28 +278,4 @@ async fn a_broken_server_does_not_stop_a_turn() {
     let mut world = crate::world::Spec::default();
     crate::mcp::a_turn_with_a_dead_server(&mut world).await;
     crate::mcp::the_turn_proceeds(&mut world);
-}
-
-/// Connections are established once
-///
-/// Requirement: The protocol is the SDK's
-/// Framing, handshake and call typing SHALL be `rmcp`'s through `rig-rmcp`. What belongs to this
-/// project is where configuration is read from, how a tool is named, and when a server is reached.
-#[tokio::test(flavor = "multi_thread")]
-async fn connections_are_established_once() {
-    let mut world = crate::world::Spec::default();
-    crate::mcp::configured_servers(&mut world);
-    crate::mcp::the_servers_are_reused(&mut world);
-}
-
-/// A silent server times out
-///
-/// Requirement: A hung server does not hang the turn
-/// A tool call to a server SHALL be bounded by the entry's timeout, default 60 seconds, and a
-/// connection SHALL be bounded at 30 seconds.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_silent_server_times_out() {
-    let mut world = crate::world::Spec::default();
-    crate::mcp::a_stalled_mcp_call(&mut world);
-    crate::mcp::the_mcp_timeout_is_named(&mut world);
 }

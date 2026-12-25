@@ -18,7 +18,6 @@
     clippy::too_many_lines
 )]
 
-mod cli;
 mod client_library;
 mod common;
 mod compaction;
@@ -31,7 +30,6 @@ mod model_provider;
 mod protocol;
 mod session_lifecycle;
 mod session_store;
-mod terminal_front_end;
 mod tools;
 mod turns;
 mod workspace;

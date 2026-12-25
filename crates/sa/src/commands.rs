@@ -285,14 +285,21 @@ async fn session_for_cwd(client: &mut Client) -> Result<Option<String>> {
         .map(str::to_owned))
 }
 
-fn render_history(renderer: &Renderer, events: &[Value]) {
-    for event in events {
+/// the events a history replay shows: everything except the live deltas, which a replay
+/// has no stream to belong to.
+fn history_events(events: &[Value]) -> impl Iterator<Item = &Value> {
+    events.iter().filter(|event| {
         let kind = event["kind"].as_str().unwrap_or_default();
-        // history is replayed as a flat transcript, not a live stream.
-        if kind == "llm.delta" || kind == "tool.delta" {
-            continue;
-        }
-        renderer.event(kind, &event["payload"]);
+        kind != "llm.delta" && kind != "tool.delta"
+    })
+}
+
+fn render_history(renderer: &Renderer, events: &[Value]) {
+    for event in history_events(events) {
+        renderer.event(
+            event["kind"].as_str().unwrap_or_default(),
+            &event["payload"],
+        );
     }
 }
 
@@ -305,20 +312,31 @@ pub fn context(dir: Option<String>) -> Result<()> {
         None => std::env::current_dir().map_err(|e| format!("cannot read cwd: {e}"))?,
     };
     let cwd = std::env::current_dir().ok();
-    let roots = sa_core::workspace::context_roots(&workspace, cwd.as_deref());
+    print!("{}", render_context(&workspace, cwd.as_deref()));
+    Ok(())
+}
 
-    println!("roots, outermost scope first (each scope reads its deployed config, then the directory itself):");
+/// the report `sa context` prints, so a test can read what it would show.
+fn render_context(workspace: &std::path::Path, cwd: Option<&std::path::Path>) -> String {
+    use std::fmt::Write as _;
+
+    let roots = sa_core::workspace::context_roots(workspace, cwd);
+    let mut out = String::new();
+    out.push_str(
+        "roots, outermost scope first (each scope reads its deployed config, then the directory itself):\n",
+    );
     for root in &roots {
-        println!("  {}", root.display());
+        let _ = writeln!(out, "  {}", root.display());
     }
 
-    let files = sa_core::workspace::context_files(&workspace, cwd.as_deref());
+    let files = sa_core::workspace::context_files(workspace, cwd);
     if files.is_empty() {
-        println!("\nno context files found");
+        out.push_str("\nno context files found\n");
     } else {
-        println!("\ncontext files, outermost scope first:");
+        out.push_str("\ncontext files, outermost scope first:\n");
         for file in &files {
-            println!(
+            let _ = writeln!(
+                out,
                 "  {:<18} {} ({} bytes)",
                 file.name,
                 file.path.display(),
@@ -327,11 +345,12 @@ pub fn context(dir: Option<String>) -> Result<()> {
         }
     }
 
-    let skills = sa_core::workspace::skills(&workspace, cwd.as_deref());
+    let skills = sa_core::workspace::skills(workspace, cwd);
     if !skills.is_empty() {
-        println!("\nskills:");
+        out.push_str("\nskills:\n");
         for skill in &skills {
-            println!(
+            let _ = writeln!(
+                out,
                 "  {:<18} {} — {}",
                 skill.name,
                 skill.path.display(),
@@ -339,7 +358,7 @@ pub fn context(dir: Option<String>) -> Result<()> {
             );
         }
     }
-    Ok(())
+    out
 }
 
 // ---- sessions -----------------------------------------------------------
@@ -356,20 +375,24 @@ pub async fn sessions_with(client: &mut Client) -> Result<()> {
         .call("session.list", json!({}))
         .await
         .map_err(|e| format!("session.list failed: {e}"))?;
-    let Some(sessions) = response.as_array() else {
-        println!("no sessions");
-        return Ok(());
+    print!("{}", render_sessions(&response));
+    Ok(())
+}
+
+/// the table `sa sessions` prints, so a test can read what it would show.
+fn render_sessions(response: &Value) -> String {
+    use std::fmt::Write as _;
+
+    let Some(sessions) = response.as_array().filter(|rows| !rows.is_empty()) else {
+        return "no sessions\n".to_owned();
     };
-    if sessions.is_empty() {
-        println!("no sessions");
-        return Ok(());
-    }
-    println!(
-        "{:<38} {:<10} {:<8} {:<6} TITLE",
+    let mut out = format!(
+        "{:<38} {:<10} {:<8} {:<6} TITLE\n",
         "ID", "STATE", "EFFORT", "AGE"
     );
     for session in sessions {
-        println!(
+        let _ = writeln!(
+            out,
             "{:<38} {:<10} {:<8} {:<6} {}",
             session["id"].as_str().unwrap_or("-"),
             session["state"].as_str().unwrap_or("-"),
@@ -378,7 +401,7 @@ pub async fn sessions_with(client: &mut Client) -> Result<()> {
             session["title"].as_str().unwrap_or("-"),
         );
     }
-    Ok(())
+    out
 }
 
 /// how long since the session last changed, in the shortest unit that reads as an age. a
@@ -406,14 +429,21 @@ pub async fn lsp_with(client: &mut Client) -> Result<()> {
         .call("lsp.list", json!({}))
         .await
         .map_err(|e| format!("lsp.list failed: {e}"))?;
-    let Some(servers) = response["servers"].as_array() else {
-        println!("no language servers configured");
-        return Ok(());
+    print!("{}", render_lsp(&response));
+    Ok(())
+}
+
+/// the table `sa lsp` prints, so a test can read what it would show.
+fn render_lsp(response: &Value) -> String {
+    use std::fmt::Write as _;
+
+    let Some(servers) = response["servers"]
+        .as_array()
+        .filter(|rows| !rows.is_empty())
+    else {
+        return "no language servers configured\n".to_owned();
     };
-    if servers.is_empty() {
-        println!("no language servers configured");
-        return Ok(());
-    }
+    let mut out = String::new();
     for server in servers {
         let name = server["name"].as_str().unwrap_or("-");
         let (ink, state) = match (
@@ -428,9 +458,10 @@ pub async fn lsp_with(client: &mut Client) -> Result<()> {
             .as_str()
             .filter(|version| !version.is_empty())
             .map_or_else(String::new, |version| format!(" \x1b[2m({version})\x1b[0m"));
-        println!("{ink}{name:<28}\x1b[0m {state}{version}");
+        let _ = writeln!(out, "{ink}{name:<28}\x1b[0m {state}{version}");
     }
-    println!(
+    let _ = writeln!(
+        out,
         "\nthe table is {}; an entry there is merged over the built-in servers.",
         sa_core::lsp::config_path().display()
     );
@@ -444,8 +475,8 @@ pub async fn lsp_with(client: &mut Client) -> Result<()> {
                 .join(":")
         })
         .unwrap_or_default();
-    println!("searched: {searched}");
-    Ok(())
+    let _ = writeln!(out, "searched: {searched}");
+    out
 }
 
 // ---- mcp ----------------------------------------------------------------
@@ -461,33 +492,40 @@ pub async fn mcp_with(client: &mut Client) -> Result<()> {
         .call("mcp.list", json!({}))
         .await
         .map_err(|e| format!("mcp.list failed: {e}"))?;
+    print!("{}", render_mcp(&response));
+    Ok(())
+}
+
+/// the listing `sa mcp` prints, so a test can read what it would show.
+fn render_mcp(response: &Value) -> String {
+    use std::fmt::Write as _;
+
     let Some(servers) = response.as_array() else {
-        println!("no mcp servers configured");
-        return Ok(());
+        return "no mcp servers configured\n".to_owned();
     };
     if servers.is_empty() {
-        println!(
-            "no mcp servers configured in {}",
+        return format!(
+            "no mcp servers configured in {}\n",
             sa_core::mcp::config_path().display()
         );
-        return Ok(());
     }
+    let mut out = String::new();
     for server in servers {
         let name = server["name"].as_str().unwrap_or("-");
         let transport = server["transport"].as_str().unwrap_or("-");
         if let Some(error) = server["error"].as_str() {
-            println!("{name:<20} {transport:<6} unavailable: {error}");
+            let _ = writeln!(out, "{name:<20} {transport:<6} unavailable: {error}");
         } else {
             let tools = server["tools"].as_array().map_or(0, Vec::len);
-            println!("{name:<20} {transport:<6} {tools} tools");
+            let _ = writeln!(out, "{name:<20} {transport:<6} {tools} tools");
             for tool in server["tools"].as_array().into_iter().flatten() {
                 if let Some(tool) = tool.as_str() {
-                    println!("    {tool}");
+                    let _ = writeln!(out, "    {tool}");
                 }
             }
         }
     }
-    Ok(())
+    out
 }
 
 // ---- run ----------------------------------------------------------------
@@ -1063,6 +1101,9 @@ mod tests {
                 }),
             );
         }
+        // a completed tool clears the live-stream flag it was set by, whatever ended it.
+        assert!(!renderer.streamed.get());
+        assert!(!renderer.mid_line.get());
     }
 
     #[test]
@@ -1086,12 +1127,19 @@ mod tests {
 
     #[test]
     fn history_replay_skips_the_live_deltas() {
-        let renderer = Renderer::default();
         let events = vec![
             json!({"kind": "llm.delta", "payload": {"text": "streamed"}}),
+            json!({"kind": "tool.delta", "payload": {"text": "streamed"}}),
             json!({"kind": "turn.completed", "payload": {"usage": {}}}),
         ];
-        render_history(&renderer, &events);
+        let kinds: Vec<&str> = history_events(&events)
+            .filter_map(|event| event["kind"].as_str())
+            .collect();
+        assert_eq!(
+            kinds,
+            vec!["turn.completed"],
+            "a replay must not print the live deltas again"
+        );
     }
 
     #[tokio::test]
@@ -1133,7 +1181,10 @@ mod tests {
         )
         .expect("write");
 
-        context(Some(dir.path().display().to_string())).expect("context");
+        let shown = render_context(dir.path(), None);
+        assert!(shown.contains("AGENTS.md"), "{shown}");
+        assert!(shown.contains("demo"), "the skill is not listed: {shown}");
+        assert!(shown.contains("SKILL.md"), "{shown}");
     }
 
     #[tokio::test]
@@ -1146,6 +1197,24 @@ mod tests {
         sessions_with(&mut client)
             .await
             .expect("an empty list is fine");
+    }
+
+    #[test]
+    fn a_session_row_carries_its_id_state_and_title() {
+        let shown = render_sessions(&json!([{
+            "id": "7fd3a576",
+            "state": "active",
+            "effort": "high",
+            "title": "work",
+            "updated_at": 0,
+        }]));
+        for field in ["7fd3a576", "active", "high", "work", "STATE", "TITLE"] {
+            assert!(shown.contains(field), "{field} is missing: {shown}");
+        }
+        assert!(
+            render_sessions(&json!([])).contains("no sessions"),
+            "an empty listing must say so"
+        );
     }
 
     #[tokio::test]
@@ -1179,31 +1248,37 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn listing_language_servers_reports_their_state() {
-        let list = json!({"servers": [
+    #[test]
+    fn listing_language_servers_reports_their_state() {
+        let shown = render_lsp(&json!({"servers": [
             {"name": "pyright", "installed": true, "running": true},
             {"name": "zls", "installed": false, "running": false},
-        ], "search_path": ["/usr/bin"]});
-        let (mut client, _server) = daemon(vec![("lsp.list", list)]);
-        lsp_with(&mut client).await.expect("servers");
-
+        ], "search_path": ["/usr/bin"]}));
+        assert!(shown.contains("pyright"), "{shown}");
+        assert!(shown.contains("running"), "{shown}");
+        assert!(shown.contains("zls"), "{shown}");
+        assert!(shown.contains("missing"), "{shown}");
+        assert!(shown.contains("searched: /usr/bin"), "{shown}");
         // no servers is not an error.
-        let (mut client, _server) = daemon(vec![("lsp.list", json!({"servers": []}))]);
-        lsp_with(&mut client).await.expect("empty");
+        assert!(
+            render_lsp(&json!({"servers": []})).contains("no language servers configured"),
+            "an empty table must say so"
+        );
     }
 
-    #[tokio::test]
-    async fn listing_mcp_servers_reports_their_state_and_tools() {
-        let list = json!([
+    #[test]
+    fn listing_mcp_servers_reports_their_state_and_tools() {
+        let shown = render_mcp(&json!([
             {"name": "filesystem", "transport": "stdio", "tools": ["mcp__filesystem__read_file"], "error": null},
             {"name": "broken", "transport": "http", "tools": [], "error": "connection refused"},
-        ]);
-        let (mut client, _server) = daemon(vec![("mcp.list", list)]);
-        mcp_with(&mut client).await.expect("servers");
-
+        ]));
+        assert!(shown.contains("filesystem"), "{shown}");
+        assert!(shown.contains("mcp__filesystem__read_file"), "{shown}");
+        assert!(shown.contains("unavailable: connection refused"), "{shown}");
         // no servers is not an error.
-        let (mut client, _server) = daemon(vec![("mcp.list", json!([]))]);
-        mcp_with(&mut client).await.expect("empty");
+        assert!(
+            render_mcp(&json!([])).contains("no mcp servers configured"),
+            "an empty listing must say so"
+        );
     }
 }

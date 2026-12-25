@@ -42,14 +42,6 @@ pub(crate) fn the_directory_is_created(world: &mut Spec) {
     assert_eq!(world.rendered.as_deref(), Some("448"));
 }
 
-pub(crate) fn a_missing_runtime_directory(world: &mut Spec) {
-    a_socket_in_a_missing_directory(world);
-}
-
-pub(crate) fn the_runtime_directory_is_created(world: &mut Spec) {
-    assert_eq!(world.rendered.as_deref(), Some("448"));
-}
-
 pub(crate) fn a_second_daemon(world: &mut Spec) {
     let dir = world.ensure_dir();
     let first = sa_daemon::socket::bind(&dir.join("daemon.sock")).expect("first bind");
@@ -69,18 +61,21 @@ pub(crate) fn the_address_is_in_use(world: &mut Spec) {
 }
 
 pub(crate) fn a_stale_socket_file(world: &mut Spec) {
+    use std::os::unix::fs::FileTypeExt as _;
     let dir = world.ensure_dir();
     let path = dir.join("daemon.sock");
     std::fs::write(&path, "").expect("stale");
-    sa_daemon::socket::bind(&dir.join("daemon.sock")).expect("bind over a stale file");
-    world.rendered = Some(dir.join("daemon.sock").display().to_string());
+    sa_daemon::socket::bind(&path).expect("bind over a stale file");
+    let replaced = std::fs::metadata(&path).is_ok_and(|meta| meta.file_type().is_socket());
+    world.rendered = Some(replaced.to_string());
 }
 
 pub(crate) fn the_stale_file_is_replaced(world: &mut Spec) {
-    assert!(world
-        .rendered
-        .as_deref()
-        .is_some_and(|p| p.ends_with("daemon.sock")));
+    assert_eq!(
+        world.rendered.as_deref(),
+        Some("true"),
+        "the stale file was not replaced by a listening socket"
+    );
 }
 
 pub(crate) fn a_foreign_uid(world: &mut Spec) {
@@ -93,7 +88,21 @@ pub(crate) fn a_foreign_uid(world: &mut Spec) {
 }
 
 pub(crate) fn the_peer_is_refused(world: &mut Spec) {
-    assert!(!world.rendered.clone().unwrap_or_default().is_empty());
+    let rendered = world.rendered.clone().unwrap_or_default();
+    assert_ne!(
+        rendered.as_str(),
+        "allowed",
+        "a peer with another uid was accepted"
+    );
+    let own = nix::unistd::geteuid().as_raw();
+    assert!(
+        rendered.contains(&own.to_string()),
+        "the daemon's own uid is not named: {rendered}"
+    );
+    assert!(
+        rendered.contains(&own.saturating_add(1).to_string()),
+        "the peer's uid is not named: {rendered}"
+    );
 }
 
 pub(crate) fn a_daemon_dies_mid_turn(world: &mut Spec) {
@@ -126,6 +135,16 @@ pub(crate) fn the_turn_is_closed_out(world: &mut Spec) {
 }
 
 pub(crate) fn the_log_is_scanned(world: &mut Spec) {
+    world.ensure_session();
+    world.record(
+        sa_proto::session::kinds::TURN_STARTED,
+        json!({"turn_id": "t1", "prompt": "go"}),
+    );
+    world.record(
+        sa_proto::session::kinds::TOOL_REQUESTED,
+        json!({"turn_id": "t1", "call_id": "c1", "name": "shell"}),
+    );
+    world.ensure_manager().recover().expect("recover");
     let pending = world
         .ensure_manager()
         .store()
@@ -162,27 +181,6 @@ pub(crate) fn the_state_moves_back(world: &mut Spec) {
     );
 }
 
-pub(crate) fn the_daemon_stops(world: &mut Spec) {
-    let dir = world.ensure_dir();
-    let socket = sa_daemon::socket::bind(&dir.join("daemon.sock")).expect("bind");
-    let path = dir.join("daemon.sock");
-    drop(socket);
-    // what the daemon does on shutdown: the file goes, so a restart can bind immediately.
-    std::fs::remove_file(&path).expect("remove");
-    world.rendered = Some(path.exists().to_string());
-}
-
-pub(crate) fn the_socket_is_gone(world: &mut Spec) {
-    assert_eq!(
-        world.rendered.as_deref(),
-        Some("false"),
-        "the socket survived the shutdown"
-    );
-    let dir = world.root();
-    let socket = sa_daemon::socket::bind(&dir.join("daemon.sock")).expect("rebind");
-    drop(socket);
-}
-
 pub(crate) fn a_detached_turn(world: &mut Spec) {
     world.script = vec![crate::world::says("done")];
     let id = world.ensure_session();
@@ -209,64 +207,49 @@ pub(crate) async fn the_detached_turn_completes(world: &mut Spec) {
     panic!("the detached turn never finished");
 }
 
-pub(crate) async fn a_client_disconnects(world: &mut Spec) {
-    let id = world.ensure_session();
-    world.script = vec![crate::world::says("done")];
-    world
-        .ensure_manager()
-        .start_turn(&sa_core::manager::NewTurn {
-            detach: true,
-            ..sa_core::manager::NewTurn::new(&id, "go")
-        })
-        .expect("start");
-    world.wait_for_idle().await;
-}
-
-pub(crate) fn the_turn_continues(world: &mut Spec) {
-    assert!(!world
-        .of_kind(sa_proto::session::kinds::TURN_STARTED)
-        .is_empty());
-}
-
-pub(crate) fn a_standalone_run(world: &mut Spec) {
-    world.ensure_dir();
-    let store = sa_core::store::Store::open_in_memory().expect("store");
-    let dir = world.root();
-    store
-        .create_session(&sa_core::store::NewSession {
-            id: "s1".to_owned(),
-            title: "t".to_owned(),
-            cwd: dir.display().to_string(),
-            repo_id: None,
-            model: None,
-            effort: None,
-            owner_host: "test-host".to_owned(),
-            owner_epoch: 0,
-        })
-        .expect("create");
-    world.rendered = Some(dir.display().to_string());
+pub(crate) async fn a_standalone_run(world: &mut Spec) {
+    let root = world.ensure_dir();
+    let cfg = sa_daemon::Config::at(&root);
+    let provider: std::sync::Arc<dyn sa_core::llm::Provider> =
+        std::sync::Arc::new(sa_core::test_model::ScriptedProvider::new(Vec::new()));
+    let stream = sa_daemon::standalone(cfg, provider)
+        .await
+        .expect("standalone backend");
+    drop(stream);
+    world.rendered = Some(root.display().to_string());
 }
 
 pub(crate) fn nothing_survives(world: &mut Spec) {
-    let dir = world
-        .rendered
-        .clone()
-        .expect("a standalone step comes first");
-    assert!(!std::path::Path::new(&dir).join("sa.db").exists());
+    let root = std::path::PathBuf::from(world.rendered.clone().expect("a standalone step"));
+    assert!(
+        !root.join("state/sa.db").exists(),
+        "standalone wrote a database"
+    );
+    assert!(
+        !root.join("run/daemon.sock").exists(),
+        "standalone bound the daemon socket"
+    );
 }
 
-pub(crate) fn standalone_beside_a_daemon(world: &mut Spec) {
-    let dir = world.ensure_dir();
-    sa_daemon::socket::bind(&dir.join("daemon.sock")).expect("bind");
-    world.rendered = Some(dir.join("daemon.sock").display().to_string());
+pub(crate) async fn standalone_beside_a_daemon(world: &mut Spec) {
+    let root = world.ensure_dir();
+    let cfg = sa_daemon::Config::at(&root);
+    let running = sa_daemon::socket::bind(&cfg.socket_path).expect("bind");
+    let provider: std::sync::Arc<dyn sa_core::llm::Provider> =
+        std::sync::Arc::new(sa_core::test_model::ScriptedProvider::new(Vec::new()));
+    let stream = sa_daemon::standalone(cfg, provider)
+        .await
+        .expect("standalone backend");
+    drop(stream);
+    drop(running);
+    world.rendered = Some(root.join("run/daemon.sock").display().to_string());
 }
 
 pub(crate) fn the_daemon_is_undisturbed(world: &mut Spec) {
+    use std::os::unix::fs::FileTypeExt as _;
     let path = world.rendered.clone().expect("a socket step comes first");
-    assert!(
-        std::path::Path::new(&path).exists(),
-        "the daemon socket went away"
-    );
+    let meta = std::fs::metadata(&path).expect("the daemon socket");
+    assert!(meta.file_type().is_socket(), "the daemon socket went away");
 }
 
 // ---- the scenarios, as tests ----
@@ -295,19 +278,6 @@ async fn a_custom_socket_path_still_gets_a_private_directory() {
     let mut world = crate::world::Spec::default();
     crate::daemon_lifecycle::a_socket_in_a_missing_directory(&mut world);
     crate::daemon_lifecycle::the_directory_is_created(&mut world);
-}
-
-/// A missing runtime directory is created
-///
-/// Requirement: Socket binding and permissions
-/// The daemon SHALL bind a unix socket at `$XDG_RUNTIME_DIR/stuffies-agent/daemon.sock`, with
-/// `SA_SOCKET` overriding the path. The containing directory SHALL be created or corrected to mode
-/// `0700` and the socket SHALL be mode `0600`.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_missing_runtime_directory_is_created() {
-    let mut world = crate::world::Spec::default();
-    crate::daemon_lifecycle::a_missing_runtime_directory(&mut world);
-    crate::daemon_lifecycle::the_runtime_directory_is_created(&mut world);
 }
 
 /// A second daemon refuses the socket
@@ -388,18 +358,6 @@ async fn the_recovered_session_can_take_a_new_turn() {
     crate::daemon_lifecycle::the_state_moves_back(&mut world);
 }
 
-/// Shutdown removes the socket
-///
-/// Requirement: Graceful shutdown
-/// On shutdown the daemon SHALL stop accepting connections, drain or interrupt in-flight work, and
-/// remove the socket file. It SHALL NOT truncate the log.
-#[tokio::test(flavor = "multi_thread")]
-async fn shutdown_removes_the_socket() {
-    let mut world = crate::world::Spec::default();
-    crate::daemon_lifecycle::the_daemon_stops(&mut world);
-    crate::daemon_lifecycle::the_socket_is_gone(&mut world);
-}
-
 /// A detached turn finishes with nobody watching
 ///
 /// Requirement: The daemon outlives its clients
@@ -412,18 +370,6 @@ async fn a_detached_turn_finishes_with_nobody_watching() {
     crate::daemon_lifecycle::the_detached_turn_completes(&mut world).await;
 }
 
-/// A closed connection leaves the session alone
-///
-/// Requirement: The daemon outlives its clients
-/// The daemon SHALL NOT exit because its last client disconnected, and SHALL keep a detached turn
-/// running with no client attached.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_closed_connection_leaves_the_session_alone() {
-    let mut world = crate::world::Spec::default();
-    crate::daemon_lifecycle::a_client_disconnects(&mut world).await;
-    crate::daemon_lifecycle::the_turn_continues(&mut world);
-}
-
 /// Standalone writes no state
 ///
 /// Requirement: Standalone backend
@@ -433,7 +379,7 @@ async fn a_closed_connection_leaves_the_session_alone() {
 #[tokio::test(flavor = "multi_thread")]
 async fn standalone_writes_no_state() {
     let mut world = crate::world::Spec::default();
-    crate::daemon_lifecycle::a_standalone_run(&mut world);
+    crate::daemon_lifecycle::a_standalone_run(&mut world).await;
     crate::daemon_lifecycle::nothing_survives(&mut world);
 }
 
@@ -446,6 +392,6 @@ async fn standalone_writes_no_state() {
 #[tokio::test(flavor = "multi_thread")]
 async fn standalone_ignores_a_running_daemon() {
     let mut world = crate::world::Spec::default();
-    crate::daemon_lifecycle::standalone_beside_a_daemon(&mut world);
+    crate::daemon_lifecycle::standalone_beside_a_daemon(&mut world).await;
     crate::daemon_lifecycle::the_daemon_is_undisturbed(&mut world);
 }

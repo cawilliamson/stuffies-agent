@@ -34,6 +34,7 @@ workspace = true
 
 [dev-dependencies]
 rusqlite.workspace = true
+sa-client.workspace = true
 tempfile = "3"
 
 # the spec tree is a test binary like any other: every scenario is a `#[tokio::test]` in the

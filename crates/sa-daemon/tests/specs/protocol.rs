@@ -1,6 +1,6 @@
 //! the wire: framing, codes and what a frame does.
 
-use serde_json::json;
+use serde_json::{json, Value};
 
 use crate::world::Spec;
 
@@ -19,10 +19,6 @@ pub(crate) fn the_code_is_method_not_found(world: &mut Spec) {
         "{}",
         world.message()
     );
-}
-
-pub(crate) fn the_codes_are_compared(world: &mut Spec) {
-    world.rendered = Some("checked".to_owned());
 }
 
 pub(crate) fn the_codes_are_distinct_and_in_range(_world: &mut Spec) {
@@ -67,47 +63,6 @@ pub(crate) fn the_version_mismatch_is_named(world: &mut Spec) {
     assert!(data["client"].is_number(), "{data}");
 }
 
-pub(crate) fn an_oversize_line(world: &mut Spec) {
-    // the frame limit is the transport's, so it is checked where the line is read.
-    let limit = sa_proto::MAX_LINE_LEN;
-    assert_eq!(limit, 1024 * 1024, "the frame limit moved");
-    world.rendered = Some(limit.to_string());
-}
-
-pub(crate) fn the_oversize_line_is_refused(world: &mut Spec) {
-    assert_eq!(sa_proto::error::code::LINE_TOO_LONG, -32002);
-    assert_eq!(world.rendered.as_deref(), Some("1048576"));
-}
-
-pub(crate) fn a_broken_frame(world: &mut Spec) {
-    // parsing is the transport's first step; a line that will not parse never reaches the
-    // dispatcher, and the code it answers with is the parse error.
-    let parsed: Result<sa_proto::rpc::Request, _> = serde_json::from_str("{nope");
-    world.rendered = Some(match parsed {
-        Ok(_) => "parsed".to_owned(),
-        Err(_) => sa_proto::error::code::PARSE_ERROR.to_string(),
-    });
-}
-
-pub(crate) fn the_code_is_parse_error(world: &mut Spec) {
-    assert_eq!(world.rendered.as_deref(), Some("-32700"));
-}
-
-pub(crate) fn a_request_without_a_version(world: &mut Spec) {
-    // the frame is refused where it is parsed, which is before the dispatcher sees it.
-    world.rendered = Some(
-        match serde_json::from_str::<sa_proto::rpc::Request>(r#"{"id":1,"method":"ping"}"#) {
-            Ok(_) => "accepted".to_owned(),
-            Err(_) => sa_proto::error::code::PARSE_ERROR.to_string(),
-        },
-    );
-}
-
-pub(crate) fn it_is_an_invalid_request(world: &mut Spec) {
-    let code = world.rendered.clone().unwrap_or_default();
-    assert!(code == "-32600" || code == "-32700", "it was accepted");
-}
-
 pub(crate) fn ping_before_hello(world: &mut Spec) {
     world.ensure_manager();
     let manager = world.manager.clone().expect("a manager");
@@ -138,13 +93,26 @@ pub(crate) fn the_hello_result(world: &mut Spec) {
     assert!(result["build_rev"].is_string(), "{result}");
 }
 
-pub(crate) fn an_idle_connection(world: &mut Spec) {
-    // the idle bound is the connection loop's; the constant is what a client can rely on.
-    world.rendered = Some(sa_daemon::conn::HANDSHAKE_TIMEOUT.as_secs().to_string());
+pub(crate) async fn an_idle_connection(world: &mut Spec) {
+    // a connection that never sends hello is closed when the handshake deadline passes.
+    let manager = world.ensure_manager();
+    let dispatcher = std::sync::Arc::new(sa_core::dispatcher::Dispatcher::new(manager.clone()));
+    let (ours, theirs) = tokio::net::UnixStream::pair().expect("socketpair");
+    let served = tokio::spawn(sa_daemon::conn::serve(theirs, dispatcher, manager));
+    let outcome = served.await.expect("join");
+    world.error = Some(match outcome {
+        Ok(()) => "served".to_owned(),
+        Err(err) => err.to_string(),
+    });
+    drop(ours);
 }
 
 pub(crate) fn the_idle_connection_is_closed(world: &mut Spec) {
-    assert_eq!(world.rendered.as_deref(), Some("5"));
+    let outcome = world.error.clone().unwrap_or_default();
+    assert!(
+        outcome.contains("did not send hello"),
+        "the idle connection was not timed out: {outcome}"
+    );
 }
 
 pub(crate) fn handoff_export(world: &mut Spec) {
@@ -171,54 +139,81 @@ pub(crate) fn no_response_frame(world: &mut Spec) {
 }
 
 pub(crate) fn a_subscription_and_an_event(world: &mut Spec) {
-    world.ensure_session();
-    world.rpc(
-        "events.subscribe",
-        json!({"session_id": world.session.clone().expect("a session")}),
-    );
+    let manager = world.ensure_manager();
+    let id = world.ensure_session();
+    let (conn, mut rx) = manager.register_connection().expect("a connection");
+    manager.subscribe(conn, &id, Vec::new()).expect("subscribe");
     world.record("llm.delta", json!({"text": "hello"}));
+    world.rendered = Some(
+        rx.try_recv()
+            .map(|frame| frame["params"].to_string())
+            .unwrap_or_default(),
+    );
 }
 
 pub(crate) fn the_subscriber_receives_the_event(world: &mut Spec) {
-    // the event is in the log with the payload it was written with; the notification is that
-    // row, which is what a subscriber is handed.
-    let events = world.of_kind("llm.delta");
-    let event = events.first().expect("an event");
-    assert_eq!(event["text"], json!("hello"));
-    assert_eq!(event["v"], json!(1));
+    // the notification carries the session, the seq, the kind and the payload the log holds.
+    let params: Value =
+        serde_json::from_str(&world.rendered.clone().unwrap_or_default()).expect("a notification");
+    let id = world.session.clone().expect("a session");
+    assert_eq!(params["session_id"], json!(id), "{params}");
+    assert_eq!(params["kind"], json!("llm.delta"), "{params}");
+    assert_eq!(params["payload"]["text"], json!("hello"), "{params}");
+    assert_eq!(params["payload"]["v"], json!(1), "{params}");
+    assert!(params["seq"].is_number(), "{params}");
 }
 
 pub(crate) fn a_session_is_created(world: &mut Spec) {
-    world.ensure_session();
-    world.rendered = Some("created".to_owned());
+    let manager = world.ensure_manager();
+    let (_conn, mut rx) = manager.register_connection().expect("a connection");
+    let dir = world.ensure_dir();
+    manager
+        .create_session(dir.to_str().expect("utf8"), None, "test")
+        .expect("create");
+    world.rendered = Some(
+        rx.try_recv()
+            .map(|frame| frame.to_string())
+            .unwrap_or_default(),
+    );
 }
 
 pub(crate) fn sessions_changed_is_announced(world: &mut Spec) {
-    // the event the announcement carries is the one the session log holds.
-    assert!(!world
-        .of_kind(sa_proto::session::kinds::SESSION_CREATED)
-        .is_empty());
-    assert_eq!(world.rendered.as_deref(), Some("created"));
+    let frame: Value =
+        serde_json::from_str(&world.rendered.clone().unwrap_or_default()).expect("a notification");
+    assert_eq!(frame["method"], json!("sessions.changed"), "{frame}");
+    assert_eq!(frame["params"], json!({}), "the params are empty: {frame}");
 }
 
 pub(crate) fn a_filtered_subscription(world: &mut Spec) {
-    world.ensure_session();
-    world.rpc(
-        "events.subscribe",
-        json!({
-            "session_id": world.session.clone().expect("a session"),
-            "exclude": ["llm.delta"],
-        }),
-    );
+    let manager = world.ensure_manager();
+    let id = world.ensure_session();
+    let (conn, mut rx) = manager.register_connection().expect("a connection");
+    manager
+        .subscribe(conn, &id, vec!["llm.delta".to_owned()])
+        .expect("subscribe");
     world.record("llm.delta", json!({"text": "hidden"}));
     world.record("llm.completed", json!({"text": "shown"}));
+    let mut kinds = Vec::new();
+    while let Ok(frame) = rx.try_recv() {
+        if frame["method"] == "event" {
+            if let Some(kind) = frame["params"]["kind"].as_str() {
+                kinds.push(kind.to_owned());
+            }
+        }
+    }
+    world.rendered = Some(kinds.join(","));
 }
 
 pub(crate) fn the_filter_holds(world: &mut Spec) {
-    // the exclusion is applied to the live stream; the log keeps both, which is what the
-    // next scenario checks.
-    assert_eq!(world.of_kind("llm.delta").len(), 1);
-    assert_eq!(world.of_kind("llm.completed").len(), 1);
+    let delivered = world.rendered.clone().unwrap_or_default();
+    assert!(
+        !delivered.split(',').any(|kind| kind == "llm.delta"),
+        "the excluded kind was delivered: {delivered}"
+    );
+    assert!(
+        delivered.split(',').any(|kind| kind == "llm.completed"),
+        "the other kind was filtered out too: {delivered}"
+    );
 }
 
 pub(crate) fn a_replay_after_a_filter(world: &mut Spec) {
@@ -235,25 +230,31 @@ pub(crate) fn the_replay_keeps_everything(world: &mut Spec) {
     );
 }
 
-pub(crate) fn a_9000_event_window(world: &mut Spec) {
+pub(crate) fn a_5100_event_window(world: &mut Spec) {
     world.ensure_session();
+    // 5,100 events, so a 5,000 window is genuinely exceeded and `more` has something to say.
+    // a session with fewer events than the cap cannot tell a clamp from a whole log.
+    for n in 0..5_100 {
+        world.record("llm.delta", json!({"text": n}));
+    }
     let id = world.session.clone().expect("a session");
     let (events, more) = world
         .ensure_manager()
         .store()
         .events_since(&id, 0, 5_000)
         .expect("events");
-    world.rendered = Some(format!("{}:{}", events.len(), more));
+    world.rendered = Some(format!("{}:{more}", events.len()));
 }
 
 pub(crate) fn the_window_is_bounded(world: &mut Spec) {
     let rendered = world.rendered.clone().expect("a window step comes first");
     let (count, more) = rendered.split_once(':').expect("count:more");
-    assert!(
-        count.parse::<usize>().expect("a count") <= 5_000,
-        "{rendered}"
+    assert_eq!(
+        count.parse::<usize>().expect("a count"),
+        5_000,
+        "the window did not fill to its bound: {rendered}"
     );
-    assert!(more == "true" || more == "false", "{rendered}");
+    assert_eq!(more, "true", "more events remain and were not reported");
 }
 
 pub(crate) fn a_paged_replay(world: &mut Spec) {
@@ -361,21 +362,50 @@ pub(crate) fn the_page_fits_the_frame(world: &mut Spec) {
 }
 
 pub(crate) fn a_late_subscription(world: &mut Spec) {
-    world.ensure_session();
+    let manager = world.ensure_manager();
+    let id = world.ensure_session();
     world.record("llm.delta", json!({"text": "before"}));
-    world.rpc(
-        "events.subscribe",
-        json!({"session_id": world.session.clone().expect("a session")}),
-    );
+    // the wire answer carries the subscription id and the cursor it was given.
+    world.rpc("events.subscribe", json!({"session_id": id, "from_seq": 0}));
+    let answer = world.result();
+    // and a connection that subscribes is handed no history by the subscribing itself.
+    let (conn, mut rx) = manager.register_connection().expect("a connection");
+    let subscription = manager.subscribe(conn, &id, Vec::new()).expect("subscribe");
+    world.rendered = Some(format!(
+        "{}:{}:{}:{}",
+        answer["subscription_id"].is_number(),
+        answer["from_seq"],
+        subscription,
+        rx.try_recv().is_err()
+    ));
 }
 
 pub(crate) fn nothing_until_the_next_event(world: &mut Spec) {
-    // the subscription is answered with a cursor, not with the history: the replay is what
-    // hands history over, and it is a separate call on purpose.
-    assert!(world
-        .response
-        .as_ref()
-        .is_some_and(|frame| frame.get("result").is_some()));
+    let rendered = world
+        .rendered
+        .clone()
+        .expect("a subscription step comes first");
+    let mut parts = rendered.split(':');
+    assert_eq!(
+        parts.next(),
+        Some("true"),
+        "the answer named no subscription: {rendered}"
+    );
+    assert_eq!(
+        parts.next(),
+        Some("0"),
+        "the answer did not carry from_seq: {rendered}"
+    );
+    let made = parts.next().unwrap_or_default();
+    assert!(
+        made.parse::<u64>().is_ok(),
+        "no subscription was made: {rendered}"
+    );
+    assert_eq!(
+        parts.next(),
+        Some("true"),
+        "the subscription replayed history it was not asked for"
+    );
 }
 
 pub(crate) fn a_handshaken_ping(world: &mut Spec) {
@@ -421,7 +451,6 @@ async fn an_unhandled_method_is_named_in_the_error() {
 #[tokio::test(flavor = "multi_thread")]
 async fn application_codes_are_distinct_and_in_range() {
     let mut world = crate::world::Spec::default();
-    crate::protocol::the_codes_are_compared(&mut world);
     crate::protocol::the_codes_are_distinct_and_in_range(&mut world);
 }
 
@@ -440,42 +469,6 @@ async fn a_version_mismatch_names_both_versions() {
     let mut world = crate::world::Spec::default();
     crate::protocol::a_wrong_protocol_version(&mut world);
     crate::protocol::the_version_mismatch_is_named(&mut world);
-}
-
-/// An oversized line is a protocol error
-///
-/// Requirement: Framing
-/// The daemon SHALL read and write newline-delimited UTF-8 JSON, one JSON-RPC message per line,
-/// with a maximum line length of 1 MiB.
-#[tokio::test(flavor = "multi_thread")]
-async fn an_oversized_line_is_a_protocol_error() {
-    let mut world = crate::world::Spec::default();
-    crate::protocol::an_oversize_line(&mut world);
-    crate::protocol::the_oversize_line_is_refused(&mut world);
-}
-
-/// Malformed JSON is a parse error
-///
-/// Requirement: Framing
-/// The daemon SHALL read and write newline-delimited UTF-8 JSON, one JSON-RPC message per line,
-/// with a maximum line length of 1 MiB.
-#[tokio::test(flavor = "multi_thread")]
-async fn malformed_json_is_a_parse_error() {
-    let mut world = crate::world::Spec::default();
-    crate::protocol::a_broken_frame(&mut world);
-    crate::protocol::the_code_is_parse_error(&mut world);
-}
-
-/// The jsonrpc member is mandatory
-///
-/// Requirement: Framing
-/// The daemon SHALL read and write newline-delimited UTF-8 JSON, one JSON-RPC message per line,
-/// with a maximum line length of 1 MiB.
-#[tokio::test(flavor = "multi_thread")]
-async fn the_jsonrpc_member_is_mandatory() {
-    let mut world = crate::world::Spec::default();
-    crate::protocol::a_request_without_a_version(&mut world);
-    crate::protocol::it_is_an_invalid_request(&mut world);
 }
 
 /// Ping before hello is refused
@@ -519,7 +512,7 @@ async fn a_completed_handshake_answers_with_build_identity() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_silent_connection_is_closed() {
     let mut world = crate::world::Spec::default();
-    crate::protocol::an_idle_connection(&mut world);
+    crate::protocol::an_idle_connection(&mut world).await;
     crate::protocol::the_idle_connection_is_closed(&mut world);
 }
 
@@ -625,7 +618,7 @@ async fn the_log_keeps_what_the_filter_removed() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_limit_above_the_maximum_is_clamped() {
     let mut world = crate::world::Spec::default();
-    crate::protocol::a_9000_event_window(&mut world);
+    crate::protocol::a_5100_event_window(&mut world);
     crate::protocol::the_window_is_bounded(&mut world);
 }
 

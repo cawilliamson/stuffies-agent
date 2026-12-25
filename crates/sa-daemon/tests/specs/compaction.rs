@@ -236,14 +236,28 @@ pub(crate) fn the_originals_survive(world: &mut Spec) {
         .next()
         .expect("a compaction");
     let to_seq = applied["to_seq"].as_u64().expect("to_seq");
-    let inside = world
+    let inside: Vec<_> = world
         .events()
         .into_iter()
         .filter(|event| event.seq <= to_seq)
-        .count();
+        .collect();
+    // the originals are still there, whole: the prompt that opened the first turn and the
+    // tool result that was folded away are readable in the log the operator replays.
     assert!(
-        inside > 0,
-        "the summarised events were dropped from the log"
+        inside.iter().any(|event| {
+            event.kind == sa_proto::session::kinds::TURN_STARTED
+                && event.payload["prompt"] == json!("step 0")
+        }),
+        "the first turn's prompt was dropped from the log"
+    );
+    assert!(
+        inside.iter().any(|event| {
+            event.kind == sa_proto::session::kinds::TOOL_COMPLETED
+                && event.payload["output"]
+                    .as_str()
+                    .is_some_and(|output| output.len() == 3_000)
+        }),
+        "the summarised tool output was dropped from the log"
     );
 }
 
@@ -261,10 +275,35 @@ pub(crate) async fn a_turn_after_compaction(world: &mut Spec) {
 }
 
 pub(crate) fn the_request_carries_the_summary(world: &mut Spec) {
-    // the summary is in the log as its own event, which is what the next request is built
-    // from; the originals stay for replay but are not resent.
-    let applied = world.of_kind(sa_proto::session::kinds::COMPACTION_APPLIED);
-    assert!(!applied.is_empty(), "no summary to carry");
+    // the request the next turn actually sent, not the log: the summary has to reach the
+    // model, and the only proof of that is what went on the wire.
+    let provider = world.provider.as_ref().expect("a provider");
+    let seen = provider.seen_requests();
+    let last = seen.last().expect("the turn's request");
+    let texts = user_texts(last);
+    assert!(
+        texts.iter().any(|text| text.contains("summary")),
+        "the request did not carry the summary: {texts:?}"
+    );
+}
+
+/// the text of every user message in a recorded request.
+fn user_texts(request: &sa_core::rig_core::completion::CompletionRequest) -> Vec<String> {
+    use sa_core::rig_core::completion::{message::UserContent, Message};
+    request
+        .chat_history
+        .iter()
+        .flat_map(|message| match &**message {
+            Message::User { content } => content
+                .iter()
+                .filter_map(|part| match part {
+                    UserContent::Text(text) => Some(text.text.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+            _ => Vec::new(),
+        })
+        .collect()
 }
 
 pub(crate) async fn a_died_summarisation(world: &mut Spec) {

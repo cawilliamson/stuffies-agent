@@ -34,6 +34,7 @@ impl Daemon {
         let child = Command::new(daemon_bin())
             .env("SA_SOCKET", &socket)
             .env("XDG_RUNTIME_DIR", dir.path())
+            .env("XDG_CONFIG_HOME", dir.path().join("config"))
             .env("SA_STATE_DIR", dir.path().join("state"))
             .env("SA_TOKEN_FILE", &token)
             // a closed port, so a turn fails on the connection rather than the internet.
@@ -69,6 +70,30 @@ impl Drop for Daemon {
 fn hello_line() -> String {
     r#"{"jsonrpc":"2.0","id":1,"method":"hello","params":{"protocol":1,"client":"test","client_version":"0"}}"#
         .to_owned()
+}
+
+/// `sa --version` names the package version and the commit the binary was built from.
+#[test]
+fn version_names_the_build_commit() {
+    let out = Command::new(SA)
+        .arg("--version")
+        .output()
+        .expect("run sa --version");
+
+    assert!(
+        out.status.success(),
+        "sa --version failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains(env!("CARGO_PKG_VERSION")),
+        "the package version is missing: {stdout}"
+    );
+    assert!(
+        stdout.contains(sa_proto::BUILD_REV),
+        "the build commit is missing: {stdout}"
+    );
 }
 
 #[test]
@@ -281,6 +306,185 @@ fn no_subcommand_attaches_to_the_most_recent_session() {
         stdout.contains("attached to"),
         "expected the attach banner, got: {stdout}"
     );
+}
+
+/// the id the attach banner names, so a test can compare two sessions.
+fn attached_id(stdout: &str) -> String {
+    stdout
+        .split("attached to ")
+        .nth(1)
+        .and_then(|rest| rest.split('.').next())
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// runs `sa` in the daemon's world with a closed stdin, and returns its stdout.
+fn sa(daemon: &Daemon, work: &std::path::Path, args: &[&str]) -> String {
+    let out = Command::new(SA)
+        .args(args)
+        .env("SA_SOCKET", &daemon.socket)
+        .current_dir(work)
+        .stdin(Stdio::null())
+        .output()
+        .expect("run sa");
+    assert!(
+        out.status.success(),
+        "sa {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// every subcommand the requirement names is one the binary offers.
+#[test]
+fn every_subcommand_is_a_client_except_daemon() {
+    let out = Command::new(SA)
+        .arg("--help")
+        .output()
+        .expect("run sa --help");
+    assert!(out.status.success(), "sa --help failed");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    for command in [
+        "attach", "context", "lsp", "mcp", "ping", "rpc", "run", "sessions",
+    ] {
+        assert!(
+            stdout.contains(command),
+            "{command} is missing from --help: {stdout}"
+        );
+    }
+}
+
+/// the context report needs no daemon: it reads the directory itself.
+#[test]
+fn context_is_inspectable_before_a_session_exists() {
+    let work = tempfile::tempdir().expect("workdir");
+    std::fs::write(work.path().join("AGENTS.md"), "be brief").expect("write");
+    let out = Command::new(SA)
+        .args(["context", "--dir", work.path().to_str().expect("utf8")])
+        .current_dir(work.path())
+        .env("XDG_CONFIG_HOME", work.path().join("config"))
+        .output()
+        .expect("run sa context");
+    assert!(
+        out.status.success(),
+        "sa context failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("AGENTS.md"), "{stdout}");
+}
+
+/// the listing names each session's id, state and title, with the age as its own column.
+#[test]
+fn sessions_are_listed_with_their_state() {
+    let daemon = Daemon::start();
+    let work = tempfile::tempdir().expect("workdir");
+    let id = attached_id(&sa(&daemon, work.path(), &[]));
+    assert!(!id.is_empty(), "the attach banner named no session");
+
+    let stdout = sa(&daemon, work.path(), &["sessions"]);
+    assert!(stdout.contains(&id), "{stdout}");
+    assert!(stdout.contains("active"), "{stdout}");
+    assert!(stdout.contains("STATE"), "{stdout}");
+    let title = work
+        .path()
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    assert!(
+        stdout.contains(&title),
+        "the title is the directory: {stdout}"
+    );
+}
+
+/// a directory's session is reused; `--new` is the only way to get a second one.
+#[test]
+fn a_new_session_is_explicit() {
+    let daemon = Daemon::start();
+    let work = tempfile::tempdir().expect("workdir");
+    let first = attached_id(&sa(&daemon, work.path(), &[]));
+    let fresh = attached_id(&sa(&daemon, work.path(), &["attach", "--new"]));
+    assert!(!fresh.is_empty(), "--new named no session");
+    assert_ne!(fresh, first, "--new reused the session it was told to skip");
+}
+
+/// a session id the daemon does not know is refused, and named.
+#[test]
+fn an_unknown_session_id_is_refused() {
+    let daemon = Daemon::start();
+    let out = Command::new(SA)
+        .args(["attach", "--session", "nope"])
+        .env("SA_SOCKET", &daemon.socket)
+        .stdin(Stdio::null())
+        .output()
+        .expect("run sa attach");
+    assert!(!out.status.success(), "an unknown session must not attach");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("nope"), "the id is not named: {stderr}");
+}
+
+/// the language server table is listed with each server's state and where it was searched for.
+#[test]
+fn a_missing_server_says_why() {
+    let daemon = Daemon::start();
+    let work = tempfile::tempdir().expect("workdir");
+    let stdout = sa(&daemon, work.path(), &["lsp"]);
+    assert!(stdout.contains("rust-analyzer"), "{stdout}");
+    assert!(
+        stdout.contains("missing") || stdout.contains("installed"),
+        "no server was given a state: {stdout}"
+    );
+    assert!(stdout.contains("searched:"), "{stdout}");
+}
+
+/// with no mcp config, the listing says so rather than failing.
+#[test]
+fn an_absent_mcp_config_lists_no_servers() {
+    let daemon = Daemon::start();
+    let work = tempfile::tempdir().expect("workdir");
+    let stdout = sa(&daemon, work.path(), &["mcp"]);
+    assert!(stdout.contains("no mcp servers configured"), "{stdout}");
+}
+
+/// there is no `sa init`: the daemon makes its own runtime and state directories.
+#[test]
+fn first_run_needs_no_setup() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let runtime = dir.path().join("run/nested");
+    let state = dir.path().join("state/nested");
+    let token = dir.path().join("token");
+    std::fs::write(&token, "test-token").expect("write token");
+    let socket = runtime.join("stuffies-agent").join("daemon.sock");
+
+    let mut child = Command::new(daemon_bin())
+        .env("XDG_RUNTIME_DIR", &runtime)
+        .env_remove("SA_SOCKET")
+        .env("SA_STATE_DIR", &state)
+        .env("XDG_CONFIG_HOME", dir.path().join("config"))
+        .env("SA_TOKEN_FILE", &token)
+        .env("OPENAI_API_ENDPOINT", "http://127.0.0.1:1/v1")
+        .env_remove("OPENAI_API_TOKEN")
+        .stderr(Stdio::null())
+        .stdout(Stdio::null())
+        .spawn()
+        .expect("spawn daemon");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline && !socket.exists() {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        socket.exists(),
+        "the daemon did not create its runtime directory at {}",
+        socket.display()
+    );
+    assert!(
+        state.join("sa.db").exists(),
+        "the daemon did not create its state directory at {}",
+        state.display()
+    );
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 /// a turn that never reached its own end is a failure, and the exit status is the only way

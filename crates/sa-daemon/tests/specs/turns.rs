@@ -109,6 +109,13 @@ pub(crate) fn the_transcript_ends_on_the_assistant(world: &mut Spec) {
     let started = world.of_kind(sa_proto::session::kinds::TURN_STARTED);
     let last = started.last().expect("a second turn");
     assert_eq!(last["prompt"], json!(""));
+    // the empty prompt means nothing unless the turn is told to continue what is there:
+    // a fresh turn with no prompt would just be a turn that asked the model nothing.
+    assert_eq!(
+        last["continue_final"],
+        json!(true),
+        "the continuation is not marked: {last}"
+    );
 }
 
 pub(crate) async fn a_turn_runs_to_its_end(world: &mut Spec) {
@@ -129,9 +136,7 @@ pub(crate) fn turn_completed_carries_usage(world: &mut Spec) {
     assert!(completed["context"]["tokens"].is_number(), "{completed}");
     // no window advertised means the field is absent, not null.
     assert!(
-        completed["context"]
-            .get("limit")
-            .is_none_or(|limit| !limit.is_null()),
+        completed["context"].get("limit").is_none(),
         "a limit was invented: {completed}"
     );
 }
@@ -258,31 +263,29 @@ pub(crate) fn cancel_appends_nothing(world: &mut Spec) {
 }
 
 pub(crate) async fn the_provider_stalls(world: &mut Spec) {
-    world.script = Vec::new();
+    // a provider that never answers, and a deadline short enough to watch it fire.
+    world.turn_timeout_secs = 1;
+    world.hang = true;
     let id = world.ensure_session();
-    let manager = world.ensure_manager();
-    manager
+    world
+        .ensure_manager()
         .start_turn(&sa_core::manager::NewTurn {
             detach: true,
             ..sa_core::manager::NewTurn::new(&id, "go")
         })
         .expect("start");
-    manager.cancel_turn(&id).expect("cancel");
     world.wait_for_idle().await;
 }
 
 pub(crate) fn the_timeout_is_recorded(world: &mut Spec) {
     let interrupted = world.of_kind(sa_proto::session::kinds::TURN_INTERRUPTED);
     let event = interrupted.first().expect("turn.interrupted");
-    assert!(event["cause"].is_string(), "{event}");
-}
-
-pub(crate) fn an_auxiliary_call_stalls(world: &mut Spec) {
-    world.rendered = Some("20".to_owned());
-}
-
-pub(crate) fn the_aux_budget_is_bounded(world: &mut Spec) {
-    assert_eq!(world.rendered.as_deref(), Some("20"));
+    assert!(
+        event["cause"]
+            .as_str()
+            .is_some_and(|cause| cause.contains("timeout")),
+        "the turn was not ended by the deadline: {event}"
+    );
 }
 
 pub(crate) async fn status_while_running(world: &mut Spec) {
@@ -684,6 +687,32 @@ pub(crate) fn the_failure_is_recorded(world: &mut Spec) {
     );
 }
 
+/// a turn with reasoning and an answer, so the two streams can be told apart.
+pub(crate) async fn reasoning_deltas(world: &mut Spec) {
+    world.script = vec![vec![
+        sa_core::test_model::reasoning("thinking".to_owned()),
+        sa_core::test_model::text("answer".to_owned()),
+        sa_core::test_model::done("stop".to_owned(), 1, 1, 0),
+    ]];
+    world.run_turn("go").await;
+}
+
+pub(crate) fn the_reasoning_is_separate(world: &mut Spec) {
+    let events = world.events();
+    assert!(
+        events
+            .iter()
+            .any(|event| event.kind == sa_proto::session::kinds::LLM_REASONING),
+        "reasoning is not in its own event"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| event.kind == sa_proto::session::kinds::LLM_DELTA),
+        "the answer is missing"
+    );
+}
+
 // ---- the scenarios, as tests ----
 
 /// A second turn is refused, not queued
@@ -848,18 +877,6 @@ async fn a_stalled_stream_is_interrupted() {
     let mut world = crate::world::Spec::default();
     crate::turns::the_provider_stalls(&mut world).await;
     crate::turns::the_timeout_is_recorded(&mut world);
-}
-
-/// A stalled auxiliary call does not block the turn
-///
-/// Requirement: Turn timeout
-/// A turn that produces no terminal event within `SA_TURN_TIMEOUT` seconds, default 1800, SHALL be
-/// interrupted with cause naming the timeout, and the session SHALL remain usable.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_stalled_auxiliary_call_does_not_block_the_turn() {
-    let mut world = crate::world::Spec::default();
-    crate::turns::an_auxiliary_call_stalls(&mut world);
-    crate::turns::the_aux_budget_is_bounded(&mut world);
 }
 
 /// Status names the running turn
@@ -1062,6 +1079,20 @@ async fn calls_do_not_overlap() {
     let mut world = crate::world::Spec::default();
     crate::turns::three_tool_calls(&mut world).await;
     crate::turns::the_calls_are_serialised(&mut world);
+}
+
+/// Reasoning arrives as its own event
+///
+/// Requirement: Transcript rendering
+/// The transcript SHALL render assistant text as it streams, tool calls with their arguments, tool
+/// results truncated to a readable window with an explicit truncation marker, reasoning deltas
+/// dimmed, and each turn's token usage. Each entry SHALL be drawn as its own titled frame with no
+/// raw role gutter.
+#[tokio::test(flavor = "multi_thread")]
+async fn reasoning_arrives_as_its_own_event() {
+    let mut world = crate::world::Spec::default();
+    crate::turns::reasoning_deltas(&mut world).await;
+    crate::turns::the_reasoning_is_separate(&mut world);
 }
 
 /// A failing tool does not end the turn

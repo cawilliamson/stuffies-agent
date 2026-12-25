@@ -293,6 +293,8 @@ async fn a_turn_completes_with_no_client_attached() {
         json!({"session_id": session, "prompt": "go", "detach": true}),
     )
     .await;
+    // the client that asked walks away, so for the rest of the turn there is nobody attached.
+    drop(client);
 
     // a fresh connection with nothing attached must see the completed turn
     let mut observer = daemon.connect().await;
@@ -349,41 +351,80 @@ async fn delete_is_a_tombstone() {
 
 #[tokio::test]
 async fn a_restart_appends_an_interruption_for_the_open_turn() {
-    let script = vec![
-        vec![text("first".to_owned()), done("stop".to_owned(), 1, 1, 0)],
-        vec![text("never delivered".to_owned())],
-    ];
-    let daemon = Harness::start(script).await;
-    let mut client = daemon.connect().await;
-    let cwd = daemon.root().display().to_string();
-    let session = create(&mut client, &cwd).await;
-
-    // leave a turn open by dropping the provider mid-stream is hard to arrange, so drive one
-    // turn to completion, then forge an open turn by writing a start event directly.
-    call(
-        &mut client,
-        2,
-        "turn.start",
-        json!({"session_id": session, "prompt": "one", "detach": true}),
-    )
-    .await;
-    wait_for_kind(&mut client, &session, "turn.completed").await;
-
-    daemon.stop().await;
-
-    // reopen the same store and assert recovery is a no-op when nothing is open
+    // a provider that never answers, so the turn is genuinely open when the daemon goes.
     let dir = tempfile::tempdir().expect("tempdir");
     let cfg = Config::at(dir.path());
-    let provider: Arc<dyn Provider> = Arc::new(ScriptedProvider::new(Vec::new()));
+    let socket = cfg.socket_path.clone();
     let (stop, wait) = tokio::sync::oneshot::channel();
     let handle = tokio::spawn(async move {
-        run(cfg, provider, async move {
+        run(cfg, Arc::new(HangingProvider), async move {
             let _ = wait.await;
         })
         .await
         .expect("daemon");
     });
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    for _ in 0..500 {
+        if socket.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let stream = UnixStream::connect(&socket).await.expect("connect");
+    let mut client = Framed::new(stream, LinesCodec::new_with_max_length(1024 * 1024));
+    let hello = json!({"jsonrpc":"2.0","id":0,"method":"hello",
+                       "params":{"protocol":1,"client":"t","client_version":"0"}});
+    client.send(hello.to_string()).await.expect("hello");
+    let _ = client.next().await.expect("hello response").expect("frame");
+
+    let session = create(&mut client, &dir.path().display().to_string()).await;
+    call(
+        &mut client,
+        2,
+        "turn.start",
+        json!({"session_id": session, "prompt": "go", "detach": true}),
+    )
+    .await;
+    wait_for_kind(&mut client, &session, "turn.started").await;
+
+    // the daemon goes away with the turn still open.
+    drop(client);
+    let _ = stop.send(());
+    let _ = handle.await;
+
+    // another daemon opens the same store and closes what the dead one left behind.
+    let cfg = Config::at(dir.path());
+    let socket = cfg.socket_path.clone();
+    let (stop, wait) = tokio::sync::oneshot::channel();
+    let handle = tokio::spawn(async move {
+        run(
+            cfg,
+            Arc::new(ScriptedProvider::new(Vec::new())),
+            async move {
+                let _ = wait.await;
+            },
+        )
+        .await
+        .expect("daemon");
+    });
+    for _ in 0..500 {
+        if socket.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let stream = UnixStream::connect(&socket).await.expect("connect");
+    let mut client = Framed::new(stream, LinesCodec::new_with_max_length(1024 * 1024));
+    let hello = json!({"jsonrpc":"2.0","id":0,"method":"hello",
+                       "params":{"protocol":1,"client":"t","client_version":"0"}});
+    client.send(hello.to_string()).await.expect("hello");
+    let _ = client.next().await.expect("hello response").expect("frame");
+
+    let interrupted = wait_for_kind(&mut client, &session, "turn.interrupted").await;
+    assert_eq!(
+        interrupted["payload"]["cause"], "daemon_restart",
+        "the open turn was not closed by recovery: {interrupted}"
+    );
+
     let _ = stop.send(());
     let _ = handle.await;
 }
@@ -878,70 +919,6 @@ async fn a_rename_is_pushed_to_subscribers() {
     );
 
     daemon.stop().await;
-}
-
-#[tokio::test]
-async fn a_stalled_provider_is_interrupted_by_the_turn_timeout() {
-    // a provider that never answers must not hold the turn open forever.
-    let dir = tempfile::tempdir().expect("tempdir");
-    let mut cfg = Config::at(dir.path());
-    cfg.turn_timeout_secs = 2;
-    cfg.aux_budget_secs = 1;
-    let socket = cfg.socket_path.clone();
-
-    let (stop, wait) = tokio::sync::oneshot::channel();
-    let handle = tokio::spawn(async move {
-        run(cfg, Arc::new(HangingProvider), async move {
-            let _ = wait.await;
-        })
-        .await
-        .expect("daemon");
-    });
-    for _ in 0..500 {
-        if socket.exists() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-
-    let stream = UnixStream::connect(&socket).await.expect("connect");
-    let mut client = Framed::new(stream, LinesCodec::new_with_max_length(1024 * 1024));
-    let hello = json!({"jsonrpc":"2.0","id":0,"method":"hello",
-                       "params":{"protocol":1,"client":"t","client_version":"0"}});
-    client.send(hello.to_string()).await.expect("hello");
-    let _ = client.next().await.expect("hello response").expect("frame");
-
-    let created = call(
-        &mut client,
-        1,
-        "session.create",
-        json!({"cwd": dir.path().display().to_string()}),
-    )
-    .await;
-    let session = created["result"]["session_id"]
-        .as_str()
-        .expect("session id")
-        .to_owned();
-
-    call(
-        &mut client,
-        2,
-        "turn.start",
-        json!({"session_id": session, "prompt": "go", "detach": true}),
-    )
-    .await;
-
-    let interrupted = wait_for_kind(&mut client, &session, "turn.interrupted").await;
-    assert!(
-        interrupted["payload"]["cause"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("timeout"),
-        "expected the turn timeout to fire: {interrupted}"
-    );
-
-    let _ = stop.send(());
-    let _ = handle.await;
 }
 
 #[tokio::test]

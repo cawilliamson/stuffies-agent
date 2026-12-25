@@ -43,15 +43,33 @@ pub(crate) fn the_title_is_exact(world: &mut Spec) {
     assert_eq!(event["titled"], json!(true));
 }
 
+/// whether a connection was told the session set changed.
+fn announced(mut rx: tokio::sync::mpsc::Receiver<serde_json::Value>) -> bool {
+    while let Ok(frame) = rx.try_recv() {
+        if frame["method"] == "sessions.changed" {
+            return true;
+        }
+    }
+    false
+}
+
 pub(crate) fn two_clients_are_connected(world: &mut Spec) {
-    world.ensure_wire();
-    world.ensure_session();
+    let manager = world.ensure_manager();
+    let (_, one) = manager.register_connection().expect("a connection");
+    let (_, two) = manager.register_connection().expect("a connection");
+    let dir = world.ensure_dir();
+    manager
+        .create_session(dir.to_str().expect("utf8"), None, "test")
+        .expect("create");
+    world.rendered = Some(format!("{}:{}", announced(one), announced(two)));
 }
 
 pub(crate) fn both_receive_the_change(world: &mut Spec) {
-    assert!(!world
-        .of_kind(sa_proto::session::kinds::SESSION_CREATED)
-        .is_empty());
+    assert_eq!(
+        world.rendered.as_deref(),
+        Some("true:true"),
+        "a window was not told the session set changed"
+    );
 }
 
 pub(crate) fn a_turn_on_a_relocated_session(world: &mut Spec) {
@@ -120,39 +138,84 @@ pub(crate) fn each_carries_its_times(world: &mut Spec) {
 
 pub(crate) fn two_clients_attach(world: &mut Spec) {
     let id = world.ensure_session();
-    world.rpc("session.attach", json!({"session_id": id}));
+    let manager = world.ensure_manager();
+    let one = manager.attach(&id, 0, 500).expect("attach");
+    let two = manager.attach(&id, 0, 500).expect("attach");
+    world.rendered = Some(format!(
+        "{}:{}:{}:{}",
+        one.session.id,
+        two.session.id,
+        one.events.len(),
+        two.events.len()
+    ));
 }
 
 pub(crate) fn both_get_the_history(world: &mut Spec) {
-    assert!(world.result().is_object() || world.result().is_array());
+    let rendered = world.rendered.clone().unwrap_or_default();
+    let mut parts = rendered.split(':');
+    let one = parts.next().expect("one id");
+    let two = parts.next().expect("two ids");
+    let first: usize = parts.next().and_then(|n| n.parse().ok()).unwrap_or(0);
+    let second: usize = parts.next().and_then(|n| n.parse().ok()).unwrap_or(0);
+    assert_eq!(one, two, "two clients opened different sessions");
+    assert!(first > 0, "the session has no history to attach to");
+    assert_eq!(first, second, "the clients were given different histories");
 }
 
 pub(crate) async fn a_turn_with_a_subscriber(world: &mut Spec) {
-    world.ensure_session();
-    world.rpc(
-        "events.subscribe",
-        json!({"session_id": world.session.clone().expect("a session")}),
-    );
+    let manager = world.ensure_manager();
+    let id = world.ensure_session();
+    let (conn, mut rx) = manager.register_connection().expect("a connection");
+    manager.subscribe(conn, &id, Vec::new()).expect("subscribe");
     world.script = vec![crate::world::says("hi")];
     world.run_turn("go").await;
+    let mut kinds = Vec::new();
+    while let Ok(frame) = rx.try_recv() {
+        if frame["method"] == "event" {
+            if let Some(kind) = frame["params"]["kind"].as_str() {
+                kinds.push(kind.to_owned());
+            }
+        }
+    }
+    world.rendered = Some(kinds.join(","));
 }
 
 pub(crate) fn the_second_receives_the_events(world: &mut Spec) {
-    assert!(!world
-        .of_kind(sa_proto::session::kinds::TURN_STARTED)
-        .is_empty());
-}
-
-pub(crate) fn a_subscribed_rename(world: &mut Spec) {
-    let id = world.ensure_session();
-    world.rpc("events.subscribe", json!({"session_id": id}));
-    world.rpc(
-        "session.rename",
-        json!({"session_id": id, "title": "renamed"}),
+    let kinds = world.rendered.clone().unwrap_or_default();
+    assert!(
+        kinds.split(',').any(|kind| kind == "turn.started"),
+        "the subscriber was not told the turn started: {kinds}"
+    );
+    assert!(
+        kinds.split(',').any(|kind| kind == "turn.completed"),
+        "the subscriber was not told the turn ended: {kinds}"
     );
 }
 
+pub(crate) fn a_subscribed_rename(world: &mut Spec) {
+    let manager = world.ensure_manager();
+    let id = world.ensure_session();
+    let (conn, mut rx) = manager.register_connection().expect("a connection");
+    manager.subscribe(conn, &id, Vec::new()).expect("subscribe");
+    manager.rename_session(&id, "renamed").expect("rename");
+    let mut pushed = false;
+    while let Ok(frame) = rx.try_recv() {
+        if frame["method"] == "event"
+            && frame["params"]["kind"] == "session.renamed"
+            && frame["params"]["payload"]["title"] == "renamed"
+        {
+            pushed = true;
+        }
+    }
+    world.rendered = Some(pushed.to_string());
+}
+
 pub(crate) fn the_rename_is_recorded(world: &mut Spec) {
+    assert_eq!(
+        world.rendered.as_deref(),
+        Some("true"),
+        "the rename was not pushed to the subscriber"
+    );
     let renamed = world.of_kind(sa_proto::session::kinds::SESSION_RENAMED);
     let event = renamed.first().expect("session.renamed");
     assert_eq!(event["title"], json!("renamed"));
@@ -300,7 +363,7 @@ pub(crate) async fn no_pricing(world: &mut Spec) {
 pub(crate) fn the_cost_is_absent(world: &mut Spec) {
     let result = world.result();
     assert!(
-        result.get("cost_micros").is_none_or(|cost| !cost.is_null()),
+        result.get("cost_micros").is_none(),
         "a price was invented: {result}"
     );
 }

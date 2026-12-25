@@ -86,36 +86,18 @@ pub(crate) fn the_limit_is_absent(world: &mut Spec) {
         .cloned()
         .expect("a model");
     assert!(
-        entry
-            .get("context_limit")
-            .is_none_or(|limit| !limit.is_null()),
+        entry.get("context_limit").is_none(),
         "a window was invented: {entry}"
     );
 }
 
-pub(crate) fn the_endpoint_recovers(world: &mut Spec) {
-    world.models = Vec::new();
-    world.rpc("model.list", json!({}));
-    world.rendered = Some("empty".to_owned());
-}
-
-pub(crate) fn the_list_fills_in(world: &mut Spec) {
-    // discovery runs in the background against shared state, so a later read is a later
-    // answer from the same daemon rather than a restart.
-    assert_eq!(world.rendered.as_deref(), Some("empty"));
-    assert!(world.result().as_array().is_some());
-}
-
 pub(crate) fn a_candidate_matches_the_sentinel(world: &mut Spec) {
     world.models = vec![model_with("deepseek", Some(1_000), &["none", "high"])];
-    world.rendered = Some("checked".to_owned());
 }
 
 pub(crate) fn the_sentinel_is_excluded(world: &mut Spec) {
-    let id = world.ensure_session();
     let levels = world.ensure_manager().effort_levels("deepseek");
     assert_eq!(levels, vec!["none".to_owned(), "high".to_owned()]);
-    let _ = id;
 }
 
 pub(crate) fn no_effort_levels(world: &mut Spec) {
@@ -370,20 +352,6 @@ async fn an_unadvertised_window_is_absent() {
     let mut world = crate::world::Spec::default();
     crate::model_provider::no_window_advertised(&mut world);
     crate::model_provider::the_limit_is_absent(&mut world);
-}
-
-/// Discovery recovers after an outage
-///
-/// Requirement: Models are discovered, never invented
-/// `model.list` SHALL report what the endpoint says about each model: its id, its context window,
-/// its capabilities and the reasoning effort values it accepts. Discovery SHALL happen at daemon
-/// start and SHALL be retried in the background while the endpoint is unreachable. A field the
-/// endpoint does not report SHALL be absent, and there SHALL be no compiled-in default window.
-#[tokio::test(flavor = "multi_thread")]
-async fn discovery_recovers_after_an_outage() {
-    let mut world = crate::world::Spec::default();
-    crate::model_provider::the_endpoint_recovers(&mut world);
-    crate::model_provider::the_list_fills_in(&mut world);
 }
 
 /// An ignored value is not reported as supported

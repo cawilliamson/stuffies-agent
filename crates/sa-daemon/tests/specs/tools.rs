@@ -264,9 +264,16 @@ pub(crate) fn the_window_ends_before_it(world: &mut Spec) {
         answered.contains("cut at"),
         "the cut is not marked: {answered}"
     );
+    // the line that would cross the window is not handed over whole: the longest run of `b`
+    // that came back is the cut one, not the forty kilobytes the file holds.
+    let longest = answered
+        .split(|ch| ch != 'b')
+        .map(str::len)
+        .max()
+        .unwrap_or(0);
     assert!(
-        answered.contains('\u{2026}') || answered.lines().count() > 1,
-        "{answered}"
+        longest <= 2_000,
+        "a line was delivered uncut: {longest} characters"
     );
 }
 
