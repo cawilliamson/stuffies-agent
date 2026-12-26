@@ -1235,12 +1235,12 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) -> Option<(u16, u16)> {
     cursor
 }
 
-/// the terminal's floating window: four fifths of the screen in each direction, centred, so
-/// the conversation behind it is still readable around the edges.
+/// the terminal's floating window: nine tenths of the screen wide and seventeen twentieths
+/// tall, centred, so the conversation behind it is still readable around the edges.
 #[must_use]
 pub fn term_window(area: Rect) -> Rect {
-    let width = (area.width * 4 / 5).max(24).min(area.width);
-    let height = (area.height * 4 / 5).max(8).min(area.height);
+    let width = (area.width * 9 / 10).max(24).min(area.width);
+    let height = (area.height * 17 / 20).max(8).min(area.height);
     Rect {
         x: area.x + (area.width - width) / 2,
         y: area.y + (area.height - height) / 2,

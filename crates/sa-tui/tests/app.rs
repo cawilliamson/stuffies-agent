@@ -4847,31 +4847,51 @@ fn the_plan_section_goes_when_the_last_step_is_ticked_off() {
 #[test]
 fn slash_term_floats_over_the_conversation_and_ctrl_d_leaves_it() {
     let mut app = App::new("session-abcdef", "m");
-    app.open_term("term-1", 60, 12);
     app.tab_mut()
         .on_event("turn.started", &json!({"prompt": "go"}));
+    app.tab_mut()
+        .on_event("llm.delta", &json!({"text": "hello"}));
+    app.tab_mut().on_event("llm.completed", &json!({}));
+    // what the screen held before the terminal was opened: every cell outside the window
+    // must still hold it, which is what "over the top" means.
+    let behind = rows(&mut app, 80, 20);
 
-    // the shell is a window over the top of the chat: framed with the key that leaves it,
-    // and the conversation still drawn around it rather than replaced by it.
+    app.open_term("term-1", 60, 12);
+
+    // the shell is a window over the top of the chat: framed with the key that leaves it.
     let drawn = screen(&mut app, 80, 20);
     assert!(drawn.contains("ctrl+d to exit"), "{drawn}");
-    assert!(
-        drawn.contains("you"),
-        "the transcript is still behind the terminal:\n{drawn}"
-    );
 
-    // four fifths of the screen, centred: the edges of the terminal are inside the edges of
-    // the window, so the chat shows in the margin.
+    // nine tenths of the screen wide and seventeen twentieths tall, centred: the edges of
+    // the terminal are inside the edges of the window, so the chat shows in the margin.
     let window = sa_tui::ui::term_window(screen_area(80, 20));
-    assert_eq!(window.width, 64, "four fifths wide");
-    assert_eq!(window.height, 16, "four fifths tall");
-    assert_eq!(window.x, 8, "centred horizontally");
-    assert_eq!(window.y, 2, "centred vertically");
+    assert_eq!(window.width, 72, "nine tenths wide");
+    assert_eq!(window.height, 17, "ninety per cent tall");
+    assert_eq!(window.x, 4, "centred horizontally");
+    assert_eq!(window.y, 1, "centred vertically");
     assert_eq!(
         sa_tui::ui::term_inner(80, 20),
-        (62, 14),
+        (70, 15),
         "the pty is sized to the cells inside the window"
     );
+
+    // the conversation is untouched outside the window: the strip, the status bar and the
+    // margin down each side are the screen the chat was drawn on.
+    let over = rows(&mut app, 80, 20);
+    for (y, (was, now)) in behind.iter().zip(over.iter()).enumerate() {
+        for x in 0..80usize {
+            let inside = (window.x..window.x + window.width).contains(&(x as u16))
+                && (window.y..window.y + window.height).contains(&(y as u16));
+            if inside {
+                continue;
+            }
+            assert_eq!(
+                was.chars().nth(x),
+                now.chars().nth(x),
+                "the terminal overwrote the chat at {x},{y}"
+            );
+        }
+    }
 
     // a key goes to the shell, not to the composer behind it.
     assert_eq!(

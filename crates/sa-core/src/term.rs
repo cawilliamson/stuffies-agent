@@ -98,11 +98,7 @@ impl Hub {
             .openpty(size)
             .map_err(|err| TermError::Io(err.to_string()))?;
 
-        let mut cmd = CommandBuilder::new(shell());
-        cmd.env("TERM", "xterm-256color");
-        if let Some(dir) = cwd.filter(|dir| !dir.is_empty()) {
-            cmd.cwd(dir);
-        }
+        let cmd = shell_command(cwd);
 
         let mut child = pair
             .slave
@@ -238,6 +234,36 @@ impl Hub {
     }
 }
 
+/// what the terminal's shell is started with.
+///
+/// the daemon's environment is the one its unit set, which is deliberately narrow, and it
+/// carries the guards that say the login files have already been sourced. the operator's own
+/// shell must build its own: the guards are dropped, or a nixos shell keeps the daemon's path
+/// and everything in the user's profile (`zoxide`, `direnv`) is missing.
+fn shell_command(cwd: Option<&str>) -> CommandBuilder {
+    let mut cmd = CommandBuilder::new(shell());
+    cmd.env("TERM", "xterm-256color");
+    for guard in SHELL_SETUP_GUARDS {
+        cmd.env_remove(guard);
+    }
+    if let Some(dir) = cwd.filter(|dir| !dir.is_empty()) {
+        cmd.cwd(dir);
+    }
+    cmd
+}
+
+/// the variables that say the shell's startup files have already been sourced. they are
+/// true of the daemon, which started from a session that sourced them, and false of a shell
+/// the operator is about to type into.
+const SHELL_SETUP_GUARDS: &[&str] = &[
+    "__ETC_PROFILE_DONE",
+    "__ETC_PROFILE_SOURCED",
+    "__ETC_ZSHENV_SOURCED",
+    "__HM_SESS_VARS_SOURCED",
+    "__HM_ZSH_SESS_VARS_SOURCED",
+    "__NIXOS_SET_ENVIRONMENT_DONE",
+];
+
 /// the shell a terminal opens: the operator's own, from `SHELL`, and `sh` when unset.
 fn shell() -> String {
     std::env::var("SHELL")
@@ -270,4 +296,39 @@ pub fn decode(data: &str) -> Result<Vec<u8>, RpcError> {
     base64::engine::general_purpose::STANDARD
         .decode(data)
         .map_err(|err| RpcError::new(code::INVALID_PARAMS, format!("bad data: {err}")))
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    /// the daemon runs with the guard set, because the session it started from sourced its
+    /// login files. the operator's shell must not inherit that claim.
+    ///
+    /// the guard only matters when it is inherited, and `std::env::set_var` is disallowed in
+    /// this workspace, so the check runs in a child of this test that has it set.
+    #[test]
+    fn the_shell_is_not_told_its_startup_files_are_already_sourced() {
+        if std::env::var("SA_TERM_GUARD_PROBE").is_ok() {
+            let cmd = shell_command(None);
+            for guard in SHELL_SETUP_GUARDS {
+                assert!(
+                    cmd.get_env(guard).is_none(),
+                    "the shell was handed the daemon's sourced guard {guard}"
+                );
+            }
+            return;
+        }
+        let status = std::process::Command::new(std::env::current_exe().expect("the test binary"))
+            .args([
+                "term::tests::the_shell_is_not_told_its_startup_files_are_already_sourced",
+                "--exact",
+            ])
+            .env("SA_TERM_GUARD_PROBE", "1")
+            .env("__NIXOS_SET_ENVIRONMENT_DONE", "1")
+            .status()
+            .expect("re-run this test with the guard set");
+        assert!(status.success(), "the guarded shell leaked its guard");
+    }
 }
