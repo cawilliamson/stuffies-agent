@@ -4845,18 +4845,32 @@ fn the_plan_section_goes_when_the_last_step_is_ticked_off() {
 }
 
 #[test]
-fn slash_term_takes_the_screen_and_ctrl_d_leaves_it() {
+fn slash_term_floats_over_the_conversation_and_ctrl_d_leaves_it() {
     let mut app = App::new("session-abcdef", "m");
     app.open_term("term-1", 60, 12);
     app.tab_mut()
         .on_event("turn.started", &json!({"prompt": "go"}));
 
-    // the body is the shell's, framed with the key that leaves it.
+    // the shell is a window over the top of the chat: framed with the key that leaves it,
+    // and the conversation still drawn around it rather than replaced by it.
     let drawn = screen(&mut app, 80, 20);
     assert!(drawn.contains("ctrl+d to exit"), "{drawn}");
     assert!(
-        !drawn.contains("you"),
-        "the transcript is not drawn behind the terminal:\n{drawn}"
+        drawn.contains("you"),
+        "the transcript is still behind the terminal:\n{drawn}"
+    );
+
+    // four fifths of the screen, centred: the edges of the terminal are inside the edges of
+    // the window, so the chat shows in the margin.
+    let window = sa_tui::ui::term_window(screen_area(80, 20));
+    assert_eq!(window.width, 64, "four fifths wide");
+    assert_eq!(window.height, 16, "four fifths tall");
+    assert_eq!(window.x, 8, "centred horizontally");
+    assert_eq!(window.y, 2, "centred vertically");
+    assert_eq!(
+        sa_tui::ui::term_inner(80, 20),
+        (62, 14),
+        "the pty is sized to the cells inside the window"
     );
 
     // a key goes to the shell, not to the composer behind it.

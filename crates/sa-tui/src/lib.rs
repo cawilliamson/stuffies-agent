@@ -1762,10 +1762,9 @@ async fn run_command(
         "/term" => {
             let cwd = app.tab().cwd.clone();
             let (width, height) = app.viewport;
-            // the body the terminal is given: the strip and the status bar are not its rows,
-            // and its own frame takes two columns and two rows.
-            let cols = width.saturating_sub(2).max(20);
-            let rows = height.saturating_sub(4).max(4);
+            // the shell floats over the screen at four fifths of it, and the pty is sized to
+            // the cells inside that window rather than the window itself.
+            let (cols, rows) = ui::term_inner(width, height);
             match rpc(
                 client,
                 "term.open",
@@ -2152,8 +2151,7 @@ async fn sync_term_size(client: &mut Client, app: &mut App) {
         return;
     };
     let (width, height) = app.viewport;
-    let cols = width.saturating_sub(2).max(20);
-    let rows = height.saturating_sub(4).max(4);
+    let (cols, rows) = ui::term_inner(width, height);
     if !term.resize(cols, rows) {
         return;
     }

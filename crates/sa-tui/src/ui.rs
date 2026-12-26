@@ -1176,23 +1176,6 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) -> Option<(u16, u16)> {
 
     frame.render_widget(Paragraph::new(tab_bar(app, screen.tabs.width)), screen.tabs);
 
-    // a shell on the daemon's host takes the body: everything between the strip and the
-    // status bar, which is the room a terminal expects to be given.
-    if app.term.is_some() {
-        let body = Rect {
-            x: area.x,
-            y: area.y.saturating_add(1),
-            width: area.width,
-            height: area.height.saturating_sub(2),
-        };
-        let cursor = term_panel(frame, body, app);
-        frame.render_widget(
-            Paragraph::new(status_bar(app, screen.status.width)),
-            screen.status,
-        );
-        return cursor;
-    }
-
     // a session that has not been asked anything yet opens on the greeting, and a greeting
     // is not a transcript: it is drawn on the pane rather than inside a frame. that puts the
     // wordmark on the pane's first row instead of one row down behind a border, and there is
@@ -1244,7 +1227,36 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) -> Option<(u16, u16)> {
         Paragraph::new(status_bar(app, screen.status.width)),
         screen.status,
     );
+    // the shell rides over the top of everything: the conversation stays drawn around it, so
+    // the operator can read what the turn said while running a command beside it.
+    if app.term.is_some() {
+        return term_panel(frame, term_window(area), app);
+    }
     cursor
+}
+
+/// the terminal's floating window: four fifths of the screen in each direction, centred, so
+/// the conversation behind it is still readable around the edges.
+#[must_use]
+pub fn term_window(area: Rect) -> Rect {
+    let width = (area.width * 4 / 5).max(24).min(area.width);
+    let height = (area.height * 4 / 5).max(8).min(area.height);
+    Rect {
+        x: area.x + (area.width - width) / 2,
+        y: area.y + (area.height - height) / 2,
+        width,
+        height,
+    }
+}
+
+/// the cells inside that window: what the pty on the daemon's host is sized to.
+#[must_use]
+pub fn term_inner(area_width: u16, area_height: u16) -> (u16, u16) {
+    let window = term_window(Rect::new(0, 0, area_width, area_height));
+    (
+        window.width.saturating_sub(2).max(1),
+        window.height.saturating_sub(2).max(1),
+    )
 }
 
 /// the cells this client's parser holds for the daemon's terminal.
@@ -1263,6 +1275,9 @@ fn term_panel(frame: &mut Frame<'_>, area: Rect, app: &App) -> Option<(u16, u16)
                 .style(Style::default().fg(app::DIM)),
         );
     let inner = block.inner(area);
+    // the window is over the top of the screen, not cut into it: clear first, or the chat
+    // shows through every cell the shell has not written.
+    frame.render_widget(Clear, area);
     frame.render_widget(block, area);
 
     let screen = term.screen();
