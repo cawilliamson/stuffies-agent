@@ -11,6 +11,7 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+base64.workspace = true
 dom_query.workspace = true
 dom_smoothie.workspace = true
 directories.workspace = true
@@ -26,6 +27,7 @@ ignore.workspace = true
 lspf.workspace = true
 nix.workspace = true
 percent-encoding.workspace = true
+portable-pty.workspace = true
 rig-agent.workspace = true
 rig-core.workspace = true
 rig-memory.workspace = true

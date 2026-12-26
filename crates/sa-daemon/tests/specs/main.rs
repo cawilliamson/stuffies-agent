@@ -31,6 +31,7 @@ mod protocol;
 mod remote;
 mod session_lifecycle;
 mod session_store;
+mod terminal;
 mod tools;
 mod turns;
 mod workspace;

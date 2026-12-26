@@ -426,13 +426,29 @@ pub struct Profile {
 #[derive(Debug)]
 pub struct EffortCache {
     path: std::path::PathBuf,
+    /// whether what is learned may be written back. a run that keeps nothing reads the file
+    /// and leaves it alone.
+    writable: bool,
 }
 
 impl EffortCache {
     /// a cache backed by the json file at `path`, read on first use.
     #[must_use]
     pub const fn new(path: std::path::PathBuf) -> Self {
-        Self { path }
+        Self {
+            path,
+            writable: true,
+        }
+    }
+
+    /// a cache that reads what is already there and writes nothing back, for a run that
+    /// keeps no state of its own.
+    #[must_use]
+    pub const fn read_only(path: std::path::PathBuf) -> Self {
+        Self {
+            path,
+            writable: false,
+        }
     }
 
     fn read(&self) -> std::collections::BTreeMap<String, DiscoveredEfforts> {
@@ -450,6 +466,9 @@ impl EffortCache {
 
     /// records what was learned, so the next start needs no probe.
     pub fn remember(&self, endpoint: &str, model: &str, found: &DiscoveredEfforts) {
+        if !self.writable {
+            return;
+        }
         let mut all = self.read();
         all.insert(effort_key(endpoint, model), found.clone());
         if let Some(parent) = self.path.parent() {

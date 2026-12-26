@@ -306,6 +306,9 @@ servers
   /lsp — list the language servers, whether each is installed, and whether it is running
   /mcp — list the mcp servers and their tools
 
+remote
+  /term — open a terminal on the daemon's host; ctrl+d leaves it
+
 /help — this list";
 
 /// a gap between text deltas longer than this is a stall, not generation: the clock stops
@@ -1950,6 +1953,10 @@ pub enum Action {
     ResumePicked(String),
     /// the operator chose a reasoning effort level.
     EffortPicked(String),
+    /// keystrokes for the open terminal.
+    TermInput(Vec<u8>),
+    /// leave the open terminal, stopping its shell.
+    TermClose,
 }
 
 /// the terminal interface's whole state: tabs, overlays and what the pointer is doing.
@@ -1991,6 +1998,11 @@ pub struct App {
     /// the pointer is over the scrollbar. a bar under the pointer is not a hint that may
     /// fade: it is the thing being aimed at, so it stays up while it is hovered.
     pub scrollbar_hovered: bool,
+    /// a shell open on the daemon's host, when `/term` has been run. keys route to it while
+    /// it is up, and it takes the screen until it closes.
+    pub term: Option<crate::term::TermView>,
+    /// the size the last frame was drawn at, so the terminal opens at the right one.
+    pub viewport: (u16, u16),
 }
 
 impl App {
@@ -2014,6 +2026,8 @@ impl App {
             served: std::collections::HashMap::new(),
             dragging: false,
             scrollbar_hovered: false,
+            term: None,
+            viewport: (80, 24),
         }
     }
 
@@ -2509,6 +2523,25 @@ impl App {
         }
     }
 
+    /// opens the terminal view over `id`, sized to the body of the last frame.
+    pub fn open_term(&mut self, id: impl Into<String>, cols: u16, rows: u16) {
+        self.term = Some(crate::term::TermView::new(id, cols, rows));
+        self.touch();
+    }
+
+    /// keys go to the shell while a terminal is open. ctrl+d leaves it: the shell goes with
+    /// it, which is what makes leaving the terminal one keystroke and no command.
+    fn on_term_key(key: KeyEvent) -> Action {
+        if key.kind == KeyEventKind::Release {
+            return Action::None;
+        }
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if ctrl && matches!(key.code, KeyCode::Char('d' | 'D')) {
+            return Action::TermClose;
+        }
+        crate::term::encode_key(&key).map_or(Action::None, Action::TermInput)
+    }
+
     /// routes one key press to the open overlay, the composer or the tab keys.
     pub fn on_key(&mut self, key: KeyEvent) -> Action {
         if self.confirm.is_some() {
@@ -2519,6 +2552,10 @@ impl App {
         }
         if self.tab().queue_focus.is_some() {
             return self.on_queue_key(key);
+        }
+        // a terminal takes every key: the shell is what the operator is typing into.
+        if self.term.is_some() {
+            return Self::on_term_key(key);
         }
 
         // the terminal reports the shift key on its own, so its state is known even when it

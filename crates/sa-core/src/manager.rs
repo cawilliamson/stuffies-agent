@@ -353,6 +353,19 @@ impl Manager {
         }
     }
 
+    /// pushes one notification to a single connection.
+    ///
+    /// a terminal's output goes to the connection that opened it and nowhere else, which
+    /// is what this is for: it is not part of any session's log and no other client sees it.
+    pub fn notify(&self, conn: u64, method: &str, params: &Value) {
+        let Ok(inner) = self.inner.lock() else { return };
+        Self::push(
+            &inner,
+            conn,
+            json!({"jsonrpc": "2.0", "method": method, "params": params}),
+        );
+    }
+
     fn push(inner: &Inner, conn: u64, value: Value) {
         if let Some(tx) = inner.conns.get(&conn) {
             if tx.try_send(value).is_err() {

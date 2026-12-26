@@ -72,14 +72,17 @@ pub async fn serve<S: Transport>(
         .register_connection()
         .map_err(|e| ConnError::Framing(e.to_string()))?;
 
-    let result = serve_inner(stream, dispatcher, conn_id, &mut notifications).await;
+    let result = serve_inner(stream, &dispatcher, conn_id, &mut notifications).await;
+    // a shell opened on this connection goes with it: no client can be left typing into a
+    // terminal whose owner has gone, and nothing is left running on the daemon's host.
+    dispatcher.close_terminals(conn_id);
     manager.drop_connection(conn_id);
     result
 }
 
 async fn serve_inner<S: Transport>(
     stream: S,
-    dispatcher: Arc<Dispatcher>,
+    dispatcher: &Dispatcher,
     conn_id: u64,
     notifications: &mut tokio::sync::mpsc::Receiver<serde_json::Value>,
 ) -> Result<(), ConnError> {

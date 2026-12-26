@@ -30,6 +30,7 @@ serde_json.workspace = true
 termtree.workspace = true
 tokio.workspace = true
 tui-markdown.workspace = true
+vt100.workspace = true
 
 [lints]
 workspace = true

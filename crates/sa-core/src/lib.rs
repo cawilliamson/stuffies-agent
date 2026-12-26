@@ -15,6 +15,7 @@ pub mod mcp;
 pub mod odb;
 pub mod peer;
 pub mod store;
+pub mod term;
 pub mod test_model;
 pub use sa_proto::tokens;
 pub mod toolhelp;

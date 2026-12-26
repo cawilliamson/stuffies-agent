@@ -4848,3 +4848,42 @@ fn the_plan_section_goes_when_the_last_step_is_ticked_off() {
     );
     assert!(app.tab().todos.is_empty(), "the plan is kept after it ends");
 }
+
+#[test]
+fn slash_term_takes_the_screen_and_ctrl_d_leaves_it() {
+    let mut app = App::new("session-abcdef", "m");
+    app.open_term("term-1", 60, 12);
+    app.tab_mut()
+        .on_event("turn.started", &json!({"prompt": "go"}));
+
+    // the body is the shell's, framed with the key that leaves it.
+    let drawn = screen(&mut app, 80, 20);
+    assert!(drawn.contains("ctrl+d to exit"), "{drawn}");
+    assert!(
+        !drawn.contains("you"),
+        "the transcript is not drawn behind the terminal:\n{drawn}"
+    );
+
+    // a key goes to the shell, not to the composer behind it.
+    assert_eq!(
+        app.on_key(key(KeyCode::Char('l'))),
+        Action::TermInput(vec![b'l'])
+    );
+    assert_eq!(app.tab().input_text(), "", "the composer stayed empty");
+
+    // ctrl+d is the way out.
+    assert_eq!(app.on_key(ctrl('d')), Action::TermClose);
+}
+
+#[test]
+fn the_daemon_s_terminal_output_is_drawn_cell_for_cell() {
+    let mut app = App::new("session-abcdef", "m");
+    app.open_term("term-1", 40, 8);
+    app.term
+        .as_mut()
+        .expect("a terminal")
+        .feed(b"$ echo hi\r\nhi\r\n");
+    let drawn = pane(&mut app, 44, 14);
+    assert!(drawn.contains("$ echo hi"), "{drawn}");
+    assert!(drawn.contains("hi"), "{drawn}");
+}

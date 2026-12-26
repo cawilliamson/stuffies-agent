@@ -18,6 +18,7 @@ use sa_proto::session::{
 use serde_json::{json, Value};
 
 use crate::manager::Manager;
+use crate::term;
 
 /// per-connection protocol state.
 #[derive(Debug)]
@@ -61,6 +62,8 @@ impl ConnState {
 pub struct Dispatcher {
     started: Instant,
     manager: Arc<Manager>,
+    /// the shells open on this daemon, one per connection that asked for one.
+    terms: Arc<term::Hub>,
 }
 
 impl Dispatcher {
@@ -69,8 +72,15 @@ impl Dispatcher {
     pub fn new(manager: Arc<Manager>) -> Self {
         Self {
             started: Instant::now(),
+            terms: Arc::new(term::Hub::new(Arc::clone(&manager))),
             manager,
         }
+    }
+
+    /// stops every terminal a connection opened. a shell belongs to the connection that
+    /// opened it, so it goes when that connection does.
+    pub fn close_terminals(&self, conn: u64) {
+        self.terms.close_owned(conn);
     }
 
     /// seconds since the dispatcher started.
@@ -146,6 +156,10 @@ impl Dispatcher {
             "session.rename" => self.session_rename(&params),
             "session.restore" => self.session_restore(&params),
             "session.usage" => self.session_usage(&params),
+            "term.close" => self.term_close(&params),
+            "term.input" => self.term_input(&params),
+            "term.open" => self.term_open(conn, &params),
+            "term.resize" => self.term_resize(&params),
             "turn.cancel" => self.turn_cancel(&params),
             "turn.dequeue" => self.turn_dequeue(&params),
             "turn.follow_up" => self.turn_follow_up(&params),
@@ -370,6 +384,46 @@ impl Dispatcher {
             .dequeue(&session_id)
             .map_err(crate::manager::ManagerError::into_rpc)?;
         Ok(json!(queue))
+    }
+
+    /// opens a shell on the daemon's host behind a pty. output is pushed to this
+    /// connection as `term.output`; no other client sees it and nothing is persisted.
+    fn term_open(&self, conn: &ConnState, params: &Value) -> Result<Value, RpcError> {
+        let (cols, rows) = term::size(params);
+        let cwd = params.get("cwd").and_then(Value::as_str);
+        let id = self
+            .terms
+            .open(conn.conn(), cwd, cols, rows)
+            .map_err(term::TermError::into_rpc)?;
+        Ok(json!({"term_id": id}))
+    }
+
+    fn term_input(&self, params: &Value) -> Result<Value, RpcError> {
+        let id = term::term_id(params)?;
+        let data = params
+            .get("data")
+            .and_then(Value::as_str)
+            .ok_or_else(|| RpcError::new(code::INVALID_PARAMS, "data required"))?;
+        let bytes = term::decode(data)?;
+        self.terms
+            .input(&id, &bytes)
+            .map_err(term::TermError::into_rpc)?;
+        Ok(json!({}))
+    }
+
+    fn term_resize(&self, params: &Value) -> Result<Value, RpcError> {
+        let id = term::term_id(params)?;
+        let (cols, rows) = term::size(params);
+        self.terms
+            .resize(&id, cols, rows)
+            .map_err(term::TermError::into_rpc)?;
+        Ok(json!({}))
+    }
+
+    fn term_close(&self, params: &Value) -> Result<Value, RpcError> {
+        let id = term::term_id(params)?;
+        self.terms.close(&id).map_err(term::TermError::into_rpc)?;
+        Ok(json!({}))
     }
 
     fn turn_cancel(&self, params: &Value) -> Result<Value, RpcError> {

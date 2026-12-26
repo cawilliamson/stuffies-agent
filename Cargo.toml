@@ -56,6 +56,9 @@ image = { version = "0.25", default-features = false, features = ["gif", "jpeg",
 infer = "0.22"
 nix = { version = "0.29", features = ["fs", "process", "signal", "socket", "user"] }
 percent-encoding = "2"
+# a pty on the daemon's host: the shell the operator runs there, with its own terminal
+# device. the client parses what comes back rather than the daemon rendering it.
+portable-pty = "0.9"
 ratatui = "0.30"
 ratatui-image = { version = "12.0.0-rc.3", default-features = false, features = ["crossterm"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
@@ -95,6 +98,8 @@ tui-markdown = "0.3"
 # parsed rather than sliced: a host is not the text between two slashes.
 url = "2"
 uuid = { version = "1", features = ["v4"] }
+# the client's terminal: a vt parser turns the daemon's byte stream into a screen of cells.
+vt100 = "0.18"
 # a real chrome fingerprint: boringssl, ja3/ja4 and http2 settings, not a bare client.
 wreq = { version = "0.16", default-features = false, features = ["brotli", "charset", "cookies", "deflate", "gzip", "json", "query", "stream", "tokio-rt", "webpki-roots", "zstd"] }
 wreq-util = { version = "0.2", default-features = false, features = ["emulation", "tokio-rt"] }

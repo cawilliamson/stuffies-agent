@@ -4,6 +4,7 @@
 //! something visible changed, so an idle session costs nothing.
 
 pub mod app;
+pub mod term;
 pub mod ui;
 
 use std::io::Write;
@@ -433,7 +434,15 @@ where
                     break;
                 }
             }
+            // keystrokes go straight to the daemon's shell: no reply is waited on, because
+            // a terminal that waited for a round trip per key would feel like lag.
+            Action::TermInput(bytes) => send_term_input(client, &app, bytes).await,
+            Action::TermClose => close_term(client, &mut app).await,
         }
+
+        // the pty and the screen must agree on their size, or the shell wraps at a width the
+        // client does not draw.
+        sync_term_size(client, &mut app).await;
 
         if force_draw {
             frame.force();
@@ -1188,6 +1197,67 @@ mod daemon_tests {
         ]
     }
 
+    // the mock daemon is a task beside the client, so the runtime must be able to run both:
+    // a single-threaded one never schedules the server while the client is busy writing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn slash_term_sends_keystrokes_to_the_daemon_s_shell() {
+        let mut replies = startup_replies();
+        replies.push(("term.open", json!({"term_id": "term-1"})));
+        let (mut client, server) = daemon(replies);
+        let backend = ratatui::backend::TestBackend::new(80, 24);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+
+        let mut stream = typed("/term");
+        stream.push(press(crossterm::event::KeyCode::Enter));
+        // the keys after the command are the shell's, not the composer's.
+        stream.extend(typed("ls"));
+        stream.push(Event::Key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('d'),
+            crossterm::event::KeyModifiers::CONTROL,
+        )));
+
+        run_with(
+            &mut client,
+            Some("s1".to_owned()),
+            false,
+            &mut terminal,
+            keys(stream),
+        )
+        .await
+        .expect("run");
+
+        drop(client);
+        let seen = server.await.expect("server");
+        assert!(
+            seen.iter().any(|r| r["method"] == "term.open"),
+            "the terminal was opened: {seen:?}"
+        );
+        let typed_into_the_shell: String = seen
+            .iter()
+            .filter(|r| r["method"] == "term.input")
+            .filter_map(|r| {
+                let data = r["params"]["data"].as_str()?;
+                String::from_utf8(
+                    base64::Engine::decode(&base64::engine::general_purpose::STANDARD, data)
+                        .ok()?,
+                )
+                .ok()
+            })
+            .collect();
+        assert_eq!(
+            typed_into_the_shell, "ls",
+            "the keys after /term belong to the shell: {seen:?}"
+        );
+        assert!(
+            seen.iter().any(|r| r["method"] == "term.close"),
+            "ctrl+d closed the terminal: {seen:?}"
+        );
+        assert!(
+            !seen.iter().any(|r| r["method"] == "turn.start"),
+            "nothing was sent as a prompt: {seen:?}"
+        );
+    }
+
     #[tokio::test]
     async fn a_typed_prompt_starts_a_turn() {
         let (mut client, server) = daemon(startup_replies());
@@ -1694,6 +1764,28 @@ async fn run_command(
         },
         "/effort" => set_effort(client, app, arg).await,
         "/exit" | "/quit" => return Ok(true),
+        // a shell on the daemon's host: the client draws it, the daemon runs it.
+        "/term" => {
+            let cwd = app.tab().cwd.clone();
+            let (width, height) = app.viewport;
+            // the body the terminal is given: the strip and the status bar are not its rows,
+            // and its own frame takes two columns and two rows.
+            let cols = width.saturating_sub(2).max(20);
+            let rows = height.saturating_sub(4).max(4);
+            match rpc(
+                client,
+                "term.open",
+                json!({"cwd": cwd, "cols": cols, "rows": rows}),
+            )
+            .await
+            {
+                Ok(result) => {
+                    let id = result["term_id"].as_str().unwrap_or_default().to_owned();
+                    app.open_term(id, cols, rows);
+                }
+                Err(err) => app.tab_mut().push(app::Role::Error, err),
+            }
+        }
         "/help" => {
             app.tab_mut().push(app::Role::System, app::HELP_COMMANDS);
         }
@@ -2011,7 +2103,75 @@ async fn apply_frame(
                 app.tab_mut().push(app::Role::Error, err);
             }
         }
+        // the daemon's shell said something: parse it into the screen and draw.
+        "term.output" => {
+            let id = frame["params"]["term_id"].as_str().unwrap_or_default();
+            if let Some(term) = app.term.as_mut().filter(|term| term.id == id) {
+                let data = frame["params"]["data"].as_str().unwrap_or_default();
+                if let Ok(bytes) =
+                    base64::Engine::decode(&base64::engine::general_purpose::STANDARD, data)
+                {
+                    term.feed(&bytes);
+                    app.touch();
+                }
+            }
+        }
+        // the shell exited on its own: nothing is left to type into.
+        "term.exited" => {
+            let id = frame["params"]["term_id"].as_str().unwrap_or_default();
+            if app.term.as_ref().is_some_and(|term| term.id == id) {
+                app.term = None;
+                app.touch();
+                app.tab_mut()
+                    .push(app::Role::System, "terminal closed".to_owned());
+            }
+        }
         _ => {}
     }
     Ok(())
+}
+
+/// sends the operator's keystrokes to the daemon's shell. no reply is waited on: a terminal
+/// that waited for a round trip per key would feel like lag.
+#[allow(clippy::future_not_send)]
+async fn send_term_input(client: &mut Client, app: &App, bytes: Vec<u8>) {
+    let Some(term) = &app.term else { return };
+    let data = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &bytes);
+    let _ = client
+        .request("term.input", json!({"term_id": term.id, "data": data}))
+        .await;
+}
+
+/// leaves the terminal and stops the shell behind it.
+#[allow(clippy::future_not_send)]
+async fn close_term(client: &mut Client, app: &mut App) {
+    if let Some(term) = app.term.take() {
+        let _ = client
+            .request("term.close", json!({"term_id": term.id}))
+            .await;
+    }
+    app.touch();
+}
+
+/// tells the daemon the size of the terminal the client is drawing, when it changed. the
+/// screen is resized with it, so the two never disagree about where a line wraps.
+#[allow(clippy::future_not_send)]
+async fn sync_term_size(client: &mut Client, app: &mut App) {
+    let Some(term) = app.term.as_mut() else {
+        return;
+    };
+    let (width, height) = app.viewport;
+    let cols = width.saturating_sub(2).max(20);
+    let rows = height.saturating_sub(4).max(4);
+    if !term.resize(cols, rows) {
+        return;
+    }
+    let id = term.id.clone();
+    let _ = client
+        .request(
+            "term.resize",
+            json!({"term_id": id, "cols": cols, "rows": rows}),
+        )
+        .await;
+    app.touch();
 }

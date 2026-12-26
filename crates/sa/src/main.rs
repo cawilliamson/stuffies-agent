@@ -24,7 +24,7 @@ async fn main() -> ExitCode {
     let screen = wants_the_screen(parsed.command.as_ref())
         && std::io::stdin().is_terminal()
         && std::io::stdout().is_terminal();
-    init_tracing(default_level, screen);
+    init_tracing(default_level, screen, parsed.standalone);
 
     let result = match parsed.command {
         // no subcommand means attach: `sa` on its own should get you working.
@@ -92,13 +92,9 @@ fn quiet_markdown(
 /// starts the log.
 ///
 /// when the tui owns the terminal, a line written to stderr is drawn over the interface,
-/// so the log goes to a file under the state directory instead. a dependency's warning
-/// must never corrupt the display.
-fn init_tracing(level: &str, screen: bool) {
-    let Some(file) = screen
-        .then(|| log_file_in(&sa_daemon::state_dir()))
-        .flatten()
-    else {
+/// so the log goes to a file instead. a dependency's warning must never corrupt the display.
+fn init_tracing(level: &str, screen: bool, standalone: bool) {
+    let Some(file) = screen.then(|| log_file_in(&log_dir(standalone))).flatten() else {
         tracing_subscriber::fmt()
             .with_writer(std::io::stderr)
             .with_env_filter(filter_for(level, screen))
@@ -109,6 +105,16 @@ fn init_tracing(level: &str, screen: bool) {
         .with_writer(file)
         .with_env_filter(filter_for(level, screen))
         .init();
+}
+
+/// where the tui's log goes: the state directory for a client of a daemon, and the temp
+/// directory for a standalone run, which writes nothing into the state directory.
+fn log_dir(standalone: bool) -> std::path::PathBuf {
+    if standalone {
+        std::env::temp_dir().join("stuffies-agent")
+    } else {
+        sa_daemon::state_dir()
+    }
 }
 
 /// the file the tui's log goes to, or none when the directory cannot be written.
@@ -210,6 +216,15 @@ mod tests {
         assert!(
             dir.path().join("sa-tui.log").is_file(),
             "the log is a file, not the terminal"
+        );
+    }
+
+    #[test]
+    fn a_standalone_run_logs_outside_the_state_directory() {
+        assert_ne!(
+            log_dir(true),
+            sa_daemon::state_dir(),
+            "a run that keeps nothing must not write its log into the state directory"
         );
     }
 

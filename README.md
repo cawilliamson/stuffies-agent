@@ -36,19 +36,26 @@ and no shim exists to protect a decision that has not shipped.
 
 ## the workflow this exists for
 
-1. Start work on the laptop with a local daemon.
-2. Hand the session to a remote daemon before shutting the laptop down.
-3. The remote daemon continues the work unattended.
-4. In the morning, attach to the remote daemon and read what happened.
-5. Hand the session back to the laptop and continue locally.
+1. The work happens on the machine that runs the daemon: the repository, the code and the
+   toolchain are all there.
+2. The laptop attaches to that daemon over the encrypted transport. It is a view of the
+   session, not the place the session lives.
+3. Shut the laptop down and the daemon carries on with the turn already running.
+4. In the morning, attach again and read what happened. Nothing was moved to do it.
 
-Every feature is justified by that loop. A feature that does not serve it is deferred, and
-the ones that serve it are the ones the tests describe.
+There is no hand over and no hand back. A session stays on the host that runs it, so a
+client is only ever a view of the log: closing one changes nothing, and opening another
+picks up exactly where the log is. The daemon is the same program whether it is reached over
+the unix socket on the same machine or over the encrypted tcp listener from the laptop, so
+"local" is just the daemon on your own box — and the laptop needs no copy of the
+repository, no toolchain and no session state to be a client of one.
 
-There are two workloads and they are served by different surfaces. Coding is the local,
-interactive, high-bandwidth loop. Knowledge is the low-bandwidth, asynchronous loop. They
-share one daemon because both need the same things: a durable event log, tool execution, and
-the ability to keep working after the client goes away.
+There are two workloads and they are served by different surfaces. Coding is the
+high-bandwidth loop: the turn edits on the daemon's host and the client draws the transcript,
+with a terminal on that same host beside it for the commands the operator runs themselves.
+Knowledge is the low-bandwidth, asynchronous loop. They share one daemon because both need
+the same things: a durable event log, tool execution, and the ability to keep working after
+the client goes away.
 
 ## remote connectivity
 
@@ -62,6 +69,41 @@ in `$XDG_CONFIG_HOME/stuffies-agent/authorized_devices`, which is re-read on eve
 The client half is `SA_REMOTE` (the address) and `SA_DAEMON_KEY` (the daemon's public key as
 hex, pinned in the handshake). Setting `SA_REMOTE` replaces the unix socket for that process;
 without `SA_DAEMON_KEY` it refuses to connect rather than trust whatever answers.
+
+This is the ordinary way to use `sa` across machines, not an escape hatch, because the work
+stays on the daemon's host: the client attaches, shows the transcript and sends the prompt.
+`/term` opens a shell on that same host from the same client, so reaching for a second ssh
+is never needed. That is what makes attaching the only thing a client ever does.
+
+## the daemon's terminal
+
+`/term` opens a shell on the host the daemon runs on and takes the screen. The daemon owns
+the pty and the process; the client owns the screen. What crosses the wire is the raw byte
+stream the shell writes and the bytes the operator types back, so the client draws the same
+thing a local terminal would: the pty is `portable-pty` and the client parses the stream
+with `vt100`, which is the one place an escape sequence becomes cells. Nothing on the daemon
+renders anything, and nothing about the terminal is persisted: it is the operator's shell,
+not part of the session's log.
+
+`term.open` answers with a terminal id, `term.input` sends keystrokes, `term.resize` tells
+the pty its size and `term.close` stops the shell. Output is pushed as `term.output` to the
+connection that opened it and nowhere else; a connection that goes away takes its terminals
+with it. `ctrl+d` leaves the terminal in the client, which is the one key the client keeps
+for itself.
+
+## running without a daemon
+
+`sa --standalone` is a supported way to use `sa` with no daemon running, not a debugging
+mode. It builds the same backend — the same dispatcher, manager and tools — inside the
+client process, over a socketpair and an in-memory store. Nothing outlives the run: no
+database, no socket, no session.
+
+The state directory is read-only to it. What it needs to write as it goes — checkpoints and
+spilled tool output — goes in a temporary directory of its own, removed with the connection,
+and what it reads from the state directory (the effort cache) it leaves exactly as it found
+it. So a standalone run beside a daemon neither disturbs the daemon nor inherits its rows.
+What it loses is what a daemon is for: durability, resume, detach, and a second client
+seeing the same session.
 
 ## what is deliberately not built
 
@@ -143,12 +185,15 @@ contain no protocol logic. Adding a transport must not add a code path in the di
 adding a method must not require touching a transport. That is what keeps a unix socket, a
 stdio proxy, an in-process pair and an HTTP carrier from drifting apart.
 
-## why sqlite at rest and a bundle in transit
+## why sqlite at rest
 
 A daemon with several sessions writing concurrently needs atomic commit and crash safety. An
 append-only text file needs hand-rolled locking and torn-tail repair, and a `kill -9`
-mid-tool-call must not require a repair pass. The bundle is the transit format and is written
-atomically, so there is exactly one write path for each and neither is a second live store.
+mid-tool-call must not require a repair pass.
+
+The bundle this section used to describe was the transit format for handing a session to
+another daemon. There is no hand over: a session stays on the host that runs it, so nothing
+needs a transit format and there is one store rather than a live one and a copy in flight.
 
 ## why the epoch and not a clock
 
@@ -159,13 +204,12 @@ server must not be load-bearing, and a lease that expires is a lease that can ex
 
 | decision | alternative considered | why rejected |
 | --- | --- | --- |
+| the work runs on the daemon's host | handing a session to a remote daemon and back | a bundle to write, a stale-owner epoch to fence and two copies of the log to keep in step, for a session that never needed to move |
 | checkpoint in a shadow store | private refs in the workspace's `.git` | a trace in the user's repository |
 | checkpoint by tree snapshot | `git stash push` / `git stash create` | cleans the worktree; ignores untracked files |
 | checkpoints written by `git` | `gix`'s object and reference crates writing the format ourselves | a second implementation of what a worktree holds |
 | move by default, fork on request | one mode with a `--fork` flag | an accidental fork diverges silently |
 | epoch counter for fencing | lease timestamps | clock skew must not be load-bearing |
-| bundle as one file | tar stream over the JSON-RPC channel | would need base64 and a framing exception |
-| dedicated `ssh ... sa handoff --receive` | binary frames on the RPC channel | keeps one framing rule for the channel |
 | tcp with tls 1.3 and raw public keys | SSH stdio for remote | one carrier for every surface; identity is a pinned key, not a host |
 | HTTP served by the daemon | a separate gateway process | HTTP is a passive carrier; a gateway widens the failure domain |
 | SSE with `Last-Event-ID` | websockets | would duplicate a reconnect protocol the daemon has |
@@ -180,26 +224,33 @@ server must not be load-bearing, and a lease that expires is a lease that can ex
 ## settled questions
 
 - **Remote toolchain.** A pre-provisioned host is the contract. `nix develop` integration is
-  deferred past v5.0; `toolchain_hint` is recorded for diagnostics only, and import warns when
-  the hint names a tool the target lacks. The daemon is not a build orchestrator.
+  deferred past v5.0. The daemon is not a build orchestrator.
 - **Checkpoint retention.** Ten per session, pruned automatically, and anything older than
   seven days deleted with its objects. A checkpoint nothing will restore is a leak.
-- **Bundle transport.** A separate `ssh <host> sa handoff --receive` invocation streaming raw
-  bytes, not the JSON-RPC channel.
 - **Web surface.** Served by the daemon over loopback HTTP with token plus header
   authentication, TLS terminated by a reverse proxy.
 - **Knowledge isolation.** A namespace ACL enforced in the dispatcher.
+- **Where a session lives.** On the host that runs its daemon, for its whole life. Handing
+  one to another daemon — and the bundle, the `ssh ... sa handoff --receive` invocation and
+  the `handoff.*` methods — is dropped rather than built.
 
 ## still open
 
-- Whether a `--with-knowledge` flag that ships the referenced knowledge files in a bundle is
-  wanted. Not required for the motivating workflow.
+- Whether a terminal survives its connection, and whether a client should be able to attach
+  to one another client opened. Today a shell belongs to the connection that opened it and
+  ends with it, which is the simplest rule that leaves nothing running on the daemon's host.
+- When the `handoff.*` methods come out of the dispatcher. They answer `-32014` today, so a
+  client can still tell "not yet" from "no such method"; the milestone that would have made
+  them real is gone.
 
 ## release order
 
 The tests describe behaviour; the order the surfaces are wanted is history rather than a
 requirement. v1.0 through v1.3 are built: the daemon, the event log, the model client, the
-tools, the checkpoint store, goal mode, the line client and the terminal front end. v2.0 (web
-surface), v3.0 (knowledge) and v4.0 (remote handoff) are designed but not built. v5.0 is
-packaging: the systemd unit, a Nix module, auto-spawn under a bind lock, blob garbage
-collection and an optional `session.purge`.
+tools, the checkpoint store, goal mode, the line client, the terminal front end, the
+encrypted tcp transport that lets a client attach to a daemon on another machine, and the
+daemon-side terminal `/term` opens. v2.0 (web surface) and v3.0 (knowledge) are designed but
+not built. The handoff milestone is dropped: a session does not move between daemons, so
+there is no bundle to send and no hand over to survive. v5.0 is packaging: the systemd unit,
+a Nix module, auto-spawn under a bind lock, blob garbage collection and an optional
+`session.purge`.

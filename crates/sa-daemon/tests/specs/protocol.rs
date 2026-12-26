@@ -524,9 +524,10 @@ async fn a_silent_connection_is_closed() {
 /// events.unsubscribe   goal.set            goal.status          goal.stop hello
 /// lsp.list            mcp.list             model.effort model.list           model.select
 /// ping session.attach       session.create      session.cwd          session.delete session.fork
-/// session.list        session.rename       session.restore session.usage        turn.cancel
-/// turn.dequeue         turn.follow_up turn.queue_drop      turn.resume         turn.start
-/// turn.status turn.steer ``` `handoff.accept`, `handoff.export` and `handoff.import` SHALL answer
+/// session.list        session.rename       session.restore session.usage        term.close
+/// term.input          term.open            term.resize          turn.cancel turn.dequeue
+/// turn.follow_up turn.queue_drop      turn.resume         turn.start turn.status turn.steer
+/// ``` `handoff.accept`, `handoff.export` and `handoff.import` SHALL answer
 /// `-32014` rather than `-32601`, so a client can tell "not yet" from "no such method".
 /// `session.fork` SHALL answer `-32014` for the same reason.
 #[tokio::test(flavor = "multi_thread")]
@@ -544,9 +545,10 @@ async fn an_unimplemented_milestone_is_distinguished_from_an_unknown_method() {
 /// events.unsubscribe   goal.set            goal.status          goal.stop hello
 /// lsp.list            mcp.list             model.effort model.list           model.select
 /// ping session.attach       session.create      session.cwd          session.delete session.fork
-/// session.list        session.rename       session.restore session.usage        turn.cancel
-/// turn.dequeue         turn.follow_up turn.queue_drop      turn.resume         turn.start
-/// turn.status turn.steer ``` `handoff.accept`, `handoff.export` and `handoff.import` SHALL answer
+/// session.list        session.rename       session.restore session.usage        term.close
+/// term.input          term.open            term.resize          turn.cancel turn.dequeue
+/// turn.follow_up turn.queue_drop      turn.resume         turn.start turn.status turn.steer
+/// ``` `handoff.accept`, `handoff.export` and `handoff.import` SHALL answer
 /// `-32014` rather than `-32601`, so a client can tell "not yet" from "no such method".
 /// `session.fork` SHALL answer `-32014` for the same reason.
 #[tokio::test(flavor = "multi_thread")]

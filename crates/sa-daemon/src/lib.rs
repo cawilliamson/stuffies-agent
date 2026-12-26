@@ -136,21 +136,21 @@ pub fn allowlist_path() -> PathBuf {
 }
 
 /// stable local identifier, never a hostname or address.
+///
+/// reads `/etc/machine-id`, then the machine-id kept in the state directory. a host with
+/// neither gets an identifier for this process and nothing is written: the state directory
+/// is not this function's to create. the daemon persists one itself so a restart keeps the
+/// same value.
 #[must_use]
 pub fn host_fingerprint(state_dir: &Path) -> String {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
     if let Ok(machine) = std::fs::read("/etc/machine-id") {
         hasher.update(&machine);
+    } else if let Ok(stored) = std::fs::read_to_string(state_dir.join("machine-id")) {
+        hasher.update(stored.trim().as_bytes());
     } else {
-        let path = state_dir.join("machine-id");
-        let value = std::fs::read_to_string(&path).unwrap_or_else(|_| {
-            let generated = uuid::Uuid::new_v4().to_string();
-            let _ = std::fs::create_dir_all(state_dir);
-            let _ = std::fs::write(&path, &generated);
-            generated
-        });
-        hasher.update(value.trim().as_bytes());
+        hasher.update(uuid::Uuid::new_v4().to_string().as_bytes());
     }
     let digest = hasher.finalize();
     let mut out = String::with_capacity(64);
@@ -159,6 +159,19 @@ pub fn host_fingerprint(state_dir: &Path) -> String {
         let _ = write!(out, "{byte:02x}");
     }
     out
+}
+
+/// the daemon's fingerprint: the same identifier, with a machine-id kept in the state
+/// directory when the host has none, so a restart is the same owner.
+fn own_fingerprint(state_dir: &Path) -> std::io::Result<String> {
+    if std::fs::read("/etc/machine-id").is_err() && !state_dir.join("machine-id").exists() {
+        std::fs::create_dir_all(state_dir)?;
+        std::fs::write(
+            state_dir.join("machine-id"),
+            uuid::Uuid::new_v4().to_string(),
+        )?;
+    }
+    Ok(host_fingerprint(state_dir))
 }
 
 /// the workspace gate, when the operator names one.
@@ -203,12 +216,21 @@ struct Host {
 /// `store` is where sessions live. the socket daemon opens the database in the state
 /// directory; a standalone run passes an in-memory one, so nothing it does can reach the
 /// daemon's rows.
+///
+/// `scratch` is where checkpoints and spilled tool output go. `None` is the daemon, which
+/// keeps them in the state directory it owns; a path is a run that outlives nothing, and
+/// then the state directory is only read: what it learns there is not written back and
+/// nothing new is created in it.
 async fn host(
     cfg: &Config,
     provider: Arc<dyn Provider>,
     store: Store,
+    scratch: Option<&Path>,
 ) -> Result<Host, DaemonError> {
-    std::fs::create_dir_all(&cfg.state_dir)?;
+    if scratch.is_none() {
+        std::fs::create_dir_all(&cfg.state_dir)?;
+    }
+    let scratch_dir = scratch.unwrap_or(&cfg.state_dir).to_path_buf();
 
     // ask the endpoint what it serves rather than inventing a name. if it cannot answer
     // yet, keep asking in the background: the bar simply omits the area until it can.
@@ -269,7 +291,13 @@ async fn host(
     }
 
     // effort levels are probed once and then remembered, so a restart costs no requests.
-    let cache = sa_core::llm::EffortCache::new(cfg.state_dir.join("efforts.json"));
+    // a run that keeps nothing still reads what a daemon learned and writes nothing back.
+    let efforts = cfg.state_dir.join("efforts.json");
+    let cache = if scratch.is_none() {
+        sa_core::llm::EffortCache::new(efforts)
+    } else {
+        sa_core::llm::EffortCache::read_only(efforts)
+    };
     // the endpoint the provider actually speaks to, not the one the environment names: they
     // can differ, and a key from the wrong one caches one server's levels under another's.
     let endpoint = provider.endpoint();
@@ -384,8 +412,8 @@ async fn host(
             lsp,
             gate: gate_from_env(),
             lock_dir: cfg.runtime_dir.join("locks"),
-            checkpoint_dir: cfg.state_dir.join("checkpoints"),
-            spill_dir: cfg.state_dir.join("spill"),
+            checkpoint_dir: scratch_dir.join("checkpoints"),
+            spill_dir: scratch_dir.join("spill"),
             turn_timeout_secs: cfg.turn_timeout_secs,
             tool_timeout_secs: cfg.tool_timeout_secs,
             aux_budget_secs: cfg.aux_budget_secs,
@@ -395,7 +423,7 @@ async fn host(
     // a checkpoint nothing will restore is a leak. expire them at startup rather than on a
     // timer: a daemon that is not running has nothing to expire on behalf of.
     let expired = sa_core::workspace::expire_checkpoints(
-        &cfg.state_dir.join("checkpoints"),
+        &scratch_dir.join("checkpoints"),
         sa_core::workspace::CHECKPOINT_MAX_AGE,
     );
     if expired > 0 {
@@ -419,34 +447,59 @@ async fn host(
 ///
 /// nothing is bound: no socket file, no port, no listener. a daemon already running on this
 /// machine is never contacted and never disturbed, and because the store is in memory the
-/// run leaves no session behind. this is a way to exercise one build end to end, not a
-/// second daemon.
+/// run leaves no session behind. it is the supported way to use `sa` without a daemon
+/// running, and it is read-only for the state directory: what it needs to write as it goes
+/// — checkpoints and spilled output — lives in a temporary directory removed with the
+/// connection.
 pub async fn standalone(
     cfg: Config,
     provider: Arc<dyn Provider>,
 ) -> Result<UnixStream, DaemonError> {
-    let host = host(&cfg, provider, Store::open_in_memory()?).await?;
+    let scratch = Scratch::new()?;
+    let host = host(&cfg, provider, Store::open_in_memory()?, Some(&scratch.dir)).await?;
     let (backend, client) = UnixStream::pair()?;
     tokio::spawn(async move {
         if let Err(err) = conn::serve(backend, host.dispatcher, host.manager).await {
             tracing::debug!(%err, "standalone connection closed");
         }
+        // the scratch directory is removed with the connection it belonged to.
+        drop(scratch);
     });
     Ok(client)
 }
 
+/// a run's own scratch directory, removed when the run ends.
+struct Scratch {
+    dir: PathBuf,
+}
+
+impl Scratch {
+    fn new() -> std::io::Result<Self> {
+        let dir = std::env::temp_dir().join(format!("stuffies-agent-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir)?;
+        Ok(Self { dir })
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
 /// runs the daemon until `shutdown` resolves.
 pub async fn run(
-    cfg: Config,
+    mut cfg: Config,
     provider: Arc<dyn Provider>,
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), DaemonError> {
     socket::prepare_runtime_dir(&cfg.runtime_dir)?;
+    cfg.host_fingerprint = own_fingerprint(&cfg.state_dir)?;
     let store = Store::open(&cfg.db_path)?;
     let Host {
         dispatcher,
         manager,
-    } = host(&cfg, provider, store).await?;
+    } = host(&cfg, provider, store, None).await?;
 
     let listener = socket::bind(&cfg.socket_path)?;
     let remote = cfg
@@ -522,5 +575,22 @@ async fn tcp_accept(
                 .await
         }
         None => std::future::pending().await,
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    /// a standalone run's scratch directory is removed with the run that made it.
+    #[test]
+    fn a_scratch_directory_is_removed_when_the_run_ends() {
+        let path = {
+            let scratch = Scratch::new().expect("scratch");
+            assert!(scratch.dir.is_dir(), "the scratch directory is created");
+            scratch.dir.clone()
+        };
+        assert!(!path.exists(), "the scratch directory outlived the run");
     }
 }

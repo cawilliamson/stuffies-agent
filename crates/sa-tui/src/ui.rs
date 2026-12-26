@@ -1170,9 +1170,28 @@ pub fn hit(app: &App, area: Rect, column: u16, row: u16) -> Option<Hit> {
 
 /// draws the whole screen, returning where the text cursor belongs.
 pub fn render(frame: &mut Frame<'_>, app: &mut App) -> Option<(u16, u16)> {
-    let screen = regions(app, frame.area());
+    let area = frame.area();
+    app.viewport = (area.width, area.height);
+    let screen = regions(app, area);
 
     frame.render_widget(Paragraph::new(tab_bar(app, screen.tabs.width)), screen.tabs);
+
+    // a shell on the daemon's host takes the body: everything between the strip and the
+    // status bar, which is the room a terminal expects to be given.
+    if app.term.is_some() {
+        let body = Rect {
+            x: area.x,
+            y: area.y.saturating_add(1),
+            width: area.width,
+            height: area.height.saturating_sub(2),
+        };
+        let cursor = term_panel(frame, body, app);
+        frame.render_widget(
+            Paragraph::new(status_bar(app, screen.status.width)),
+            screen.status,
+        );
+        return cursor;
+    }
 
     // a session that has not been asked anything yet opens on the greeting, and a greeting
     // is not a transcript: it is drawn on the pane rather than inside a frame. that puts the
@@ -1226,6 +1245,98 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) -> Option<(u16, u16)> {
         screen.status,
     );
     cursor
+}
+
+/// the cells this client's parser holds for the daemon's terminal.
+///
+/// every cell carries its own colours and attributes, so the screen the shell drew is the
+/// screen the operator sees: nothing here interprets a sequence, it draws what the parser
+/// already understood.
+fn term_panel(frame: &mut Frame<'_>, area: Rect, app: &App) -> Option<(u16, u16)> {
+    let term = app.term.as_ref()?;
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(RULE))
+        .title(
+            Line::from(format!(" {} \u{00b7} ctrl+d to exit ", term.id))
+                .style(Style::default().fg(app::DIM)),
+        );
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let screen = term.screen();
+    let mut lines: Vec<Line<'static>> = Vec::with_capacity(usize::from(inner.height));
+    for row in 0..inner.height {
+        let mut spans: Vec<Span<'static>> = Vec::new();
+        let mut text = String::new();
+        let mut style = Style::default().fg(app::INK);
+        for col in 0..inner.width {
+            let Some(cell) = screen.cell(row, col) else {
+                break;
+            };
+            // a wide character's second cell is covered by the character before it.
+            if cell.is_wide_continuation() {
+                continue;
+            }
+            let cell_style = cell_style(cell);
+            if cell_style != style {
+                if !text.is_empty() {
+                    spans.push(Span::styled(std::mem::take(&mut text), style));
+                }
+                style = cell_style;
+            }
+            let contents = cell.contents();
+            if contents.is_empty() {
+                text.push(' ');
+            } else {
+                text.push_str(contents);
+            }
+        }
+        if !text.is_empty() {
+            spans.push(Span::styled(text, style));
+        }
+        lines.push(Line::from(spans));
+    }
+    frame.render_widget(Paragraph::new(lines), inner);
+
+    let (row, col) = screen.cursor_position();
+    let visible = !screen.hide_cursor() && row < inner.height && col < inner.width;
+    visible.then(|| (inner.x + col, inner.y + row))
+}
+
+/// one cell's colours and attributes as a ratatui style. a default colour is our ink, so a
+/// shell that never set a colour still reads on this theme.
+fn cell_style(cell: &vt100::Cell) -> Style {
+    let mut style = Style::default().fg(vt100_colour(cell.fgcolor()).unwrap_or(app::INK));
+    if let Some(bg) = vt100_colour(cell.bgcolor()) {
+        style = style.bg(bg);
+    }
+    if cell.bold() {
+        style = style.add_modifier(Modifier::BOLD);
+    }
+    if cell.dim() {
+        style = style.add_modifier(Modifier::DIM);
+    }
+    if cell.italic() {
+        style = style.add_modifier(Modifier::ITALIC);
+    }
+    if cell.underline() {
+        style = style.add_modifier(Modifier::UNDERLINED);
+    }
+    if cell.inverse() {
+        style = style.add_modifier(Modifier::REVERSED);
+    }
+    style
+}
+
+/// a terminal colour, or `None` when the shell left it at the default.
+const fn vt100_colour(colour: vt100::Color) -> Option<Color> {
+    match colour {
+        vt100::Color::Default => None,
+        vt100::Color::Idx(index) => Some(Color::Indexed(index)),
+        vt100::Color::Rgb(r, g, b) => Some(Color::Rgb(r, g, b)),
+    }
 }
 
 #[cfg(test)]

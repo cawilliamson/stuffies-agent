@@ -252,6 +252,92 @@ pub(crate) fn the_daemon_is_undisturbed(world: &mut Spec) {
     assert!(meta.file_type().is_socket(), "the daemon socket went away");
 }
 
+/// the names in a directory, sorted, so a before and an after can be compared.
+fn listing(dir: &std::path::Path) -> String {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .expect("read the directory")
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names.join(",")
+}
+
+/// a standalone run of a whole turn, over a state directory that already holds a file.
+pub(crate) async fn a_standalone_turn(world: &mut Spec) {
+    let root = world.ensure_dir();
+    let state = root.join("state");
+    std::fs::create_dir_all(&state).expect("state dir");
+    std::fs::write(state.join("efforts.json"), "{}").expect("seed the effort cache");
+    let workspace = root.join("workspace");
+    std::fs::create_dir_all(&workspace).expect("workspace");
+
+    let cfg = sa_daemon::Config::at(&root);
+    let provider: std::sync::Arc<dyn sa_core::llm::Provider> =
+        std::sync::Arc::new(sa_core::test_model::ScriptedProvider::new(vec![
+            crate::world::says("done"),
+        ]));
+    let stream = sa_daemon::standalone(cfg, provider)
+        .await
+        .expect("standalone backend");
+    let mut client = sa_client::Client::from_stream(stream);
+    client.handshake("spec").await.expect("handshake");
+    let created = client
+        .call(
+            "session.create",
+            json!({"cwd": workspace.display().to_string(), "title": "t"}),
+        )
+        .await
+        .expect("session.create");
+    let id = created["session_id"].as_str().expect("session id");
+    client
+        .call("events.subscribe", json!({"session_id": id, "from_seq": 0}))
+        .await
+        .expect("events.subscribe");
+    client
+        .call(
+            "turn.start",
+            json!({"session_id": id, "prompt": "go", "detach": true}),
+        )
+        .await
+        .expect("turn.start");
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut checkpointed = false;
+    loop {
+        let frame = tokio::time::timeout_at(deadline, client.next_notification())
+            .await
+            .expect("the turn ended")
+            .expect("a frame");
+        if frame["method"] != "event" {
+            continue;
+        }
+        match frame["params"]["kind"].as_str().unwrap_or_default() {
+            "checkpoint" => checkpointed = true,
+            "turn.completed" => break,
+            _ => {}
+        }
+    }
+    // the checkpoint is the thing that proves the run wrote somewhere, so it must have
+    // happened and it must not have landed in the state directory.
+    world.rendered = Some(format!("{}:{checkpointed}", listing(&state)));
+}
+
+pub(crate) fn the_state_directory_is_untouched(world: &mut Spec) {
+    assert_eq!(
+        world.rendered.as_deref(),
+        Some("efforts.json:true"),
+        "the run wrote into the state directory, or never checkpointed"
+    );
+    let root = world.root();
+    let cache = std::fs::read_to_string(root.join("state/efforts.json")).expect("the cache");
+    assert_eq!(cache, "{}", "the run rewrote what it read");
+    assert!(
+        !root.join("state/checkpoints").exists() && !root.join("state/spill").exists(),
+        "the run kept a checkpoint or spilled output in the state directory"
+    );
+}
+
 // ---- the scenarios, as tests ----
 
 /// The socket and its directory are private
@@ -375,7 +461,9 @@ async fn a_detached_turn_finishes_with_nobody_watching() {
 /// Requirement: Standalone backend
 /// `sa --standalone <command>` SHALL run the backend inside the client process over a `socketpair`.
 /// It SHALL NOT bind a socket, contact a running daemon, or open the on-disk database: its store is
-/// in memory and nothing outlives the run.
+/// in memory and nothing outlives the run. It SHALL NOT write to the state directory: what it needs
+/// to write as it goes SHALL live in a temporary directory removed with the run, and what it reads
+/// from the state directory SHALL be left as it was.
 #[tokio::test(flavor = "multi_thread")]
 async fn standalone_writes_no_state() {
     let mut world = crate::world::Spec::default();
@@ -388,10 +476,27 @@ async fn standalone_writes_no_state() {
 /// Requirement: Standalone backend
 /// `sa --standalone <command>` SHALL run the backend inside the client process over a `socketpair`.
 /// It SHALL NOT bind a socket, contact a running daemon, or open the on-disk database: its store is
-/// in memory and nothing outlives the run.
+/// in memory and nothing outlives the run. It SHALL NOT write to the state directory: what it needs
+/// to write as it goes SHALL live in a temporary directory removed with the run, and what it reads
+/// from the state directory SHALL be left as it was.
 #[tokio::test(flavor = "multi_thread")]
 async fn standalone_ignores_a_running_daemon() {
     let mut world = crate::world::Spec::default();
     crate::daemon_lifecycle::standalone_beside_a_daemon(&mut world).await;
     crate::daemon_lifecycle::the_daemon_is_undisturbed(&mut world);
+}
+
+/// Standalone leaves the state directory as it found it
+///
+/// Requirement: Standalone backend
+/// `sa --standalone <command>` SHALL run the backend inside the client process over a `socketpair`.
+/// It SHALL NOT bind a socket, contact a running daemon, or open the on-disk database: its store is
+/// in memory and nothing outlives the run. It SHALL NOT write to the state directory: what it needs
+/// to write as it goes SHALL live in a temporary directory removed with the run, and what it reads
+/// from the state directory SHALL be left as it was.
+#[tokio::test(flavor = "multi_thread")]
+async fn standalone_leaves_the_state_directory_as_it_found_it() {
+    let mut world = crate::world::Spec::default();
+    crate::daemon_lifecycle::a_standalone_turn(&mut world).await;
+    crate::daemon_lifecycle::the_state_directory_is_untouched(&mut world);
 }
