@@ -784,3 +784,57 @@ async fn the_tool_records_the_event_the_loop_reads() {
     crate::tools::the_model_calls_goal_done(&mut world).await;
     crate::tools::goal_done_is_in_the_log(&mut world);
 }
+
+/// a command that outlives its deadline costs one round trip, not the turn.
+pub(crate) async fn a_command_runs_past_its_deadline(world: &mut Spec) {
+    world.tool_timeout_secs = 1;
+    world.script = vec![
+        vec![
+            sa_core::test_model::tool_call(
+                "c1".to_owned(),
+                "shell".to_owned(),
+                json!({"command": "sleep 30"}).to_string(),
+            ),
+            sa_core::test_model::done("tool_use".to_owned(), 1, 1, 0),
+        ],
+        crate::world::says("carried on"),
+    ];
+    world.run_turn("go").await;
+}
+
+pub(crate) fn the_turn_carries_on(world: &mut Spec) {
+    let failed = world.of_kind(sa_proto::session::kinds::TOOL_FAILED);
+    let event = failed.first().expect("tool.failed");
+    assert!(
+        event["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("timed out")),
+        "not the deadline: {event}"
+    );
+    assert!(
+        world
+            .of_kind(sa_proto::session::kinds::TURN_INTERRUPTED)
+            .is_empty(),
+        "the turn was aborted by a tool call"
+    );
+    assert!(
+        !world
+            .of_kind(sa_proto::session::kinds::TURN_COMPLETED)
+            .is_empty(),
+        "the turn did not finish"
+    );
+}
+
+/// A command past its deadline is returned to the model
+///
+/// Requirement: Tool deadline
+/// A tool call SHALL be bounded by `SA_TOOL_TIMEOUT` seconds, default 600. A call that runs past it
+/// SHALL be stopped, recorded as one `tool.failed`, and its timeout SHALL be returned to the model
+/// as the call's result so the turn continues. The turn's own timeout SHALL remain the backstop for
+/// a stalled provider.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_past_its_deadline_is_returned_to_the_model() {
+    let mut world = crate::world::Spec::default();
+    crate::tools::a_command_runs_past_its_deadline(&mut world).await;
+    crate::tools::the_turn_carries_on(&mut world);
+}

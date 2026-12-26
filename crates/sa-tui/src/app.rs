@@ -497,6 +497,9 @@ pub struct Entry {
     /// for tool entries: whether the call is still in flight. a command that runs for a
     /// minute looks finished without this.
     pub running: bool,
+    /// for tool entries: when the call started, so a running one can say how long it has
+    /// been going. absent on an entry that never ran.
+    pub started: Option<std::time::Instant>,
 }
 
 impl Entry {
@@ -511,7 +514,15 @@ impl Entry {
             effort: None,
             expanded: false,
             running: false,
+            started: None,
         }
+    }
+
+    /// how long a call still in flight has been running, or `None` when it is not.
+    #[must_use]
+    pub fn elapsed(&self) -> Option<std::time::Duration> {
+        self.running
+            .then(|| self.started.map_or_default(|at| at.elapsed()))
     }
 }
 
@@ -643,6 +654,9 @@ pub struct Tab {
     /// stored anywhere else: the model sends the whole list each time, so this is what the
     /// newest call said and a plan it cleared is empty again.
     pub todos: Vec<Todo>,
+    /// whether the plan shows every step or only as many as the panel has room for. the
+    /// same `ctrl+x` that opens a collapsed tool output opens it.
+    pub todos_expanded: bool,
     /// messages the daemon is holding for the running turn, in delivery order.
     pub queued: Vec<Queued>,
     /// which queued message the operator is on, when the queue has focus.
@@ -718,6 +732,7 @@ impl Tab {
             history_at: None,
             history_draft: String::new(),
             todos: Vec::new(),
+            todos_expanded: false,
             queued: Vec::new(),
             queue_focus: None,
             max_scroll: 0,
@@ -762,9 +777,8 @@ impl Tab {
         self.touch();
     }
 
-    /// expands every folded tool output in the transcript, and folds them all again once
-    /// nothing is folded, so the whole session's output is one key away rather than the
-    /// newest entry only.
+    /// every line of every tool output, or only their tails. the plan opens with them:
+    /// the panel caps a long plan, and this is the key that shows the rest of it.
     pub fn toggle_expand(&mut self) {
         let folded = self
             .transcript
@@ -775,6 +789,7 @@ impl Tab {
                 entry.expanded = folded;
             }
         }
+        self.todos_expanded = !self.todos_expanded;
         self.content_rev = self.content_rev.wrapping_add(1);
         self.cache = None;
         self.touch();
@@ -1249,6 +1264,12 @@ impl Tab {
 
     /// advances the animations and the flash to `now`.
     pub fn tick_at(&mut self, now: std::time::Instant) {
+        // a call in flight says how long it has been going, and that figure lives in the
+        // rendered transcript: rebuild it each tick, or the clock stops where the cache was
+        // built and a command that is still working looks wedged after a minute.
+        if self.transcript.iter().any(|entry| entry.running) {
+            self.content_rev = self.content_rev.wrapping_add(1);
+        }
         // the bar is transient: drop it once the operator has stopped scrolling. this runs
         // before the early return below, or a busy tab would keep the bar up forever.
         if let Some(at) = self.scroll_touched {
@@ -1441,6 +1462,7 @@ impl Tab {
                 let mut entry = Entry::new(Role::Tool, args);
                 entry.tool = Some(tool.to_owned());
                 entry.running = true;
+                entry.started = Some(now);
                 self.tool_running = true;
                 self.push_entry(entry);
             }
@@ -1483,7 +1505,14 @@ impl Tab {
                     self.finish_message(now, None);
                 }
                 let cause = payload.get("cause").and_then(Value::as_str).unwrap_or("");
-                self.push(Role::Error, format!("interrupted: {cause}"));
+                // the call that was open when the turn ended already reported the same
+                // cause: one interruption is one error, not two.
+                let shown = self.transcript.last().is_some_and(|entry| {
+                    entry.role == Role::Error && !cause.is_empty() && entry.text.contains(cause)
+                });
+                if !shown {
+                    self.push(Role::Error, format!("interrupted: {cause}"));
+                }
             }
             "turn.queued" => {
                 self.apply_queue(payload);
@@ -3026,7 +3055,7 @@ fn entry_label(entry: &Entry, model: &str, width: usize) -> String {
             entry.tool.as_deref().unwrap_or("tool"),
             &entry.text,
             entry.exit_code,
-            entry.running,
+            entry.elapsed(),
             width,
         ),
         Role::ToolOutput => entry.exit_code.map_or_else(
@@ -3064,16 +3093,22 @@ fn tool_title(
     tool: &str,
     call: &str,
     exit_code: Option<i32>,
-    running: bool,
+    running: Option<std::time::Duration>,
     width: usize,
 ) -> String {
-    let suffix = if running {
-        " (running)".to_owned()
-    } else if tool == "shell" {
-        String::new()
-    } else {
-        exit_code.map_or_else(String::new, |code| format!(" (exit {code})"))
-    };
+    // how long a call in flight has been going, so a command that is still working is told
+    // apart from one that wedged. a finished shell carries no suffix: its output ends in the
+    // exit code.
+    let suffix = running.map_or_else(
+        || {
+            if tool == "shell" {
+                String::new()
+            } else {
+                exit_code.map_or_else(String::new, |code| format!(" (exit {code})"))
+            }
+        },
+        |elapsed| format!(" ({})", clock(elapsed)),
+    );
     // `top` spends five columns on the frame: `╭─ `, the space after the label, and `╮`.
     let room = width.saturating_sub(tool.chars().count() + suffix.chars().count() + 6);
     let first = call.lines().next().unwrap_or_default().trim();
@@ -3083,6 +3118,12 @@ fn tool_title(
     } else {
         format!("{tool}{suffix}")
     }
+}
+
+/// a duration as a running command shows it: minutes and seconds, `01:32`.
+fn clock(elapsed: std::time::Duration) -> String {
+    let secs = elapsed.as_secs();
+    format!("{:02}:{:02}", secs / 60, secs % 60)
 }
 
 /// renders one transcript entry as a titled frame.
@@ -3117,7 +3158,7 @@ fn framed_tool(
     output: &str,
     exit_code: Option<i32>,
     expanded: bool,
-    running: bool,
+    running: Option<std::time::Duration>,
     width: usize,
 ) -> Vec<Line<'static>> {
     let (_, edge, ink) = role_style(Role::Tool, "");
@@ -3311,7 +3352,7 @@ pub fn transcript_lines(tab: &Tab, width: u16) -> Vec<Line<'static>> {
                     &result.text,
                     result.exit_code,
                     result.expanded,
-                    entry.running,
+                    entry.elapsed(),
                     inner,
                 ));
                 index += 2;

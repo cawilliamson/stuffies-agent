@@ -28,6 +28,7 @@ mod lsp;
 mod mcp;
 mod model_provider;
 mod protocol;
+mod remote;
 mod session_lifecycle;
 mod session_store;
 mod tools;

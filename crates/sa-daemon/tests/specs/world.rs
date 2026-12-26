@@ -34,6 +34,8 @@ pub struct Spec {
     pub models: Vec<ModelInfo>,
     /// the deadline for one turn, in seconds.
     pub turn_timeout_secs: u64,
+    /// the deadline for one tool call, in seconds.
+    pub tool_timeout_secs: u64,
     /// a provider that accepts a request and never answers, for the timeout scenario.
     pub hang: bool,
     /// the mcp hub the manager's tool registry carries, for a scenario with a broken server.
@@ -254,6 +256,11 @@ impl Spec {
                     30
                 } else {
                     self.turn_timeout_secs
+                },
+                tool_timeout_secs: if self.tool_timeout_secs == 0 {
+                    600
+                } else {
+                    self.tool_timeout_secs
                 },
                 aux_budget_secs: 5,
                 models: Arc::new(std::sync::Mutex::new(std::mem::take(&mut self.models))),

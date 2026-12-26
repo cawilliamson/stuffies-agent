@@ -15,15 +15,16 @@ directories.workspace = true
 futures-util.workspace = true
 nix.workspace = true
 sa-core.workspace = true
+sa-proto.workspace = true
+sa-transport.workspace = true
+serde_json.workspace = true
 sha2.workspace = true
+thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
-sa-proto.workspace = true
-serde_json.workspace = true
-thiserror.workspace = true
 
 [[bin]]
 name = "sa-daemon"

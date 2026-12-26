@@ -1,9 +1,11 @@
-//! unix socket server, dispatcher host and supervision.
+//! unix socket and encrypted tcp servers, dispatcher host and supervision.
 
 pub mod conn;
 pub mod socket;
+pub mod tcp;
 
 use std::future::Future;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -32,8 +34,17 @@ pub struct Config {
     pub host_fingerprint: String,
     /// the deadline in seconds for one turn.
     pub turn_timeout_secs: u64,
+    /// the deadline in seconds for one tool call, `SA_TOOL_TIMEOUT`. a call that runs past
+    /// it is stopped and the timeout returned to the model, so the turn carries on.
+    pub tool_timeout_secs: u64,
     /// the deadline in seconds for an auxiliary model call.
     pub aux_budget_secs: u64,
+    /// the tcp address the encrypted listener binds, `SA_LISTEN`. none means unix socket only.
+    pub listen: Option<SocketAddr>,
+    /// this daemon's device identity key.
+    pub identity_path: PathBuf,
+    /// the device keys admitted over tcp, one hex public key per line.
+    pub allowlist_path: PathBuf,
 }
 
 impl Config {
@@ -55,6 +66,10 @@ impl Config {
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(1800),
+            tool_timeout_secs: std::env::var("SA_TOOL_TIMEOUT")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(600),
             aux_budget_secs: std::env::var("SA_AUX_BUDGET")
                 .ok()
                 .and_then(|v| v.parse().ok())
@@ -62,6 +77,9 @@ impl Config {
             runtime_dir,
             socket_path,
             state_dir,
+            listen: std::env::var("SA_LISTEN").ok().and_then(|v| v.parse().ok()),
+            identity_path: identity_path(),
+            allowlist_path: allowlist_path(),
         }
     }
 
@@ -76,7 +94,11 @@ impl Config {
             model: String::new(),
             host_fingerprint: "test-host".to_owned(),
             turn_timeout_secs: 1800,
+            tool_timeout_secs: 600,
             aux_budget_secs: 20,
+            listen: None,
+            identity_path: root.join("state").join("identity.key"),
+            allowlist_path: root.join("config").join("authorized_devices"),
             state_dir,
         }
     }
@@ -98,6 +120,19 @@ pub fn state_dir() -> PathBuf {
         },
         PathBuf::from,
     )
+}
+
+/// the device identity key: written by the daemon on the first tcp start, read by a client
+/// that authenticates with it.
+#[must_use]
+pub fn identity_path() -> PathBuf {
+    state_dir().join("identity.key")
+}
+
+/// the device keys a daemon admits over tcp, one hex public key per line.
+#[must_use]
+pub fn allowlist_path() -> PathBuf {
+    sa_core::workspace::config_dir().join("authorized_devices")
 }
 
 /// stable local identifier, never a hostname or address.
@@ -352,6 +387,7 @@ async fn host(
             checkpoint_dir: cfg.state_dir.join("checkpoints"),
             spill_dir: cfg.state_dir.join("spill"),
             turn_timeout_secs: cfg.turn_timeout_secs,
+            tool_timeout_secs: cfg.tool_timeout_secs,
             aux_budget_secs: cfg.aux_budget_secs,
         }),
     ));
@@ -413,6 +449,10 @@ pub async fn run(
     } = host(&cfg, provider, store).await?;
 
     let listener = socket::bind(&cfg.socket_path)?;
+    let remote = cfg
+        .listen
+        .map(|addr| tcp::bind(addr, &cfg.identity_path, &cfg.allowlist_path))
+        .transpose()?;
     let own_uid = nix::unistd::geteuid().as_raw();
 
     tracing::info!(
@@ -422,12 +462,22 @@ pub async fn run(
         context_limit = ?manager.context_limit(&manager.default_model()),
         "sa daemon listening"
     );
+    if let Some(remote) = &remote {
+        tracing::info!(
+            addr = %remote.local_addr()?,
+            key = %remote.public_hex(),
+            "sa daemon listening on tcp"
+        );
+    }
 
     tokio::pin!(shutdown);
     loop {
         tokio::select! {
             biased;
             () = &mut shutdown => break,
+            accepted = tcp_accept(remote.as_ref(), &dispatcher, &manager), if remote.is_some() => {
+                accepted?;
+            }
             accepted = listener.accept() => {
                 let (stream, _addr) = accepted?;
                 let std_stream = stream.into_std()?;
@@ -457,4 +507,20 @@ pub async fn run(
     let _ = std::fs::remove_file(&cfg.socket_path);
     tracing::info!("sa daemon stopped");
     Ok(())
+}
+
+/// accepts one encrypted connection, or waits for ever when no tcp listener is configured.
+async fn tcp_accept(
+    remote: Option<&tcp::Listener>,
+    dispatcher: &Arc<Dispatcher>,
+    manager: &Arc<Manager>,
+) -> std::io::Result<SocketAddr> {
+    match remote {
+        Some(remote) => {
+            remote
+                .accept(Arc::clone(dispatcher), Arc::clone(manager))
+                .await
+        }
+        None => std::future::pending().await,
+    }
 }

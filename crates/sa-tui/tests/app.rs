@@ -2567,6 +2567,51 @@ fn the_plan_is_pinned_under_the_transcript() {
 }
 
 #[test]
+fn a_completed_step_leaves_the_plan() {
+    let mut app = App::new("session-abcdef", "m");
+    app.tab_mut().on_event(
+        "tool.requested",
+        &json!({"tool": "todo", "args": {"items": [
+            {"content": "read the file", "status": "completed"},
+            {"content": "fix the bug", "status": "in_progress"},
+        ]}}),
+    );
+    let shown = screen(&mut app, 100, 30);
+    assert!(
+        !shown.contains("read the file"),
+        "a finished step is still pinned:\n{shown}"
+    );
+    assert!(shown.contains("fix the bug"), "{shown}");
+    assert!(shown.contains("1/2 plan"), "the count survives it: {shown}");
+}
+
+#[test]
+fn a_long_plan_opens_past_its_cap_on_ctrl_x() {
+    let mut app = App::new("session-abcdef", "m");
+    let items: Vec<_> = (0..10)
+        .map(|n| json!({"content": format!("step {n}"), "status": "pending"}))
+        .collect();
+    app.tab_mut().on_event(
+        "tool.requested",
+        &json!({"tool": "todo", "args": {"items": items}}),
+    );
+
+    let folded = screen(&mut app, 100, 40);
+    assert!(folded.contains("step 5"), "{folded}");
+    assert!(!folded.contains("step 6"), "the cap holds: {folded}");
+    assert!(
+        folded.contains("4 more") && folded.contains("ctrl+x to expand"),
+        "the rest is offered, and the key named:\n{folded}"
+    );
+
+    // the same key that opens a collapsed tool output opens the rest of the plan.
+    assert_eq!(app.on_key(ctrl('x')), Action::None);
+    let opened = screen(&mut app, 100, 40);
+    assert!(opened.contains("step 9"), "{opened}");
+    assert!(!opened.contains("ctrl+x to expand"), "{opened}");
+}
+
+#[test]
 fn the_meter_uses_the_window_the_model_advertises() {
     let mut app = App::new("session-abcdef", "big-model");
     app.served.insert(
@@ -3009,6 +3054,50 @@ fn a_running_shell_command_says_it_is_still_running() {
         .on_event("tool.completed", &json!({"output": "done", "exit_code": 0}));
     let done = pane(&mut app, 120, 24);
     insta::assert_snapshot!(done);
+}
+
+#[test]
+fn a_running_command_counts_how_long_it_has_run() {
+    let started = std::time::Instant::now();
+    let mut app = App::new("session-abcdef", "m");
+    app.tab_mut().status.turn_running = true;
+    app.tab_mut().on_event_at(
+        "tool.requested",
+        &json!({"tool": "shell", "args": {"command": "sleep 60"}}),
+        started,
+    );
+    let first = pane(&mut app, 120, 24);
+    assert!(
+        first.contains("shell (00:00)"),
+        "a command that just started:\n{first}"
+    );
+
+    // the clock moves on with the ticks, which are what redraw the heading while the
+    // command is still working: the render is rebuilt rather than served from the cache.
+    if let Some(entry) = app
+        .tab_mut()
+        .transcript
+        .iter_mut()
+        .rev()
+        .find(|entry| entry.running)
+    {
+        entry.started = started.checked_sub(std::time::Duration::from_secs(92));
+    }
+    app.tab_mut()
+        .tick_at(started + std::time::Duration::from_secs(92));
+    let later = pane(&mut app, 120, 24);
+    assert!(
+        later.contains("shell (01:32)"),
+        "the clock stopped where the render was cached:\n{later}"
+    );
+    // and it goes back to the plain heading once the command ends.
+    app.tab_mut()
+        .on_event("tool.completed", &json!({"output": "done", "exit_code": 0}));
+    let done = pane(&mut app, 120, 24);
+    assert!(
+        !done.contains("shell ("),
+        "the clock outlived the command:\n{done}"
+    );
 }
 
 #[test]

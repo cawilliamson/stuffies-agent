@@ -68,3 +68,19 @@ pub enum Command {
 pub fn socket_path() -> PathBuf {
     std::env::var_os("SA_SOCKET").map_or_else(sa_daemon::socket::default_socket_path, PathBuf::from)
 }
+
+/// the remote daemon's address (`SA_REMOTE`), which replaces the unix socket when set.
+#[must_use]
+pub fn remote_addr() -> Option<String> {
+    std::env::var("SA_REMOTE")
+        .ok()
+        .filter(|addr| !addr.trim().is_empty())
+}
+
+/// the remote daemon's public key as hex (`SA_DAEMON_KEY`), which a tcp client pins.
+#[must_use]
+pub fn daemon_key() -> Option<String> {
+    std::env::var("SA_DAEMON_KEY")
+        .ok()
+        .filter(|key| !key.trim().is_empty())
+}

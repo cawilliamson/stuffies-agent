@@ -27,6 +27,7 @@ fn handshaken() -> (Dispatcher, ConnState, Arc<Manager>, tempfile::TempDir) {
             spill_dir: dir.path().join("spill"),
             turn_timeout_secs: 30,
             aux_budget_secs: 5,
+            tool_timeout_secs: 600,
             models: Arc::new(Mutex::new(Vec::new())),
             mcp: Arc::new(sa_core::mcp::Hub::empty()),
             lsp: Arc::new(sa_core::lsp::Hub::new()),

@@ -30,18 +30,37 @@ pub fn provider() -> Result<std::sync::Arc<dyn Provider>> {
         })
 }
 
-/// the byte stream to the backend: a socket to the daemon, or one end of a socketpair whose
-/// other end is this same process.
-pub async fn stream(standalone: bool) -> Result<tokio::net::UnixStream> {
+/// the byte stream to the backend: a socket to the daemon, an encrypted connection to a
+/// remote one, or one end of a socketpair whose other end is this same process.
+pub async fn stream(standalone: bool) -> Result<Box<dyn sa_client::Stream>> {
     if standalone {
-        return sa_daemon::standalone(sa_daemon::Config::from_env(), provider()?)
+        let stream = sa_daemon::standalone(sa_daemon::Config::from_env(), provider()?)
             .await
-            .map_err(|e| e.to_string());
+            .map_err(|e| e.to_string())?;
+        return Ok(Box::new(stream));
+    }
+    if let Some(addr) = crate::cli::remote_addr() {
+        return remote_stream(&addr).await;
     }
     let path = socket();
-    sa_client::connect_raw(&path)
+    let stream = sa_client::connect_raw(&path)
         .await
-        .map_err(|e| format!("cannot reach daemon at {}: {e}", path.display()))
+        .map_err(|e| format!("cannot reach daemon at {}: {e}", path.display()))?;
+    Ok(Box::new(stream))
+}
+
+/// the encrypted stream to a remote daemon. this device's identity and the daemon's pinned
+/// public key both come from the environment, and neither has an unverified fallback.
+async fn remote_stream(addr: &str) -> Result<Box<dyn sa_client::Stream>> {
+    let key = crate::cli::daemon_key()
+        .ok_or_else(|| format!("SA_DAEMON_KEY must name the public key of the daemon at {addr}"))?;
+    let key = sa_transport::from_hex(&key)
+        .ok_or_else(|| "SA_DAEMON_KEY is not a hex public key".to_owned())?;
+    let identity = sa_transport::Identity::load_or_create(&sa_daemon::identity_path())
+        .map_err(|e| format!("cannot read device identity: {e}"))?;
+    sa_client::connect_remote(addr, &identity, &key)
+        .await
+        .map_err(|e| format!("cannot reach daemon at {addr}: {e}"))
 }
 
 pub async fn connect(standalone: bool) -> Result<Client> {
@@ -71,6 +90,8 @@ struct Renderer {
     /// whether the streamed output stopped mid-line, so the next chunk is not indented
     /// back out to the margin.
     mid_line: Cell<bool>,
+    /// the last error printed, so a turn that ended because of it does not say it twice.
+    last_error: std::cell::RefCell<Option<String>>,
 }
 
 impl Renderer {
@@ -103,6 +124,7 @@ impl Renderer {
                     .and_then(Value::as_str)
                     .unwrap_or("failed");
                 println!("\n  \x1b[31m✗ {error}\x1b[0m");
+                self.last_error.replace(Some(error.to_owned()));
             }
             "turn.completed" => {
                 println!();
@@ -132,7 +154,16 @@ impl Renderer {
                     .get("cause")
                     .and_then(Value::as_str)
                     .unwrap_or("interrupted");
-                println!("\n\x1b[31m[turn interrupted: {cause}]\x1b[0m");
+                // the call that was open when the turn ended already reported this cause: one
+                // interruption is one error, not two.
+                let shown = self
+                    .last_error
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|error| error.contains(cause));
+                if !shown {
+                    println!("\n\x1b[31m[turn interrupted: {cause}]\x1b[0m");
+                }
             }
             "checkpoint" => {
                 if let Some(id) = payload.get("id").and_then(Value::as_str) {

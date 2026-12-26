@@ -132,6 +132,9 @@ pub struct ManagerConfig {
     pub spill_dir: PathBuf,
     /// the deadline in seconds for one turn.
     pub turn_timeout_secs: u64,
+    /// the deadline in seconds for one tool call. a call that runs past it is stopped and the
+    /// timeout becomes the call's result, so the turn carries on rather than aborting.
+    pub tool_timeout_secs: u64,
     /// how long an auxiliary model call (title, compaction) may take before it is abandoned.
     /// without this a stalled provider blocks the turn before the agent even starts.
     pub aux_budget_secs: u64,
@@ -1090,6 +1093,7 @@ impl Manager {
             ),
             Arc::clone(&self.gate),
             workspace.clone(),
+            std::time::Duration::from_secs(self.config.tool_timeout_secs.max(1)),
         ));
 
         // compaction is checked before the turn, and only ever appends.

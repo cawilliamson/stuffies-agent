@@ -11,6 +11,7 @@ use std::process::ExitCode;
 
 use clap::Parser;
 use cli::{Cli, Command};
+use tokio::io::AsyncWriteExt as _;
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -146,15 +147,17 @@ async fn ping(standalone: bool) -> Result<(), String> {
 async fn proxy_stdio(standalone: bool) -> Result<(), String> {
     let stream = commands::stream(standalone).await?;
 
-    let (mut sock_read, mut sock_write) = stream.into_split();
+    let (mut sock_read, mut sock_write) = tokio::io::split(stream);
     let mut stdin = tokio::io::stdin();
     let mut stdout = tokio::io::stdout();
 
-    // on stdin eof, close the socket write half so the daemon sees the end of the stream and
-    // closes in turn. without this the relay waits forever on a half-open connection.
+    // on stdin eof, shut the socket write half so the daemon sees the end of the stream and
+    // closes in turn. without this the relay waits forever on a half-open connection. a split
+    // stream is shared behind an arc, so dropping the half does not close it: it has to be
+    // shut down explicitly.
     let upstream = async {
         let copied = tokio::io::copy(&mut stdin, &mut sock_write).await;
-        drop(sock_write);
+        let _ = sock_write.shutdown().await;
         copied
     };
     let downstream = async {

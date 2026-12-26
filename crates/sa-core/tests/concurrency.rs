@@ -52,6 +52,7 @@ fn manager(root: &std::path::Path, provider: Arc<dyn Provider>) -> Arc<Manager> 
             spill_dir: root.join("spill"),
             turn_timeout_secs: 30,
             aux_budget_secs: 5,
+            tool_timeout_secs: 600,
             models: Arc::new(std::sync::Mutex::new(Vec::new())),
             mcp: Arc::new(sa_core::mcp::Hub::empty()),
             lsp: Arc::new(sa_core::lsp::Hub::new()),
@@ -152,6 +153,7 @@ async fn a_read_runs_while_a_write_holds_the_workspace() {
         ToolRegistry::new(workspace.clone()),
         Arc::clone(&gate),
         workspace.clone(),
+        std::time::Duration::from_secs(600),
     );
     let held = gate.acquire(&workspace).await.expect("gate");
 

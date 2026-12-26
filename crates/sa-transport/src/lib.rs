@@ -28,7 +28,7 @@ use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::sign::CertifiedKey;
 use tokio::io::{AsyncRead, AsyncWrite};
 
-pub use identity::{Allowlist, Identity};
+pub use identity::{from_hex, Allowlist, Identity};
 pub use verify::AllowlistVerifier;
 
 /// why a connection was refused before any protocol frame was read.

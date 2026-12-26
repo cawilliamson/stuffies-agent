@@ -50,6 +50,19 @@ interactive, high-bandwidth loop. Knowledge is the low-bandwidth, asynchronous l
 share one daemon because both need the same things: a durable event log, tool execution, and
 the ability to keep working after the client goes away.
 
+## remote connectivity
+
+Setting `SA_LISTEN` to an address gives the daemon a second listener beside the unix socket.
+There is no plaintext path: every connection is tls 1.3 with the hybrid post-quantum key
+exchange and the peer's identity is its ed25519 key (rfc 7250 raw public keys). The daemon's
+own key is created at `$XDG_STATE_HOME/stuffies-agent/identity.key` on the first start and its
+public half is logged there to copy out; a client is admitted only when its public key is a line
+in `$XDG_CONFIG_HOME/stuffies-agent/authorized_devices`, which is re-read on every handshake.
+
+The client half is `SA_REMOTE` (the address) and `SA_DAEMON_KEY` (the daemon's public key as
+hex, pinned in the handshake). Setting `SA_REMOTE` replaces the unix socket for that process;
+without `SA_DAEMON_KEY` it refuses to connect rather than trust whatever answers.
+
 ## what is deliberately not built
 
 - A plugin host. `sa` is native code and there is no third-party extension API.
@@ -153,7 +166,7 @@ server must not be load-bearing, and a lease that expires is a lease that can ex
 | epoch counter for fencing | lease timestamps | clock skew must not be load-bearing |
 | bundle as one file | tar stream over the JSON-RPC channel | would need base64 and a framing exception |
 | dedicated `ssh ... sa handoff --receive` | binary frames on the RPC channel | keeps one framing rule for the channel |
-| SSH stdio for remote | a listening port with TLS and a token | SSH is already the trust boundary |
+| tcp with tls 1.3 and raw public keys | SSH stdio for remote | one carrier for every surface; identity is a pinned key, not a host |
 | HTTP served by the daemon | a separate gateway process | HTTP is a passive carrier; a gateway widens the failure domain |
 | SSE with `Last-Event-ID` | websockets | would duplicate a reconnect protocol the daemon has |
 | knowledge as markdown files | rows in a database | an opaque store nobody can diff or prune |

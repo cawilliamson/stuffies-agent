@@ -16,6 +16,11 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::UnixStream;
 use tokio_util::codec::{Framed, LinesCodec};
 
+/// the byte stream a client speaks over: any connected stream, unix or encrypted tcp.
+pub trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
+
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
+
 /// why a client call failed.
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
@@ -39,6 +44,9 @@ pub enum ClientError {
         /// how long the call waited.
         after: std::time::Duration,
     },
+    /// the encrypted handshake failed: a refused key, an unacceptable peer, a broken stream.
+    #[error("transport: {0}")]
+    Transport(#[from] sa_transport::TransportError),
 }
 
 /// how long a call waits for its answer.
@@ -53,12 +61,26 @@ pub async fn connect_raw(path: &Path) -> Result<UnixStream, ClientError> {
     Ok(UnixStream::connect(path).await?)
 }
 
+/// the encrypted byte stream to a daemon over tcp.
+///
+/// `identity` names this device and `pinned` is the daemon's public key; a daemon that does
+/// not hold `pinned` is refused during the handshake, before a frame is read.
+pub async fn connect_remote(
+    addr: &str,
+    identity: &sa_transport::Identity,
+    pinned: &[u8],
+) -> Result<Box<dyn Stream>, ClientError> {
+    let stream = tokio::net::TcpStream::connect(addr).await?;
+    let tls = sa_transport::connect(stream, identity, pinned).await?;
+    Ok(Box::new(tls))
+}
+
 /// a connection to the daemon: one framed stream, a request counter and a timeout.
 ///
-/// the stream is a parameter so a unix socket, a tcp connection and an in-process socketpair
-/// are all driven by this one client.
-pub struct Client<S = UnixStream> {
-    framed: Framed<S, LinesCodec>,
+/// the stream is boxed so a unix socket, an encrypted tcp connection and an in-process
+/// socketpair are all driven by this one client.
+pub struct Client {
+    framed: Framed<Box<dyn Stream>, LinesCodec>,
     next_id: i64,
     /// notifications that arrived while a call was waiting for its answer.
     queued: std::collections::VecDeque<serde_json::Value>,
@@ -71,20 +93,33 @@ pub struct Client<S = UnixStream> {
     timeout: std::time::Duration,
 }
 
-impl Client<UnixStream> {
+impl Client {
     /// connects to the daemon socket.
     pub async fn connect(path: &Path) -> Result<Self, ClientError> {
         Ok(Self::from_stream(connect_raw(path).await?))
     }
-}
 
-impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
+    /// connects to a daemon over tcp, completing the encrypted handshake before any frame is
+    /// read. `identity` names this device; `pinned` is the daemon's public key.
+    pub async fn connect_tcp(
+        addr: &str,
+        identity: &sa_transport::Identity,
+        pinned: &[u8],
+    ) -> Result<Self, ClientError> {
+        Ok(Self::from_stream(
+            connect_remote(addr, identity, pinned).await?,
+        ))
+    }
+
     /// a client over an already-connected stream. used by the standalone backend, which
     /// stands itself on the other end of a socketpair, and by tests.
     #[must_use]
-    pub fn from_stream(stream: S) -> Self {
+    pub fn from_stream<S: Stream + 'static>(stream: S) -> Self {
         Self {
-            framed: Framed::new(stream, LinesCodec::new_with_max_length(MAX_LINE_LEN)),
+            framed: Framed::new(
+                Box::new(stream),
+                LinesCodec::new_with_max_length(MAX_LINE_LEN),
+            ),
             next_id: 0,
             queued: std::collections::VecDeque::new(),
             unmatched: std::collections::BTreeMap::new(),

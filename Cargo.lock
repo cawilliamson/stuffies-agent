@@ -4519,6 +4519,7 @@ dependencies = [
  "sa-core",
  "sa-daemon",
  "sa-proto",
+ "sa-transport",
  "sa-tui",
  "serde_json",
  "tempfile",
@@ -4533,6 +4534,7 @@ version = "0.1.0"
 dependencies = [
  "futures-util",
  "sa-proto",
+ "sa-transport",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
@@ -4594,6 +4596,7 @@ dependencies = [
  "sa-client",
  "sa-core",
  "sa-proto",
+ "sa-transport",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",

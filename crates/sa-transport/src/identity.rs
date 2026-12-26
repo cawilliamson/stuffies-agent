@@ -177,8 +177,9 @@ fn write_private(path: &Path, body: &[u8]) -> io::Result<()> {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
 }
 
-/// decodes hex text, or `None` if it is not one.
-pub(crate) fn from_hex(text: &str) -> Option<Vec<u8>> {
+/// decodes hex text into bytes, or `None` when it is not one.
+#[must_use]
+pub fn from_hex(text: &str) -> Option<Vec<u8>> {
     let text = text.trim();
     if !text.len().is_multiple_of(2) {
         return None;

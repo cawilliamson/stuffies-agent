@@ -675,24 +675,33 @@ pub struct GatedTools {
     inner: ToolRegistry,
     gate: Arc<crate::workspace::Gate>,
     workspace: PathBuf,
+    /// how long one call may run before it is stopped.
+    deadline: std::time::Duration,
 }
 
 impl GatedTools {
-    /// wraps `inner` so its writes to `workspace` hold `gate`.
+    /// wraps `inner` so its writes to `workspace` hold `gate`, and no call runs past
+    /// `deadline`.
     #[must_use]
     pub const fn new(
         inner: ToolRegistry,
         gate: Arc<crate::workspace::Gate>,
         workspace: PathBuf,
+        deadline: std::time::Duration,
     ) -> Self {
         Self {
             inner,
             gate,
             workspace,
+            deadline,
         }
     }
 
     /// takes the gate when the call can change the tree, and runs it.
+    ///
+    /// a call that outlives its deadline is stopped and the timeout handed back as the
+    /// call's error, which the model sees as the result: a hung command costs one round
+    /// trip, not the rest of the turn.
     async fn gated(
         &self,
         call: &ToolCall,
@@ -711,7 +720,17 @@ impl GatedTools {
         } else {
             None
         };
-        self.inner.execute_streaming(call.clone(), sink).await
+        tokio::time::timeout(
+            self.deadline,
+            self.inner.execute_streaming(call.clone(), sink),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            Err(format!(
+                "timed out after {}s and stopped",
+                self.deadline.as_secs()
+            ))
+        })
     }
 }
 

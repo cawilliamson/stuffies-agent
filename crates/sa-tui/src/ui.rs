@@ -441,7 +441,10 @@ pub fn tab_hits(app: &App, width: u16) -> Vec<(u16, u16, Hit)> {
     hits
 }
 
-/// the rows the pinned plan needs: its frame and one line per step.
+/// how many steps a folded plan shows before it counts the rest.
+const TODO_SHOWN: usize = 6;
+
+/// the rows the pinned plan needs: its frame and one line per outstanding step.
 ///
 /// zero when nothing is outstanding, so the transcript takes the band back.
 #[must_use]
@@ -453,20 +456,25 @@ pub fn todo_height(app: &App) -> u16 {
     u16::try_from(rows + 2).unwrap_or(1)
 }
 
-/// how many rows the plan takes, and therefore whether there is a plan to show at all. a
-/// finished plan is not work in progress, so it is not pinned to the screen.
+/// how many rows the plan takes, and therefore whether there is a plan to show at all.
+///
+/// a finished step is not work in progress, so it leaves the list, and a plan with nothing
+/// left to do is not pinned to the screen. the list is capped so a long plan cannot take the
+/// screen, and `ctrl+x` opens the rest the way it opens a collapsed tool output.
 fn todo_rows(tab: &app::Tab) -> usize {
-    const SHOWN: usize = 6;
-    if !tab.todos.iter().any(app::Todo::is_open) {
+    let open = tab.todos.iter().filter(|todo| todo.is_open()).count();
+    if open == 0 {
         return 0;
     }
-    tab.todos.len().min(SHOWN) + usize::from(tab.todos.len() > SHOWN)
+    if tab.todos_expanded {
+        return open;
+    }
+    open.min(TODO_SHOWN) + usize::from(open > TODO_SHOWN)
 }
 
 /// the plan the model is working to, pinned under the transcript: a checklist that is still
 /// on screen when the conversation has scrolled past the call that wrote it.
 pub fn todo_panel(frame: &mut Frame<'_>, area: Rect, app: &App) {
-    const SHOWN: usize = 6;
     let tab = app.tab();
     if area.height == 0 || todo_rows(tab) == 0 {
         return;
@@ -483,13 +491,17 @@ pub fn todo_panel(frame: &mut Frame<'_>, area: Rect, app: &App) {
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    let mut lines: Vec<Line<'static>> = tab
-        .todos
+    let open: Vec<&app::Todo> = tab.todos.iter().filter(|todo| todo.is_open()).collect();
+    let shown = if tab.todos_expanded {
+        open.len()
+    } else {
+        open.len().min(TODO_SHOWN)
+    };
+    let mut lines: Vec<Line<'static>> = open
         .iter()
-        .take(SHOWN)
+        .take(shown)
         .map(|todo| {
             let (mark, style) = match todo.status.as_str() {
-                "completed" => ("[x]", Style::default().fg(app::FAINT)),
                 "in_progress" => (
                     "[~]",
                     Style::default()
@@ -501,11 +513,14 @@ pub fn todo_panel(frame: &mut Frame<'_>, area: Rect, app: &App) {
             Line::from(Span::styled(format!(" {mark} {}", todo.content), style))
         })
         .collect();
-    // the list is capped so a long plan cannot take the screen, and the rows below the cap
-    // are counted rather than dropped silently.
-    if tab.todos.len() > SHOWN {
+    // the rows past the cap are counted rather than dropped silently, and named with the key
+    // that opens them, as every other collapsed list is.
+    if open.len() > shown {
         lines.push(Line::from(Span::styled(
-            format!(" \u{2026} {} more", tab.todos.len() - SHOWN),
+            format!(
+                " \u{2026} {} more \u{00b7} ctrl+x to expand",
+                open.len() - shown
+            ),
             Style::default().fg(app::FAINT),
         )));
     }
