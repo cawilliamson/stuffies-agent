@@ -1649,41 +1649,50 @@ fn a_narrow_pane_gets_the_name_not_the_art() {
 fn the_working_header_rides_the_composer_border() {
     let mut app = App::new("session-abcdef", "m");
     app.tab_mut().status.turn_running = true;
-    app.tab_mut().working = Some("cogitating".to_owned());
 
     let screen = screen(&mut app, 100, 20);
-    assert!(screen.contains("cogitating"), "{screen}");
+    assert!(screen.contains("thinking"), "{screen}");
 
     // it belongs to the composer, not the transcript at the bottom of the chat.
     let transcript = flatten(&transcript_lines(app.tab(), 100));
-    assert!(!transcript.contains("cogitating"), "{transcript}");
+    assert!(!transcript.contains("thinking"), "{transcript}");
 }
 
 #[test]
 fn the_working_header_disappears_when_the_turn_ends() {
     let mut app = App::new("session-abcdef", "m");
     app.tab_mut().status.turn_running = true;
-    app.tab_mut().working = Some("cogitating".to_owned());
-    assert!(screen(&mut app, 100, 20).contains("cogitating"));
+    assert!(screen(&mut app, 100, 20).contains("thinking"));
 
     // what turn.completed and turn.interrupted do.
     app.tab_mut().status.turn_running = false;
-    app.tab_mut().working = None;
     let screen = screen(&mut app, 100, 20);
-    assert!(!screen.contains("cogitating"), "{screen}");
+    assert!(!screen.contains("thinking"), "{screen}");
 }
 
 #[test]
-fn every_working_word_is_distinct_and_non_empty() {
-    let mut words: Vec<&str> = sa_tui::app::WORKING_WORDS.to_vec();
-    assert_ne!(words.len(), 0);
-    words.sort_unstable();
-    words.dedup();
-    assert_eq!(words.len(), sa_tui::app::WORKING_WORDS.len());
-    assert!(sa_tui::app::WORKING_WORDS
-        .iter()
-        .all(|w| !w.trim().is_empty()));
-    assert_ne!(sa_tui::app::working_word().len(), 0);
+fn every_built_in_tool_has_a_verb_for_the_working_header() {
+    for (tool, verb) in [
+        ("edit", "editing"),
+        ("list", "listing"),
+        ("move", "moving"),
+        ("read", "reading"),
+        ("search", "grepping"),
+        ("shell", "running"),
+        ("write", "writing"),
+    ] {
+        assert_eq!(
+            sa_tui::app::present_participle(tool),
+            verb,
+            "{tool} is announced as {verb}"
+        );
+    }
+    // a server's tool is announced by its task, not by its server.
+    assert_eq!(
+        sa_tui::app::present_participle("mcp__fs__read_file"),
+        "read_fileing"
+    );
+    assert_eq!(sa_tui::app::present_participle("mcp__fs__write"), "writing");
 }
 
 #[test]
@@ -3025,12 +3034,10 @@ fn repeated_effort_levels_are_offered_once() {
 fn escape_reverts_the_view_at_once() {
     let mut app = App::new("session-abcdef", "m");
     app.tab_mut().status.turn_running = true;
-    app.tab_mut().working = Some("pondering".to_owned());
     app.tab_mut().tool_running = true;
 
     assert_eq!(app.on_key(key(KeyCode::Esc)), Action::Cancel);
     assert!(!app.tab().status.turn_running, "the spinner stops at once");
-    assert!(app.tab().working.is_none(), "the header clears at once");
     assert!(!app.tab().tool_running, "a running tool is not still shown");
 }
 
@@ -3101,32 +3108,27 @@ fn a_running_command_counts_how_long_it_has_run() {
 }
 
 #[test]
-fn the_working_label_hides_while_a_tool_runs() {
+fn the_working_label_names_the_tool_that_is_running() {
     let mut app = App::new("session-abcdef", "m");
     app.tab_mut().status.turn_running = true;
-    app.tab_mut().working = Some("pondering".to_owned());
 
     let thinking = screen(&mut app, 100, 24);
-    assert!(thinking.contains("pondering"), "{thinking}");
+    assert!(thinking.contains("thinking"), "{thinking}");
 
-    // the model is not thinking, it is waiting for a command.
+    // the model is not thinking, it is waiting for a command, so the label says so.
     app.tab_mut().on_event(
         "tool.requested",
         &json!({"tool": "shell", "args": {"command": "ls"}}),
     );
     let waiting = screen(&mut app, 100, 24);
-    assert!(
-        !waiting.contains("pondering"),
-        "the label hides:\n{waiting}"
-    );
+    assert!(waiting.contains("running"), "{waiting}");
+    assert!(!waiting.contains("thinking"), "{waiting}");
 
+    // and comes back to thinking after it.
     app.tab_mut()
         .on_event("tool.completed", &json!({"output": "ok", "exit_code": 0}));
     let after = screen(&mut app, 100, 24);
-    assert!(
-        after.contains("pondering"),
-        "and comes back after it:\n{after}"
-    );
+    assert!(after.contains("thinking"), "{after}");
 }
 
 #[test]
@@ -3387,7 +3389,6 @@ fn typing_a_model_lists_and_completes_the_models_the_endpoint_serves() {
 fn a_busy_tab_animates_the_composer_edge() {
     let mut app = App::new("session-abcdef", "m");
     app.tab_mut().status.turn_running = true;
-    app.tab_mut().working = Some("working".to_owned());
     app.spinner = 2;
     assert!(
         accent_runs(&mut app) > 0,
@@ -3399,20 +3400,16 @@ fn a_busy_tab_animates_the_composer_edge() {
 /// own: an edge with no word on it says that something is happening and never what.
 #[test]
 fn the_edge_never_animates_without_a_word() {
-    // a turn is running but nothing has said what it is doing: a client that attached to a
-    // turn already in flight knows no more than that.
+    // a turn is running, so the edge says what is happening, and the run goes with it.
     let mut app = App::new("session-abcdef", "m");
     app.tab_mut().status.turn_running = true;
     app.spinner = 2;
-    assert_eq!(accent_runs(&mut app), 0, "no word, no run");
-
-    // a tool is what is running, so the word is off the edge and the run goes with it.
-    app.tab_mut().working = Some("working".to_owned());
-    app.tab_mut().tool_running = true;
-    assert_eq!(accent_runs(&mut app), 0, "no word, no run");
+    assert!(
+        accent_runs(&mut app) > 0,
+        "a word, and the run that goes with it"
+    );
 
     // and an idle tab animates nothing.
-    app.tab_mut().tool_running = false;
     app.tab_mut().status.turn_running = false;
     assert_eq!(accent_runs(&mut app), 0, "no turn, no run");
 }
@@ -3623,12 +3620,11 @@ fn pipes_in_ordinary_text_are_left_alone() {
 fn the_activity_bar_never_strikes_through_the_working_label() {
     let mut app = App::new("session-abcdef", "m");
     app.tab_mut().status.turn_running = true;
-    app.tab_mut().working = Some("working".to_owned());
     for spinner in 0..40 {
         app.spinner = spinner;
         let screen = screen(&mut app, 100, 20);
         assert!(
-            screen.contains("working\u{2026}"),
+            screen.contains("thinking\u{2026}"),
             "the moving run overwrote the label at spinner {spinner}:\n{screen}"
         );
     }
@@ -3934,13 +3930,12 @@ fn a_message_frame_has_no_padding_rows() {
 fn the_working_header_carries_the_spinner() {
     let mut app = App::new("session-abcdef", "m");
     app.tab_mut().status.turn_running = true;
-    app.tab_mut().working = Some("cogitating".to_owned());
     app.spinner = 2;
 
     let screen = screen(&mut app, 100, 20);
     let mark = sa_tui::ui::busy_frame(2);
     assert!(
-        screen.contains(&format!("{mark} cogitating")),
+        screen.contains(&format!("{mark} thinking")),
         "the marker belongs beside the word:\n{screen}"
     );
 }

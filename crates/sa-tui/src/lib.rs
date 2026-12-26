@@ -608,11 +608,6 @@ async fn open_tab(client: &mut Client, app: &mut App, row: &Value, fallback_mode
     if let Some(running) = running {
         if let Some(tab) = app.tab_for(id) {
             tab.status.turn_running = running;
-            if running {
-                tab.working.get_or_insert_with(|| "working".to_owned());
-            } else {
-                tab.working = None;
-            }
             tab.touch();
         }
     }
@@ -1408,7 +1403,6 @@ mod daemon_tests {
             !app.tab().status.turn_running,
             "the turn finished on the last page, so the tab must not spin"
         );
-        assert!(app.tab().working.is_none());
 
         drop(client);
         let seen = server.await.expect("server");
@@ -2040,7 +2034,6 @@ async fn send_prompt(client: &mut Client, app: &mut App, prompt: &str) -> Result
             // "running" is stale. start a real turn instead of losing the text.
             Err(err) => {
                 app.tab_mut().status.turn_running = false;
-                app.tab_mut().working = None;
                 app.tab_mut().push(
                     app::Role::System,
                     format!("no turn to steer ({err}); sending as a new turn"),
@@ -2049,7 +2042,6 @@ async fn send_prompt(client: &mut Client, app: &mut App, prompt: &str) -> Result
         }
     }
     app.tab_mut().status.turn_running = true;
-    app.tab_mut().working = Some(app::working_word());
     app.touch();
     match rpc(
         client,
@@ -2067,7 +2059,6 @@ async fn send_prompt(client: &mut Client, app: &mut App, prompt: &str) -> Result
         Ok(_) => {}
         Err(err) => {
             app.tab_mut().status.turn_running = false;
-            app.tab_mut().working = None;
             app.tab_mut()
                 .push(app::Role::Error, format!("turn.start failed: {err}"));
         }

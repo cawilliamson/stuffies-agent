@@ -340,122 +340,42 @@ pub const OK: Color = Color::Rgb(0x7f, 0xc7, 0x9a);
 /// the colour of a failed outcome.
 pub const BAD: Color = Color::Rgb(0xe8, 0x7c, 0x7c);
 
-/// shown in the transcript while a turn runs. one is picked per turn, so it reads as the
-/// model getting on with it rather than a static label.
-pub const WORKING_WORDS: &[&str] = &[
-    "adjudicating",
-    "appraising",
-    "arbitrating",
-    "assessing",
-    "brainstorming",
-    "brewing",
-    "brooding",
-    "calculating",
-    "calibrating",
-    "cerebrating",
-    "chiselling",
-    "chugging",
-    "churning",
-    "cogitating",
-    "concocting",
-    "conjuring",
-    "considering",
-    "contemplating",
-    "contriving",
-    "cross-referencing",
-    "crunching",
-    "deciphering",
-    "deducing",
-    "deliberating",
-    "dissecting",
-    "distilling",
-    "divining",
-    "dredging",
-    "envisioning",
-    "evaluating",
-    "excavating",
-    "extrapolating",
-    "fermenting",
-    "ferreting",
-    "fettling",
-    "fiddling",
-    "foraging",
-    "fossicking",
-    "gauging",
-    "gestating",
-    "grinding",
-    "hammering",
-    "imagining",
-    "improvising",
-    "incubating",
-    "introspecting",
-    "macgyvering",
-    "manifesting",
-    "mapping",
-    "marinating",
-    "measuring",
-    "meditating",
-    "mulling",
-    "musing",
-    "noodling",
-    "percolating",
-    "philosophising",
-    "picturing",
-    "plotting",
-    "pondering",
-    "pontificating",
-    "probing",
-    "prophesying",
-    "puzzling",
-    "ratiocinating",
-    "reflecting",
-    "riffing",
-    "ruminating",
-    "scavenging",
-    "scheming",
-    "scrutinising",
-    "scrying",
-    "sculpting",
-    "shaping",
-    "sifting",
-    "simmering",
-    "sleuthing",
-    "sniffing",
-    "soliloquising",
-    "speculating",
-    "spelunking",
-    "stewing",
-    "summoning",
-    "synthesising",
-    "theorising",
-    "tinkering",
-    "tracing",
-    "tracking",
-    "triangulating",
-    "trundling",
-    "tuning",
-    "unravelling",
-    "weighing",
-    "whirring",
-    "whittling",
-    "winnowing",
-    "wondering",
-    "wrangling",
-    "wrestling",
-];
-
-/// picks this turn's word. seeded from the clock: no dependency, and the exact choice is
-/// not worth being reproducible.
+/// what the composer's edge says a running tool is doing, as a verb.
+///
+/// the operator's word for it rather than the tool's own name with a suffix stuck on the
+/// end: `shell` is `running`, because a command is what they think it is, and `search` is
+/// `grepping`.
 #[must_use]
-pub fn working_word() -> String {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.subsec_nanos() as usize);
-    WORKING_WORDS
-        .get(nanos % WORKING_WORDS.len())
-        .copied()
-        .unwrap_or("working")
-        .to_owned()
+pub fn present_participle(tool: &str) -> String {
+    let verb = match tool {
+        "delete" => "deleting",
+        "edit" => "editing",
+        "goal_done" => "finishing",
+        "list" => "listing",
+        "lsp" => "checking",
+        "move" => "moving",
+        "read" => "reading",
+        "search" => "grepping",
+        "shell" => "running",
+        "todo" => "planning",
+        "web_fetch" => "fetching",
+        "web_search" => "searching",
+        "write" => "writing",
+        // a server's tool is named for its server and its task: the task is the part
+        // that says what is happening, and the generic -ing rule below handles it.
+        other => {
+            let name = other.rsplit_once("__").map_or(other, |(_, tool)| tool);
+            // a snake_case name is not a word: only a plain one gets the silent-e rule,
+            // and anything else just takes the suffix.
+            let stem = if name.contains('_') {
+                name
+            } else {
+                name.strip_suffix('e').unwrap_or(name)
+            };
+            return format!("{stem}ing");
+        }
+    };
+    verb.to_owned()
 }
 
 /// who a transcript entry came from.
@@ -641,11 +561,7 @@ pub struct Tab {
     keys: edtui::EditorEventHandler,
     /// what the status bar shows for this tab.
     pub status: Status,
-    /// the word in the in-progress header. cleared when the turn ends, which is what
-    /// makes the header disappear.
-    pub working: Option<String>,
-    /// a tool is executing right now. the model is not thinking, it is waiting, so the
-    /// in-progress header is hidden.
+    /// a tool is executing right now. the model is not thinking, it is waiting for it.
     pub tool_running: bool,
     /// prompts this session has already sent, oldest first: what up and down walk.
     pub history: Vec<String>,
@@ -726,7 +642,6 @@ impl Tab {
                 model: model.into(),
                 ..Status::default()
             },
-            working: None,
             tool_running: false,
             attachments: Vec::new(),
             scroll_touched: None,
@@ -1473,7 +1388,6 @@ impl Tab {
                 self.status.turn_running = false;
                 self.tool_running = false;
                 self.settle_tool();
-                self.working = None;
                 let reported = payload["usage"]["completion_tokens"].as_u64();
                 if live {
                     self.finish_message(now, reported);
@@ -1503,7 +1417,6 @@ impl Tab {
                 self.status.turn_running = false;
                 self.tool_running = false;
                 self.settle_tool();
-                self.working = None;
                 if live {
                     self.finish_message(now, None);
                 }
@@ -2700,7 +2613,6 @@ impl App {
                 tab.status.turn_running = false;
                 tab.tool_running = false;
                 tab.settle_tool();
-                tab.working = None;
                 tab.touch();
                 Action::Cancel
             }

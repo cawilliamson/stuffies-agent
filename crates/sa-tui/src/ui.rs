@@ -216,25 +216,25 @@ fn visible_tabs(widths: &[usize], active: usize, room: usize) -> (usize, usize) 
     (active, active + 1)
 }
 
-/// the word the composer's edge announces while the model works, or `None` when there is
-/// nothing to announce: no turn is running, or the model has not said what it is doing. a
-/// tool that is running is announced by name, because a command that takes a minute is
-/// otherwise indistinguishable from one that finished. the moving run below is the same
-/// indicator, so both come from here: a bar sliding along an edge with no word on it says
-/// that something is happening and never what.
+/// what the composer's edge announces while a turn runs, or `None` when nothing is running.
+///
+/// it names what is happening now rather than a word picked for the turn: `thinking` while
+/// the model is generating, and the tool that is running while one is, so a command that
+/// takes a minute is told apart from a model that is quiet.
 fn working_word(tab: &app::Tab) -> Option<String> {
     if !tab.status.turn_running {
         return None;
     }
     if let Some(entry) = tab.transcript.iter().rev().find(|entry| entry.running) {
         let tool = entry.tool.as_deref().unwrap_or("tool");
-        return Some(format!("running {tool}"));
+        return Some(app::present_participle(tool));
     }
-    // a tool is running but its entry is not on screen yet: the model's word would be a lie.
+    // a tool is running but its entry is not on screen yet: its name is not known here,
+    // and saying the model is thinking would be a lie.
     if tab.tool_running {
-        return None;
+        return Some("running".to_owned());
     }
-    tab.working.clone().filter(|word| !word.is_empty())
+    Some("thinking".to_owned())
 }
 
 /// the cells the working label occupies on the composer's top edge. the activity run starts
