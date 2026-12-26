@@ -244,7 +244,7 @@ fn every_transcript_entry_is_framed_with_its_role() {
         (Role::User, "a question"),
         (Role::Assistant, "an answer"),
         (Role::Thinking, "reasoning here"),
-        (Role::Tool, "bash ls"),
+        (Role::Tool, "shell ls"),
         (Role::ToolOutput, "file.txt"),
         (Role::Error, "it broke"),
     ] {
@@ -501,7 +501,7 @@ fn the_average_counts_only_generation_time() {
         .on_event_at("llm.delta", &json!({"text": "x".repeat(400)}), t0);
     app.tab_mut().on_event_at("llm.completed", &json!({}), done);
     app.tab_mut()
-        .on_event_at("tool.requested", &json!({"tool": "bash"}), done);
+        .on_event_at("tool.requested", &json!({"tool": "shell"}), done);
     app.tab_mut()
         .on_event_at("tool.completed", &json!({"output": "slow"}), after);
     app.tab_mut().on_event_at(
@@ -884,7 +884,7 @@ fn a_tool_call_and_its_output_share_one_split_frame() {
     let mut app = App::new("s", "m");
     app.tab_mut().on_event(
         "tool.requested",
-        &json!({"tool": "bash", "args": {"command": "ls -la"}}),
+        &json!({"tool": "shell", "args": {"command": "ls -la"}}),
     );
     app.tab_mut().on_event(
         "tool.completed",
@@ -899,13 +899,18 @@ fn a_tool_call_and_its_output_share_one_split_frame() {
         1,
         "the call and its output must share a frame:\n{screen}"
     );
-    // the title says how the tool went, and the command is the body above it.
+    // the command is the body above the output, and the heading carries no exit code: the
+    // output already reports it.
     assert!(
-        screen.contains("\u{256d}\u{2500} bash (exit 1)"),
-        "the title names the tool and the exit code:\n{screen}"
+        screen.contains("\u{256d}\u{2500} shell \u{2500}"),
+        "the title names the tool and nothing else:\n{screen}"
     );
     assert!(
-        !screen.contains("\u{256d}\u{2500} bash ls -la"),
+        !screen.contains("shell (exit"),
+        "the exit code is not repeated in the title:\n{screen}"
+    );
+    assert!(
+        !screen.contains("\u{256d}\u{2500} shell ls -la"),
         "the command is not repeated in the title:\n{screen}"
     );
     assert!(
@@ -934,10 +939,10 @@ fn a_tool_without_output_yet_is_its_own_frame() {
     let mut app = App::new("s", "m");
     app.tab_mut().on_event(
         "tool.requested",
-        &json!({"tool": "bash", "args": {"command": "sleep 10"}}),
+        &json!({"tool": "shell", "args": {"command": "sleep 10"}}),
     );
     let screen = screen(&mut app, 100, 20);
-    assert!(screen.contains("\u{256d}\u{2500} bash"), "{screen}");
+    assert!(screen.contains("\u{256d}\u{2500} shell"), "{screen}");
     assert!(screen.contains("\u{2502} sleep 10"), "{screen}");
     assert!(
         !screen.contains("\u{251c}"),
@@ -1011,7 +1016,7 @@ fn the_rate_freezes_while_a_tool_runs() {
     // the window ages out during a long tool call, but the figure must hold.
     app.tab_mut().on_event_at(
         "tool.requested",
-        &json!({"tool": "bash"}),
+        &json!({"tool": "shell"}),
         t0 + Duration::from_millis(200),
     );
     app.tab_mut().tick_at(t0 + Duration::from_secs(30));
@@ -1181,7 +1186,7 @@ fn a_long_tool_output_shows_its_tail_and_opens_on_ctrl_x() {
         .join("\n");
     app.tab_mut().on_event(
         "tool.requested",
-        &json!({"tool": "bash", "args": {"command": "seq 40"}}),
+        &json!({"tool": "shell", "args": {"command": "seq 40"}}),
     );
     app.tab_mut()
         .on_event("tool.completed", &json!({"output": output, "exit_code": 0}));
@@ -1210,7 +1215,7 @@ fn ctrl_x_opens_every_folded_output_in_the_session() {
     for command in ["seq 40", "seq 80"] {
         app.tab_mut().on_event(
             "tool.requested",
-            &json!({"tool": "bash", "args": {"command": command}}),
+            &json!({"tool": "shell", "args": {"command": command}}),
         );
         let output: String = (0..40)
             .map(|n| format!("{command} line {n}"))
@@ -1364,7 +1369,7 @@ fn tool_output_is_never_treated_as_markdown() {
     let mut app = App::new("s", "m");
     app.tab_mut().on_event(
         "tool.requested",
-        &json!({"tool": "bash", "args": {"command": "echo **not bold**"}}),
+        &json!({"tool": "shell", "args": {"command": "echo **not bold**"}}),
     );
     app.tab_mut().on_event(
         "tool.completed",
@@ -1389,7 +1394,7 @@ fn ansi_colour_in_command_output_is_honoured() {
     let mut app = App::new("s", "m");
     app.tab_mut().on_event(
         "tool.requested",
-        &json!({"tool": "bash", "args": {"command": "ls --color"}}),
+        &json!({"tool": "shell", "args": {"command": "ls --color"}}),
     );
     app.tab_mut().on_event(
         "tool.completed",
@@ -1424,7 +1429,7 @@ fn patch_lines_are_coloured_by_their_marker() {
     let mut app = App::new("s", "m");
     app.tab_mut().on_event(
         "tool.requested",
-        &json!({"tool": "bash", "args": {"command": "git diff"}}),
+        &json!({"tool": "shell", "args": {"command": "git diff"}}),
     );
     app.tab_mut().on_event(
         "tool.completed",
@@ -2937,7 +2942,7 @@ fn a_tool_call_appears_without_waiting_for_its_result() {
 
     app.tab_mut().on_event(
         "tool.requested",
-        &json!({"tool": "bash", "args": {"command": "sleep 5"}}),
+        &json!({"tool": "shell", "args": {"command": "sleep 5"}}),
     );
     let after = screen(&mut app, 100, 24);
     assert!(
@@ -2990,15 +2995,16 @@ fn a_running_shell_command_says_it_is_still_running() {
     app.tab_mut().status.turn_running = true;
     app.tab_mut().on_event(
         "tool.requested",
-        &json!({"tool": "bash", "args": {"command": "sleep 60"}}),
+        &json!({"tool": "shell", "args": {"command": "sleep 60"}}),
     );
 
     // both states are compared whole: what the pane says while a command is in flight, and
-    // what it says once the exit code takes the mark's place.
+    // what it says once the mark clears.
     let running = pane(&mut app, 120, 24);
     insta::assert_snapshot!(running);
 
-    // the mark clears when the command finishes, in favour of its exit code.
+    // the mark clears when the command finishes. the exit code is not in the heading: the
+    // command's output carries it.
     app.tab_mut()
         .on_event("tool.completed", &json!({"output": "done", "exit_code": 0}));
     let done = pane(&mut app, 120, 24);
@@ -3017,7 +3023,7 @@ fn the_working_label_hides_while_a_tool_runs() {
     // the model is not thinking, it is waiting for a command.
     app.tab_mut().on_event(
         "tool.requested",
-        &json!({"tool": "bash", "args": {"command": "ls"}}),
+        &json!({"tool": "shell", "args": {"command": "ls"}}),
     );
     let waiting = screen(&mut app, 100, 24);
     assert!(
@@ -3652,7 +3658,7 @@ fn a_long_tool_call_is_shown_in_full_across_rows() {
     let command = "cd /home/chrisaw/.dotfiles && ls modules/home-automation modules/pico-dsv41 2>/dev/null; git status --short";
     app.tab_mut().on_event(
         "tool.requested",
-        &json!({"tool": "bash", "args": {"command": command}}),
+        &json!({"tool": "shell", "args": {"command": command}}),
     );
     app.tab_mut()
         .on_event("tool.completed", &json!({"output": "", "exit_code": 0}));
@@ -3676,7 +3682,7 @@ fn a_long_tool_output_is_shown_in_full_across_rows() {
     let mut app = App::new("s", "m");
     app.tab_mut().on_event(
         "tool.requested",
-        &json!({"tool": "bash", "args": {"command": "ls"}}),
+        &json!({"tool": "shell", "args": {"command": "ls"}}),
     );
     let line = "modules/home-automation/README.md modules/pico-dsv41/default.nix modules/pi-contexts/index.ts";
     app.tab_mut()
@@ -4458,7 +4464,7 @@ fn a_running_command_shows_its_output_as_it_arrives() {
     let mut app = App::new("s", "m");
     app.tab_mut().on_event(
         "tool.requested",
-        &json!({"tool": "bash", "args": {"command": "make"}}),
+        &json!({"tool": "shell", "args": {"command": "make"}}),
     );
     app.tab_mut()
         .on_event("tool.delta", &json!({"text": "building target\n"}));
@@ -4477,7 +4483,7 @@ fn the_finished_result_replaces_what_was_streamed() {
     let mut app = App::new("s", "m");
     app.tab_mut().on_event(
         "tool.requested",
-        &json!({"tool": "bash", "args": {"command": "seq 2"}}),
+        &json!({"tool": "shell", "args": {"command": "seq 2"}}),
     );
     app.tab_mut()
         .on_event("tool.delta", &json!({"text": "one\n"}));

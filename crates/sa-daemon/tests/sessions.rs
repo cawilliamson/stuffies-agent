@@ -360,7 +360,7 @@ async fn a_stalled_stream_is_interrupted_by_the_turn_timeout() {
     daemon.stop().await;
 }
 
-/// a provider that asks for one `bash` call and then never answers again, so the turn is
+/// a provider that asks for one `shell` call and then never answers again, so the turn is
 /// alive and waiting on the tool when the turn timeout fires.
 struct ToolThenHang {
     asked: std::sync::atomic::AtomicBool,

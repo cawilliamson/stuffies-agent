@@ -1092,7 +1092,7 @@ mod tests {
                 &json!({
                     "text": "x",
                     "call_id": "c1",
-                    "tool": "bash",
+                    "tool": "shell",
                     "args": {"command": "ls"},
                     "output": "out",
                     "cause": "cause",
