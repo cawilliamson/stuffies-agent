@@ -205,7 +205,18 @@ struct TurnState {
     /// the call announced but not yet answered.
     tool: Option<InFlight>,
     /// steering messages already folded into requests, so later round-trips keep them.
-    steering: Vec<String>,
+    steering: Vec<Steering>,
+}
+
+/// a steering message folded into the turn's requests.
+struct Steering {
+    /// what the operator sent.
+    message: String,
+    /// where the message sits in the committed conversation: the scheduled message
+    /// position at which it was taken, counting any steering already folded before it.
+    /// fixed here so later round-trips keep it in place rather than repeating it at the
+    /// end, which made the model believe the operator kept saying the same thing.
+    at: usize,
 }
 
 /// a tool call announced to the log and still running.
@@ -419,17 +430,28 @@ impl AgentHook for TurnHook {
     ) -> CompletionCallAction {
         std::future::ready(()).await;
         // one steering message per round-trip: a queue of redirects is not a single
-        // confused prompt.
-        if let Some(message) = self.sink.take_steering() {
-            self.lock().steering.push(message);
+        // confused prompt. the message lands after the prompt this round-trip answers,
+        // and the next round-trip for the same turn keeps it at that position rather
+        // than appending it again: the model read each repeat as the operator saying
+        // the same thing once more.
+        // rig always puts the prompt last, so a steer taken before the opening model
+        // call cannot sit after it: leaving it queued delivers it after the next round's
+        // prompt, or as the next turn's prompt when this one has no further round.
+        if event.turn > 1 {
+            if let Some(message) = self.sink.take_steering() {
+                let mut state = self.lock();
+                let at = event.history.len() + 1 + state.steering.len();
+                state.steering.push(Steering { message, at });
+            }
         }
         let mut patch = RequestPatch::new();
         {
             let state = self.lock();
             if !state.steering.is_empty() {
                 let mut history: Vec<Arc<rig_core::completion::Message>> = event.history.to_vec();
-                for message in &state.steering {
-                    history.push(Arc::new(message::user(message.clone())));
+                for steering in &state.steering {
+                    let at = steering.at.min(history.len());
+                    history.insert(at, Arc::new(message::user(steering.message.clone())));
                 }
                 patch = patch.history(history);
             }
@@ -911,6 +933,62 @@ pub(crate) struct Built {
     pub start_seq: u64,
 }
 
+/// one tool result inside a round, held until the round ends so the assistant message can
+/// carry every call the model made before the first result is emitted.
+struct RoundResult {
+    /// the seq of the completed or failed event.
+    seq: u64,
+    /// the call this answers.
+    call_id: String,
+    /// what the tool said, or the error text.
+    content: String,
+    /// pictures the tool produced.
+    images: Vec<sa_proto::session::ImageAttachment>,
+}
+
+/// emits one round's assistant tool-call message followed by its results in call order.
+///
+/// a model can request several tools in one answer, and rig dispatches them one after
+/// another, so each call's result event can arrive before the next call is announced.
+/// emitting the assistant message at the first result then dropped the later calls from
+/// the next turn's transcript; buffering the round until it ends keeps every call and its
+/// result paired.
+fn flush_round(
+    out: &mut Vec<Built>,
+    asked: &[ToolCall],
+    asked_text: &str,
+    round_start: u64,
+    results: &mut Vec<RoundResult>,
+) -> Result<(), crate::llm::LlmError> {
+    let mut remaining = std::mem::take(results);
+    if asked.is_empty() {
+        return Ok(());
+    }
+    let first_result_seq = remaining.first().map_or(round_start, |result| result.seq);
+    let start_seq = if round_start > 0 {
+        round_start
+    } else {
+        first_result_seq
+    };
+    out.push(Built {
+        message: message::assistant_with_calls(asked_text, asked)?,
+        start_seq,
+    });
+    for call in asked {
+        if let Some(index) = remaining
+            .iter()
+            .position(|result| result.call_id == call.id)
+        {
+            let result = remaining.remove(index);
+            out.push(Built {
+                message: message::tool_result(call, result.content, &result.images)?,
+                start_seq: result.seq,
+            });
+        }
+    }
+    Ok(())
+}
+
 /// the conversation the event log holds: prompts, steering, assistant text, tool calls and
 /// their results, in order. `own_turn` skips the `turn.started` whose prompt is supplied as
 /// the request's last message rather than replayed from the log.
@@ -924,24 +1002,41 @@ pub(crate) fn messages_from_events(
     // drops it on the way to the wire.
     let mut asked: Vec<ToolCall> = Vec::new();
     let mut asked_text = String::new();
-    let mut announced = false;
     let mut round_start: u64 = 0;
+    let mut results: Vec<RoundResult> = Vec::new();
     for event in events {
         match event.kind.as_str() {
             kinds::TURN_STARTED => {
+                flush_round(&mut out, &asked, &asked_text, round_start, &mut results)?;
+                asked.clear();
+                asked_text.clear();
+                round_start = 0;
                 if let Some(prompt) = event.payload.get("prompt").and_then(Value::as_str) {
                     let own = own_turn.is_some_and(|turn| {
                         event.payload.get("turn_id").and_then(Value::as_str) == Some(turn)
                     });
                     if !own {
+                        let images: Vec<sa_proto::session::ImageAttachment> =
+                            event.payload.get("images").map_or_else(Vec::new, |value| {
+                                serde_json::from_value(value.clone()).unwrap_or_default()
+                            });
+                        let built = if images.is_empty() {
+                            message::user(prompt)
+                        } else {
+                            message::user_with_images(prompt, &images)
+                        };
                         out.push(Built {
-                            message: message::user(prompt),
+                            message: built,
                             start_seq: event.seq,
                         });
                     }
                 }
             }
             kinds::TURN_STEERED => {
+                flush_round(&mut out, &asked, &asked_text, round_start, &mut results)?;
+                asked.clear();
+                asked_text.clear();
+                round_start = 0;
                 if let Some(prompt) = event.payload.get("prompt").and_then(Value::as_str) {
                     out.push(Built {
                         message: message::user(prompt),
@@ -950,15 +1045,17 @@ pub(crate) fn messages_from_events(
                 }
             }
             kinds::LLM_COMPLETED => {
+                flush_round(&mut out, &asked, &asked_text, round_start, &mut results)?;
+                asked.clear();
+                asked_text.clear();
+                round_start = 0;
                 let text = event.payload.get("text").and_then(Value::as_str);
                 let calls_tools =
                     event.payload.get("stop_reason").and_then(Value::as_str) == Some("tool_calls");
                 if calls_tools {
-                    // a new round: the calls that follow are its own, and its turn is
-                    // emitted with them once the first result arrives.
-                    asked.clear();
+                    // a new round: the calls that follow are its own, and its assistant
+                    // message is emitted once the round ends, with every call it made.
                     asked_text = text.unwrap_or_default().to_owned();
-                    announced = false;
                     round_start = event.seq;
                 } else if let Some(text) = text {
                     if !text.is_empty() {
@@ -982,22 +1079,10 @@ pub(crate) fn messages_from_events(
                 });
             }
             kinds::TOOL_COMPLETED | kinds::TOOL_FAILED => {
-                if !announced && !asked.is_empty() {
-                    let start_seq = if round_start > 0 {
-                        round_start
-                    } else {
-                        event.seq
-                    };
-                    out.push(Built {
-                        message: message::assistant_with_calls(&asked_text, &asked)?,
-                        start_seq,
-                    });
-                    announced = true;
-                }
-                let id = event.payload["call_id"].as_str().unwrap_or_default();
-                let Some(call) = asked.iter().find(|call| call.id == id) else {
+                let call_id = event.payload["call_id"].as_str().unwrap_or_default();
+                if call_id.is_empty() {
                     continue;
-                };
+                }
                 let content = event.payload["output"].as_str().map_or_else(
                     || {
                         format!(
@@ -1011,14 +1096,17 @@ pub(crate) fn messages_from_events(
                     event.payload.get("images").map_or_else(Vec::new, |value| {
                         serde_json::from_value(value.clone()).unwrap_or_default()
                     });
-                out.push(Built {
-                    message: message::tool_result(call, content, &images)?,
-                    start_seq: event.seq,
+                results.push(RoundResult {
+                    seq: event.seq,
+                    call_id: call_id.to_owned(),
+                    content,
+                    images,
                 });
             }
             _ => {}
         }
     }
+    flush_round(&mut out, &asked, &asked_text, round_start, &mut results)?;
     Ok(out)
 }
 

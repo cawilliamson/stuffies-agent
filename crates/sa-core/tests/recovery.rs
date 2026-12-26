@@ -123,7 +123,11 @@ async fn attached_images_do_not_inflate_the_context_estimate() {
 
     let after = manager.estimate_tokens(&session);
     assert!(
-        after < before + 1_000,
-        "400k of base64 must not read as 100k tokens: {before} -> {after}"
+        after > before,
+        "the picture is part of the view now that history replays it: {before} -> {after}"
+    );
+    assert!(
+        after < before + 5_000,
+        "400k of base64 must count as one attachment, not 100k tokens: {before} -> {after}"
     );
 }

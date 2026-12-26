@@ -444,8 +444,9 @@ async fn a_steering_message_reaches_the_next_model_round_trip() {
 
 #[tokio::test]
 async fn steering_is_delivered_one_message_per_round_trip() {
-    // a queue of redirects is not one confused prompt: the first lands, the second waits
-    // for the next round-trip, which is pi's one-at-a-time default.
+    // a queue of redirects is not one confused prompt: the first lands after the opening
+    // round's result, the second waits for the round-trip after that, which is pi's
+    // one-at-a-time default.
     let tool_call = |id: &str| {
         vec![
             tool_call(
@@ -475,24 +476,52 @@ async fn steering_is_delivered_one_message_per_round_trip() {
     let seen = provider.seen_requests();
     assert!(seen.len() >= 3, "two tool calls force three round trips");
     assert!(
-        user_texts(&history(&seen[0]))
+        !user_texts(&history(&seen[0]))
             .iter()
-            .any(|text| text == "first"),
-        "the first message lands on the first round trip"
+            .any(|text| text == "first" || text == "second"),
+        "a steer cannot sit before the prompt it followed: {:?}",
+        user_texts(&history(&seen[0]))
     );
     assert!(
-        !user_texts(&history(&seen[0]))
+        user_texts(&history(&seen[1]))
+            .iter()
+            .any(|text| text == "first"),
+        "the first message lands after the first result: {:?}",
+        user_texts(&history(&seen[1]))
+    );
+    assert!(
+        !user_texts(&history(&seen[1]))
             .iter()
             .any(|text| text == "second"),
         "the second waits its turn: {:?}",
-        user_texts(&history(&seen[0]))
+        user_texts(&history(&seen[1]))
     );
     assert!(
-        user_texts(&history(&seen[1]))
+        user_texts(&history(&seen[2]))
             .iter()
             .any(|text| text == "second"),
         "and lands on the next one: {:?}",
-        user_texts(&history(&seen[1]))
+        user_texts(&history(&seen[2]))
+    );
+    let texts = user_texts(&history(&seen[2]));
+    assert_eq!(
+        texts.iter().filter(|text| *text == "first").count(),
+        1,
+        "the first stays once in the conversation: {texts:?}"
+    );
+    assert_eq!(
+        texts.iter().filter(|text| *text == "second").count(),
+        1,
+        "the second stays once in the conversation: {texts:?}"
+    );
+    assert_eq!(
+        texts,
+        vec![
+            "read main.rs".to_owned(),
+            "first".to_owned(),
+            "second".to_owned()
+        ],
+        "the prompt opens, and each steering message lands once in the order sent"
     );
 }
 

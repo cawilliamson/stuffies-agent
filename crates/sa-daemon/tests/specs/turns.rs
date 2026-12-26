@@ -377,7 +377,6 @@ pub(crate) async fn resume_a_finished_turn(world: &mut Spec) {
 }
 
 pub(crate) async fn a_steered_message(world: &mut Spec) {
-    let id = world.ensure_session();
     world.script = vec![
         vec![
             sa_core::test_model::tool_call(
@@ -389,6 +388,7 @@ pub(crate) async fn a_steered_message(world: &mut Spec) {
         ],
         says("done"),
     ];
+    let id = world.ensure_session();
     world
         .ensure_manager()
         .start_turn(&sa_core::manager::NewTurn {
@@ -413,7 +413,6 @@ pub(crate) fn the_steer_is_recorded(world: &mut Spec) {
 }
 
 pub(crate) async fn two_steers(world: &mut Spec) {
-    let id = world.ensure_session();
     world.script = vec![
         vec![
             sa_core::test_model::tool_call(
@@ -424,7 +423,9 @@ pub(crate) async fn two_steers(world: &mut Spec) {
             sa_core::test_model::done("tool_use".to_owned(), 1, 1, 0),
         ],
         says("done"),
+        says("after the second"),
     ];
+    let id = world.ensure_session();
     let manager = world.ensure_manager();
     manager
         .start_turn(&sa_core::manager::NewTurn {
