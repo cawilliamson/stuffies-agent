@@ -136,10 +136,6 @@ impl Dispatcher {
             "goal.set" => self.goal_set(&params),
             "goal.status" => self.goal_status(&params),
             "goal.stop" => self.goal_stop(&params),
-            "handoff.accept" | "handoff.export" | "handoff.import" => Err(RpcError::new(
-                code::NOT_IMPLEMENTED,
-                "handoff arrives at v4.0",
-            )),
             "hello" => Self::hello(conn, Some(params)),
             "lsp.list" => self.lsp_list(),
             "mcp.list" => self.mcp_list(),
@@ -151,7 +147,6 @@ impl Dispatcher {
             "session.create" => self.session_create(conn, &params),
             "session.cwd" => self.session_cwd(&params),
             "session.delete" => self.session_delete(&params),
-            "session.fork" => Self::session_fork(&params),
             "session.list" => self.session_list(&params),
             "session.rename" => self.session_rename(&params),
             "session.restore" => self.session_restore(&params),
@@ -318,13 +313,6 @@ impl Dispatcher {
             .restore_session(&session_id)
             .map_err(crate::manager::ManagerError::into_rpc)?;
         Ok(json!({}))
-    }
-
-    fn session_fork(_params: &Value) -> Result<Value, RpcError> {
-        Err(RpcError::new(
-            code::NOT_IMPLEMENTED,
-            "session.fork arrives at v4.0",
-        ))
     }
 
     fn turn_start(&self, conn: &ConnState, params: &Value) -> Result<Value, RpcError> {

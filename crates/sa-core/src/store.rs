@@ -1,10 +1,8 @@
 //! sqlite event log, the sole source of truth for live sessions.
 //!
-//! sqlite at rest and a bundle in transit. a daemon with several sessions writing concurrently
-//! needs atomic commit and crash safety: an append-only text file needs hand-rolled locking and
-//! torn-tail repair, and a `kill -9` mid-tool-call must not require a repair pass. the bundle
-//! is the transit format and is written atomically, so there is exactly one write path for each
-//! and neither is a second live store.
+//! a daemon with several sessions writing concurrently needs atomic commit and crash safety: an
+//! append-only text file needs hand-rolled locking and torn-tail repair, and a `kill -9`
+//! mid-tool-call must not require a repair pass.
 //!
 //! ponytail: one connection behind a mutex. every call is a local write measured in
 //! microseconds, and turns are sequential per session. if contention ever shows up, move to
@@ -29,7 +27,7 @@ pub const BLOB_THRESHOLD: usize = 64 * 1024;
 /// and the tab replayed nothing at all. the envelope's share of the frame is kept back here.
 const PAGE_BYTE_BUDGET: usize = sa_proto::MAX_LINE_LEN - 4096;
 
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 /// the payload version this build writes, and the newest it can read. every payload carries
 /// its own version so a reader can refuse one it does not understand rather than guess at a
@@ -110,8 +108,6 @@ pub struct SessionRow {
     pub id: String,
     /// the session title.
     pub title: String,
-    /// the session this one was forked from.
-    pub parent_id: Option<String>,
     /// the lifecycle state.
     pub state: SessionState,
     /// the host that owns the session.
@@ -205,9 +201,9 @@ impl Store {
         let now = now_seconds();
         let conn = self.conn()?;
         conn.execute(
-            "INSERT INTO sessions (id, title, parent_id, state, owner_host, owner_epoch, cwd,
+            "INSERT INTO sessions (id, title, state, owner_host, owner_epoch, cwd,
                                    repo_id, model, effort, created_at, updated_at)
-             VALUES (?1, ?2, NULL, 'active', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)",
+             VALUES (?1, ?2, 'active', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)",
             params![
                 new.id,
                 new.title,
@@ -230,7 +226,7 @@ impl Store {
         let conn = self.conn()?;
         let row = conn
             .query_row(
-                "SELECT id, title, parent_id, state, owner_host, owner_epoch, cwd, repo_id,
+                "SELECT id, title, state, owner_host, owner_epoch, cwd, repo_id,
                         model, effort, created_at, updated_at
                  FROM sessions WHERE id = ?1",
                 params![id],
@@ -244,11 +240,11 @@ impl Store {
     pub fn list_sessions(&self, include_deleted: bool) -> Result<Vec<SessionSummary>, StoreError> {
         let conn = self.conn()?;
         let sql = if include_deleted {
-            "SELECT id, title, parent_id, state, owner_host, owner_epoch, cwd, repo_id,
+            "SELECT id, title, state, owner_host, owner_epoch, cwd, repo_id,
                     model, effort, created_at, updated_at
              FROM sessions ORDER BY updated_at DESC"
         } else {
-            "SELECT id, title, parent_id, state, owner_host, owner_epoch, cwd, repo_id,
+            "SELECT id, title, state, owner_host, owner_epoch, cwd, repo_id,
                     model, effort, created_at, updated_at
              FROM sessions WHERE state != 'deleted' ORDER BY updated_at DESC"
         };
@@ -648,23 +644,22 @@ impl Store {
 }
 
 fn map_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<SessionRow, StoreError>> {
-    let state_raw: String = row.get(3)?;
+    let state_raw: String = row.get(2)?;
     let Some(state) = SessionState::parse(&state_raw) else {
         return Ok(Err(StoreError::UnknownState(state_raw)));
     };
     Ok(Ok(SessionRow {
         id: row.get(0)?,
         title: row.get(1)?,
-        parent_id: row.get(2)?,
         state,
-        owner_host: row.get(4)?,
-        owner_epoch: u64::try_from(row.get::<_, i64>(5)?).unwrap_or(0),
-        cwd: row.get(6)?,
-        repo_id: row.get(7)?,
-        model: row.get(8)?,
-        effort: row.get(9)?,
-        created_at: row.get(10)?,
-        updated_at: row.get(11)?,
+        owner_host: row.get(3)?,
+        owner_epoch: u64::try_from(row.get::<_, i64>(4)?).unwrap_or(0),
+        cwd: row.get(5)?,
+        repo_id: row.get(6)?,
+        model: row.get(7)?,
+        effort: row.get(8)?,
+        created_at: row.get(9)?,
+        updated_at: row.get(10)?,
     }))
 }
 
@@ -787,7 +782,6 @@ fn migrate(conn: &Connection) -> Result<(), StoreError> {
          CREATE TABLE IF NOT EXISTS sessions (
              id TEXT PRIMARY KEY,
              title TEXT NOT NULL,
-             parent_id TEXT,
              state TEXT NOT NULL,
              owner_host TEXT NOT NULL,
              owner_epoch INTEGER NOT NULL,
@@ -813,10 +807,23 @@ fn migrate(conn: &Connection) -> Result<(), StoreError> {
          INSERT INTO schema_version (version)
              SELECT {SCHEMA_VERSION} WHERE NOT EXISTS (SELECT 1 FROM schema_version);"
     ))?;
-    let version: i64 = conn.query_row("SELECT version FROM schema_version LIMIT 1", [], |row| {
-        row.get(0)
-    })?;
+    let mut version: i64 =
+        conn.query_row("SELECT version FROM schema_version LIMIT 1", [], |row| {
+            row.get(0)
+        })?;
 
+    // one step per version bump: each brings the schema the database was left at up to this
+    // one, so a state directory survives an upgrade instead of being thrown away.
+    if version < SCHEMA_VERSION {
+        // 4: fork is gone, so the column it filled has nothing left to say.
+        conn.execute_batch(
+            "ALTER TABLE sessions DROP COLUMN parent_id;
+             UPDATE schema_version SET version = 4;",
+        )?;
+        version = 4;
+    }
+
+    // a database from a newer build is refused rather than guessed at.
     if version != SCHEMA_VERSION {
         return Err(StoreError::UnknownState(format!(
             "schema version {version}, expected {SCHEMA_VERSION}"

@@ -21,13 +21,18 @@ pub(crate) fn the_code_is_method_not_found(world: &mut Spec) {
     );
 }
 
+/// a method that was dropped answers as an unknown one: there is no "not yet" any more, so a
+/// client is told the method does not exist rather than that a later version would have it.
+pub(crate) fn the_dropped_method_is_unknown(world: &mut Spec) {
+    assert_eq!(world.code(), -32601);
+}
+
 pub(crate) fn the_codes_are_distinct_and_in_range(_world: &mut Spec) {
     // the set is the daemon's own, and a duplicate would make an error ambiguous.
     let codes = [
         sa_proto::error::code::CONTEXT_EXHAUSTED,
         sa_proto::error::code::KNOWLEDGE_DENIED,
         sa_proto::error::code::KNOWLEDGE_UNAVAILABLE,
-        sa_proto::error::code::NOT_IMPLEMENTED,
         sa_proto::error::code::SESSION_NOT_FOUND,
         sa_proto::error::code::STALE_OWNER,
         sa_proto::error::code::WORKSPACE_DIVERGED,
@@ -115,12 +120,12 @@ pub(crate) fn the_idle_connection_is_closed(world: &mut Spec) {
     );
 }
 
-pub(crate) fn handoff_export(world: &mut Spec) {
-    world.rpc("handoff.export", json!({}));
+pub(crate) fn a_dropped_method(world: &mut Spec) {
+    world.rpc("session.fork", json!({"session_id": "s1"}));
 }
 
-pub(crate) fn the_code_is_not_implemented(world: &mut Spec) {
-    assert_eq!(world.code(), -32014);
+pub(crate) fn a_dropped_handoff_method(world: &mut Spec) {
+    world.rpc("handoff.export", json!({}));
 }
 
 pub(crate) fn a_notification(world: &mut Spec) {
@@ -429,7 +434,7 @@ pub(crate) fn the_ping_result(world: &mut Spec) {
 /// method not found, `-32602` invalid params and `-32603` internal; or the application range from
 /// `-32000` for version mismatch, peer uid mismatch, line too long, handshake required, session
 /// busy, session not found, stale owner, workspace diverged, workspace unreachable, context
-/// exhausted, bundle invalid, knowledge denied, knowledge unavailable and not implemented. The
+/// exhausted, knowledge denied and knowledge unavailable. The
 /// `data` member SHALL be omitted rather than sent as null.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unhandled_method_is_named_in_the_error() {
@@ -446,7 +451,7 @@ async fn an_unhandled_method_is_named_in_the_error() {
 /// method not found, `-32602` invalid params and `-32603` internal; or the application range from
 /// `-32000` for version mismatch, peer uid mismatch, line too long, handshake required, session
 /// busy, session not found, stale owner, workspace diverged, workspace unreachable, context
-/// exhausted, bundle invalid, knowledge denied, knowledge unavailable and not implemented. The
+/// exhausted, knowledge denied and knowledge unavailable. The
 /// `data` member SHALL be omitted rather than sent as null.
 #[tokio::test(flavor = "multi_thread")]
 async fn application_codes_are_distinct_and_in_range() {
@@ -462,7 +467,7 @@ async fn application_codes_are_distinct_and_in_range() {
 /// method not found, `-32602` invalid params and `-32603` internal; or the application range from
 /// `-32000` for version mismatch, peer uid mismatch, line too long, handshake required, session
 /// busy, session not found, stale owner, workspace diverged, workspace unreachable, context
-/// exhausted, bundle invalid, knowledge denied, knowledge unavailable and not implemented. The
+/// exhausted, knowledge denied and knowledge unavailable. The
 /// `data` member SHALL be omitted rather than sent as null.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_version_mismatch_names_both_versions() {
@@ -516,25 +521,28 @@ async fn a_silent_connection_is_closed() {
     crate::protocol::the_idle_connection_is_closed(&mut world);
 }
 
-/// An unimplemented milestone is distinguished from an unknown method
+/// A dropped method is an unknown method
 ///
 /// Requirement: Method table
 /// The dispatcher SHALL implement the following methods, and SHALL answer every other method with
 /// `-32601`. ```text checkpoint.list      checkpoint.rewind   events.replay        events.subscribe
 /// events.unsubscribe   goal.set            goal.status          goal.stop hello
 /// lsp.list            mcp.list             model.effort model.list           model.select
-/// ping session.attach       session.create      session.cwd          session.delete session.fork
+/// ping session.attach       session.create      session.cwd          session.delete
 /// session.list        session.rename       session.restore session.usage        term.close
 /// term.input          term.open            term.resize          turn.cancel turn.dequeue
 /// turn.follow_up turn.queue_drop      turn.resume         turn.start turn.status turn.steer
-/// ``` `handoff.accept`, `handoff.export` and `handoff.import` SHALL answer
-/// `-32014` rather than `-32601`, so a client can tell "not yet" from "no such method".
-/// `session.fork` SHALL answer `-32014` for the same reason.
+/// ``` Nothing is reserved: `session.fork` and `handoff.*` belonged to a plan that was dropped,
+/// so they answer as unknown rather than as a milestone a later version would reach.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_unimplemented_milestone_is_distinguished_from_an_unknown_method() {
-    let mut world = crate::world::Spec::default();
-    crate::protocol::handoff_export(&mut world);
-    crate::protocol::the_code_is_not_implemented(&mut world);
+async fn a_dropped_method_is_an_unknown_method() {
+    let mut fork = crate::world::Spec::default();
+    crate::protocol::a_dropped_method(&mut fork);
+    crate::protocol::the_dropped_method_is_unknown(&mut fork);
+
+    let mut handoff = crate::world::Spec::default();
+    crate::protocol::a_dropped_handoff_method(&mut handoff);
+    crate::protocol::the_dropped_method_is_unknown(&mut handoff);
 }
 
 /// A notification is never answered
@@ -544,13 +552,12 @@ async fn an_unimplemented_milestone_is_distinguished_from_an_unknown_method() {
 /// `-32601`. ```text checkpoint.list      checkpoint.rewind   events.replay        events.subscribe
 /// events.unsubscribe   goal.set            goal.status          goal.stop hello
 /// lsp.list            mcp.list             model.effort model.list           model.select
-/// ping session.attach       session.create      session.cwd          session.delete session.fork
+/// ping session.attach       session.create      session.cwd          session.delete
 /// session.list        session.rename       session.restore session.usage        term.close
 /// term.input          term.open            term.resize          turn.cancel turn.dequeue
 /// turn.follow_up turn.queue_drop      turn.resume         turn.start turn.status turn.steer
-/// ``` `handoff.accept`, `handoff.export` and `handoff.import` SHALL answer
-/// `-32014` rather than `-32601`, so a client can tell "not yet" from "no such method".
-/// `session.fork` SHALL answer `-32014` for the same reason.
+/// ``` Nothing is reserved: `session.fork` and `handoff.*` belonged to a plan that was dropped,
+/// so they answer as unknown rather than as a milestone a later version would reach.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_notification_is_never_answered() {
     let mut world = crate::world::Spec::default();

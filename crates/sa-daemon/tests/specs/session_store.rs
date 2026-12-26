@@ -111,6 +111,66 @@ pub(crate) fn opening_fails(world: &mut Spec) {
     );
 }
 
+/// a database left at the previous schema, with the fork column still in it.
+pub(crate) fn a_database_from_the_previous_schema(world: &mut Spec) {
+    let path = world.ensure_dir().join("sa.db");
+    {
+        let store = sa_core::store::Store::open(&path).expect("store");
+        store
+            .create_session(&sa_core::store::NewSession {
+                id: "kept".to_owned(),
+                title: "kept".to_owned(),
+                cwd: "/tmp".to_owned(),
+                repo_id: None,
+                model: None,
+                effort: None,
+                owner_host: "test-host".to_owned(),
+                owner_epoch: 0,
+            })
+            .expect("session");
+    }
+    // put it back the way the previous build left it: the column, and version 3.
+    let conn = rusqlite::Connection::open(&path).expect("open");
+    conn.execute_batch(
+        "ALTER TABLE sessions ADD COLUMN parent_id TEXT;
+         UPDATE schema_version SET version = 3;",
+    )
+    .expect("rewind the schema");
+    drop(conn);
+
+    let opened = sa_core::store::Store::open(&path);
+    world.rendered = Some(match opened {
+        Ok(store) => {
+            let columns: String = {
+                let conn = rusqlite::Connection::open(&path).expect("open");
+                let mut stmt = conn
+                    .prepare("SELECT name FROM pragma_table_info('sessions')")
+                    .expect("columns");
+                stmt.query_map([], |row| row.get::<_, String>(0))
+                    .expect("rows")
+                    .flatten()
+                    .collect::<Vec<_>>()
+                    .join(",")
+            };
+            let kept = store.get_session("kept").ok().flatten().is_some();
+            format!("opened {columns} kept={kept}")
+        }
+        Err(err) => format!("refused: {err}"),
+    });
+}
+
+pub(crate) fn the_column_is_gone_and_the_rows_are_kept(world: &mut Spec) {
+    let outcome = world.rendered.clone().unwrap_or_default();
+    assert!(
+        !outcome.contains("parent_id"),
+        "the dropped column is still in the schema: {outcome}"
+    );
+    assert!(
+        outcome.contains("kept=true"),
+        "the upgrade lost the sessions: {outcome}"
+    );
+}
+
 pub(crate) fn two_appends_race(world: &mut Spec) {
     let id = world.ensure_session();
     let manager = world.ensure_manager();
@@ -316,11 +376,27 @@ async fn standalone_never_touches_the_on_disk_database() {
     crate::session_store::it_opens_in_memory(&mut world);
 }
 
+/// A database from the previous schema is brought up to this one
+///
+/// Requirement: Schema versioning
+/// The store SHALL record its schema version and SHALL refuse to open a database whose version
+/// differs from the one this build expects, naming both. A database left at an older version
+/// SHALL be upgraded in place, keeping its rows, so an upgrade does not throw a state directory
+/// away.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_previous_schema_is_upgraded_in_place() {
+    let mut world = crate::world::Spec::default();
+    crate::session_store::a_database_from_the_previous_schema(&mut world);
+    crate::session_store::the_column_is_gone_and_the_rows_are_kept(&mut world);
+}
+
 /// A future schema is refused rather than guessed
 ///
 /// Requirement: Schema versioning
 /// The store SHALL record its schema version and SHALL refuse to open a database whose version
-/// differs from the one this build expects, naming both.
+/// differs from the one this build expects, naming both. A database left at an older version
+/// SHALL be upgraded in place, keeping its rows, so an upgrade does not throw a state directory
+/// away.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_future_schema_is_refused_rather_than_guessed() {
     let mut world = crate::world::Spec::default();

@@ -189,11 +189,8 @@ stdio proxy, an in-process pair and an HTTP carrier from drifting apart.
 
 A daemon with several sessions writing concurrently needs atomic commit and crash safety. An
 append-only text file needs hand-rolled locking and torn-tail repair, and a `kill -9`
-mid-tool-call must not require a repair pass.
-
-The bundle this section used to describe was the transit format for handing a session to
-another daemon. There is no hand over: a session stays on the host that runs it, so nothing
-needs a transit format and there is one store rather than a live one and a copy in flight.
+mid-tool-call must not require a repair pass. There is one store and no bundle: a session
+stays on the host that runs it, so nothing needs a transit format.
 
 ## why the epoch and not a clock
 
@@ -208,7 +205,6 @@ server must not be load-bearing, and a lease that expires is a lease that can ex
 | checkpoint in a shadow store | private refs in the workspace's `.git` | a trace in the user's repository |
 | checkpoint by tree snapshot | `git stash push` / `git stash create` | cleans the worktree; ignores untracked files |
 | checkpoints written by `git` | `gix`'s object and reference crates writing the format ourselves | a second implementation of what a worktree holds |
-| move by default, fork on request | one mode with a `--fork` flag | an accidental fork diverges silently |
 | epoch counter for fencing | lease timestamps | clock skew must not be load-bearing |
 | tcp with tls 1.3 and raw public keys | SSH stdio for remote | one carrier for every surface; identity is a pinned key, not a host |
 | HTTP served by the daemon | a separate gateway process | HTTP is a passive carrier; a gateway widens the failure domain |
@@ -231,17 +227,14 @@ server must not be load-bearing, and a lease that expires is a lease that can ex
   authentication, TLS terminated by a reverse proxy.
 - **Knowledge isolation.** A namespace ACL enforced in the dispatcher.
 - **Where a session lives.** On the host that runs its daemon, for its whole life. Handing
-  one to another daemon — and the bundle, the `ssh ... sa handoff --receive` invocation and
-  the `handoff.*` methods — is dropped rather than built.
+  one to another daemon is dropped rather than built: no bundle, no `handoff.*` method, and
+  nothing left in the dispatcher that answers "not yet".
 
 ## still open
 
 - Whether a terminal survives its connection, and whether a client should be able to attach
   to one another client opened. Today a shell belongs to the connection that opened it and
   ends with it, which is the simplest rule that leaves nothing running on the daemon's host.
-- When the `handoff.*` methods come out of the dispatcher. They answer `-32014` today, so a
-  client can still tell "not yet" from "no such method"; the milestone that would have made
-  them real is gone.
 
 ## release order
 
@@ -250,7 +243,5 @@ requirement. v1.0 through v1.3 are built: the daemon, the event log, the model c
 tools, the checkpoint store, goal mode, the line client, the terminal front end, the
 encrypted tcp transport that lets a client attach to a daemon on another machine, and the
 daemon-side terminal `/term` opens. v2.0 (web surface) and v3.0 (knowledge) are designed but
-not built. The handoff milestone is dropped: a session does not move between daemons, so
-there is no bundle to send and no hand over to survive. v5.0 is packaging: the systemd unit,
-a Nix module, auto-spawn under a bind lock, blob garbage collection and an optional
-`session.purge`.
+not built. v5.0 is packaging: the systemd unit, a Nix module, auto-spawn under a bind lock,
+blob garbage collection and an optional `session.purge`.

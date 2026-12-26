@@ -329,16 +329,6 @@ pub(crate) fn the_restore_appends_nothing(world: &mut Spec) {
         .is_empty());
 }
 
-pub(crate) fn fork(world: &mut Spec) {
-    let id = world.ensure_session();
-    world.rpc("session.fork", json!({"session_id": id}));
-}
-
-pub(crate) fn the_fork_is_not_implemented(world: &mut Spec) {
-    assert_eq!(world.code(), -32014);
-    assert!(!world.message().is_empty());
-}
-
 pub(crate) async fn a_session_with_usage(world: &mut Spec) {
     world.script = vec![crate::world::says("hi")];
     world.run_turn("go").await;
@@ -587,18 +577,6 @@ async fn restoring_a_live_session_is_not_an_error() {
     let mut world = crate::world::Spec::default();
     crate::session_lifecycle::restore_an_active_session(&mut world);
     crate::session_lifecycle::the_restore_appends_nothing(&mut world);
-}
-
-/// Fork is refused as not yet
-///
-/// Requirement: Fork is not yet implemented
-/// `session.fork` SHALL answer `-32014` with a message naming the milestone, so a client can
-/// distinguish an unbuilt method from an unknown one.
-#[tokio::test(flavor = "multi_thread")]
-async fn fork_is_refused_as_not_yet() {
-    let mut world = crate::world::Spec::default();
-    crate::session_lifecycle::fork(&mut world);
-    crate::session_lifecycle::the_fork_is_not_implemented(&mut world);
 }
 
 /// Usage sums the turn's reported figures

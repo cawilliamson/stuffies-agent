@@ -36,14 +36,10 @@ pub mod code {
     pub const WORKSPACE_UNREACHABLE: i32 = -32008;
     /// the prompt does not fit the model's context window.
     pub const CONTEXT_EXHAUSTED: i32 = -32009;
-    /// a handoff bundle failed verification.
-    pub const BUNDLE_INVALID: i32 = -32011;
     /// the path is outside the session's namespaces.
     pub const KNOWLEDGE_DENIED: i32 = -32012;
     /// the knowledge store is not usable.
     pub const KNOWLEDGE_UNAVAILABLE: i32 = -32013;
-    /// the method is reserved for a later version.
-    pub const NOT_IMPLEMENTED: i32 = -32014;
 }
 
 /// an error carried in a json-rpc `error` member.
@@ -134,10 +130,8 @@ mod tests {
             code::WORKSPACE_DIVERGED,
             code::WORKSPACE_UNREACHABLE,
             code::CONTEXT_EXHAUSTED,
-            code::BUNDLE_INVALID,
             code::KNOWLEDGE_DENIED,
             code::KNOWLEDGE_UNAVAILABLE,
-            code::NOT_IMPLEMENTED,
         ];
         let mut sorted = codes.to_vec();
         sorted.sort_unstable();
