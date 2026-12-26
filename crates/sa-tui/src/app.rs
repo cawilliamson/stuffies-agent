@@ -1601,6 +1601,12 @@ impl Tab {
             .into_iter()
             .filter(|todo| !todo.content.is_empty())
             .collect();
+        // a plan with nothing left to do is finished, not pinned: drop it whole rather than
+        // leave a section behind that says what is already done.
+        if !self.todos.iter().any(Todo::is_open) {
+            self.todos.clear();
+            self.todos_expanded = false;
+        }
     }
 
     /// no tool is still in flight: its frame stops claiming it is running.

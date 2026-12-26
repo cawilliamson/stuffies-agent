@@ -4817,3 +4817,34 @@ fn the_greeting_starts_on_the_panes_first_row() {
         rows[1]
     );
 }
+
+#[test]
+fn the_plan_section_goes_when_the_last_step_is_ticked_off() {
+    let mut app = App::new("session-abcdef", "m");
+    app.tab_mut().on_event(
+        "tool.requested",
+        &json!({"tool": "todo", "args": {"items": [
+            {"content": "read the file", "status": "completed"},
+            {"content": "fix the bug", "status": "in_progress"},
+        ]}}),
+    );
+    let partway = screen(&mut app, 100, 40);
+    assert!(partway.contains("fix the bug"), "{partway}");
+    assert!(!partway.contains("read the file"), "{partway}");
+
+    // the last step ticked off: no box, no heading, no rows left behind.
+    app.tab_mut().on_event(
+        "tool.requested",
+        &json!({"tool": "todo", "args": {"items": [
+            {"content": "read the file", "status": "completed"},
+            {"content": "fix the bug", "status": "completed"},
+        ]}}),
+    );
+    let finished = screen(&mut app, 100, 40);
+    assert!(!finished.contains("fix the bug"), "{finished}");
+    assert!(
+        !finished.contains("plan"),
+        "the plan section outlived the plan:\n{finished}"
+    );
+    assert!(app.tab().todos.is_empty(), "the plan is kept after it ends");
+}
