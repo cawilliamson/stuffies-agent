@@ -420,9 +420,11 @@ pub struct Entry {
     /// for tool entries: whether the call is still in flight. a command that runs for a
     /// minute looks finished without this.
     pub running: bool,
-    /// for tool entries: when the call started, so a running one can say how long it has
-    /// been going. absent on an entry that never ran.
+    /// when this step started. absent on an entry that was replayed or never ran, so a
+    /// transcript read back from disk carries no invented durations.
     pub started: Option<std::time::Instant>,
+    /// when this step ended. `None` while it is still going, so the clock keeps moving.
+    pub finished: Option<std::time::Instant>,
 }
 
 impl Entry {
@@ -438,14 +440,30 @@ impl Entry {
             expanded: false,
             running: false,
             started: None,
+            finished: None,
         }
     }
 
-    /// how long a call still in flight has been running, or `None` when it is not.
+    /// how long this step took, or has been going for so far. fixed once the step ends, so
+    /// the transcript keeps saying what it cost. `None` when the entry was never timed.
     #[must_use]
     pub fn elapsed(&self) -> Option<std::time::Duration> {
-        self.running
-            .then(|| self.started.map_or_default(|at| at.elapsed()))
+        let started = self.started?;
+        let ended = self.finished.unwrap_or_else(std::time::Instant::now);
+        Some(ended.saturating_duration_since(started))
+    }
+
+    /// whether the entry's clock is still moving.
+    #[must_use]
+    pub const fn is_open(&self) -> bool {
+        self.started.is_some() && self.finished.is_none()
+    }
+
+    /// fixes the clock at `now`. an entry already closed, or never timed, is left alone.
+    pub const fn close(&mut self, now: std::time::Instant) {
+        if self.is_open() {
+            self.finished = Some(now);
+        }
     }
 }
 
@@ -1182,10 +1200,10 @@ impl Tab {
 
     /// advances the animations and the flash to `now`.
     pub fn tick_at(&mut self, now: std::time::Instant) {
-        // a call in flight says how long it has been going, and that figure lives in the
+        // a step in flight says how long it has been going, and that figure lives in the
         // rendered transcript: rebuild it each tick, or the clock stops where the cache was
-        // built and a command that is still working looks wedged after a minute.
-        if self.transcript.iter().any(|entry| entry.running) {
+        // built and a step that is still working looks wedged after a minute.
+        if self.transcript.iter().any(Entry::is_open) {
             self.content_rev = self.content_rev.wrapping_add(1);
         }
         // the bar is transient: drop it once the operator has stopped scrolling. this runs
@@ -1313,13 +1331,14 @@ impl Tab {
                 if live {
                     self.end_stream(now);
                 }
+                self.close_last(now);
             }
             "llm.delta" => {
                 let text = payload.get("text").and_then(Value::as_str).unwrap_or("");
                 if live {
                     self.note_delta(text, now);
                 }
-                self.append_stream_as(Role::Assistant, text);
+                self.append_stream_as(Role::Assistant, text, now, live);
             }
             "llm.reasoning" => {
                 let text = payload.get("text").and_then(Value::as_str).unwrap_or("");
@@ -1328,7 +1347,7 @@ impl Tab {
                 if live {
                     self.note_delta(text, now);
                 }
-                self.append_stream_as(Role::Thinking, text);
+                self.append_stream_as(Role::Thinking, text, now, live);
             }
             "session.cwd" => {
                 if let Some(cwd) = payload.get("cwd").and_then(Value::as_str) {
@@ -1343,7 +1362,7 @@ impl Tab {
                     .and_then(Value::as_i64)
                     .and_then(|c| i32::try_from(c).ok());
                 self.tool_running = false;
-                self.settle_tool();
+                self.settle_tool(now);
                 self.finish_tool_output(output, exit_code);
             }
             "tool.delta" => {
@@ -1351,12 +1370,12 @@ impl Tab {
                 let text = payload.get("text").and_then(Value::as_str).unwrap_or("");
                 if !text.is_empty() {
                     self.tool_running = true;
-                    self.append_stream_as(Role::ToolOutput, text);
+                    self.append_stream_as(Role::ToolOutput, text, now, live);
                 }
             }
             "tool.failed" => {
                 self.tool_running = false;
-                self.settle_tool();
+                self.settle_tool(now);
                 let error = payload
                     .get("error")
                     .and_then(Value::as_str)
@@ -1380,14 +1399,18 @@ impl Tab {
                 let mut entry = Entry::new(Role::Tool, args);
                 entry.tool = Some(tool.to_owned());
                 entry.running = true;
-                entry.started = Some(now);
+                // a replayed call is not running now: timing it would invent a duration.
+                if live {
+                    entry.started = Some(now);
+                }
+                self.close_last(now);
                 self.tool_running = true;
                 self.push_entry(entry);
             }
             "turn.completed" => {
                 self.status.turn_running = false;
                 self.tool_running = false;
-                self.settle_tool();
+                self.settle_tool(now);
                 let reported = payload["usage"]["completion_tokens"].as_u64();
                 if live {
                     self.finish_message(now, reported);
@@ -1416,7 +1439,7 @@ impl Tab {
             "turn.interrupted" => {
                 self.status.turn_running = false;
                 self.tool_running = false;
-                self.settle_tool();
+                self.settle_tool(now);
                 if live {
                     self.finish_message(now, None);
                 }
@@ -1525,10 +1548,25 @@ impl Tab {
         }
     }
 
-    /// no tool is still in flight: its frame stops claiming it is running.
-    fn settle_tool(&mut self) {
+    /// no tool is still in flight: its frame stops claiming it is running, and every step
+    /// that was still going has its clock frozen at `now`.
+    fn settle_tool(&mut self, now: std::time::Instant) {
         for entry in &mut self.transcript {
             entry.running = false;
+            entry.close(now);
+        }
+    }
+
+    /// freezes the clock on the newest step still running, so a finished message keeps its
+    /// figure without waiting for the turn to end.
+    fn close_last(&mut self, now: std::time::Instant) {
+        if let Some(entry) = self
+            .transcript
+            .iter_mut()
+            .rev()
+            .find(|entry| entry.is_open())
+        {
+            entry.close(now);
         }
     }
 
@@ -1573,24 +1611,34 @@ impl Tab {
         self.push(Role::System, format!("turn ended early: {why}"));
     }
 
-    fn append_stream_as(&mut self, role: Role, text: &str) {
+    fn append_stream_as(&mut self, role: Role, text: &str, now: std::time::Instant, live: bool) {
         // a streamed delta belongs to the message being streamed, whatever the delta ends
         // with. splitting on a trailing newline turned every line of a code block into its
         // own entry, and entries are drawn apart from one another.
-        match self.transcript.last_mut() {
-            Some(entry) if entry.role == role => {
+        let continuing = self
+            .transcript
+            .last()
+            .is_some_and(|entry| entry.role == role);
+        if continuing {
+            if let Some(entry) = self.transcript.last_mut() {
                 entry.text.push_str(text);
             }
-            _ => {
-                if !text.is_empty() {
-                    let mut entry = Entry::new(role, text);
-                    if role == Role::Assistant {
-                        entry.model = Some(self.status.model.clone()).filter(|m| !m.is_empty());
-                        entry.effort = Some(self.status.effort.clone()).filter(|e| !e.is_empty());
-                    }
-                    self.transcript.push(entry);
-                }
+        } else if !text.is_empty() {
+            // a new message ends the step before it: a reasoning run is timed on its own
+            // rather than left open until the turn finishes.
+            let timed = matches!(role, Role::Assistant | Role::Thinking);
+            if timed {
+                self.close_last(now);
             }
+            let mut entry = Entry::new(role, text);
+            if timed && live {
+                entry.started = Some(now);
+            }
+            if role == Role::Assistant {
+                entry.model = Some(self.status.model.clone()).filter(|m| !m.is_empty());
+                entry.effort = Some(self.status.effort.clone()).filter(|e| !e.is_empty());
+            }
+            self.transcript.push(entry);
         }
         if self.follow {
             self.scroll = self.max_scroll;
@@ -2612,7 +2660,7 @@ impl App {
                 let tab = self.tab_mut();
                 tab.status.turn_running = false;
                 tab.tool_running = false;
-                tab.settle_tool();
+                tab.settle_tool(std::time::Instant::now());
                 tab.touch();
                 Action::Cancel
             }
@@ -3020,14 +3068,24 @@ fn entry_label(entry: &Entry, model: &str, width: usize) -> String {
         // the model and effort that produced this message, not the session's current pair.
         Role::Assistant => {
             let named = entry.model.as_deref().unwrap_or(model);
-            match entry.effort.as_deref().filter(|effort| !effort.is_empty()) {
+            let label = match entry.effort.as_deref().filter(|effort| !effort.is_empty()) {
                 Some(effort) if !named.is_empty() => format!("{named}:{effort}"),
                 Some(effort) => effort.to_owned(),
                 None if named.is_empty() => "assistant".to_owned(),
                 None => named.to_owned(),
-            }
+            };
+            timed(label, entry.elapsed())
         }
-        other => role_style(other, model).0,
+        other => timed(role_style(other, model).0, entry.elapsed()),
+    }
+}
+
+/// a heading with how long the step took. the figure is fixed once the step ends, so every
+/// box says what it cost after it has gone as well as while it runs.
+fn timed(label: String, elapsed: Option<std::time::Duration>) -> String {
+    match elapsed {
+        Some(elapsed) => format!("{label} ({})", clock(elapsed)),
+        None => label,
     }
 }
 
@@ -3043,27 +3101,32 @@ fn entry_label(entry: &Entry, model: &str, width: usize) -> String {
 /// naming it in the heading as well only says it twice.
 ///
 /// a shell command's exit code is not repeated here: the command's output already carries it,
-/// so the heading would only say it a second time.
+/// so the heading would only say it a second time. everything else names its exit code
+/// beside the clock.
 fn tool_title(
     tool: &str,
     call: &str,
     exit_code: Option<i32>,
-    running: Option<std::time::Duration>,
+    elapsed: Option<std::time::Duration>,
     width: usize,
 ) -> String {
-    // how long a call in flight has been going, so a command that is still working is told
-    // apart from one that wedged. a finished shell carries no suffix: its output ends in the
-    // exit code.
-    let suffix = running.map_or_else(
-        || {
-            if tool == "shell" {
-                String::new()
-            } else {
-                exit_code.map_or_else(String::new, |code| format!(" (exit {code})"))
-            }
-        },
-        |elapsed| format!(" ({})", clock(elapsed)),
-    );
+    // how long the call took: the figure moves while it runs and stays once it ends, so a
+    // step that wedged is told apart from one that worked, and the transcript keeps what
+    // each one cost.
+    let mut parts: Vec<String> = Vec::new();
+    if tool != "shell" {
+        if let Some(code) = exit_code {
+            parts.push(format!("exit {code}"));
+        }
+    }
+    if let Some(elapsed) = elapsed {
+        parts.push(clock(elapsed));
+    }
+    let suffix = if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", parts.join(", "))
+    };
     // `top` spends five columns on the frame: `╭─ `, the space after the label, and `╮`.
     let room = width.saturating_sub(tool.chars().count() + suffix.chars().count() + 6);
     let first = call.lines().next().unwrap_or_default().trim();
@@ -3075,10 +3138,18 @@ fn tool_title(
     }
 }
 
-/// a duration as a running command shows it: minutes and seconds, `01:32`.
+/// a duration as a frame shows it: tenths under ten seconds, whole seconds under a minute,
+/// then minutes and seconds. a step that takes a moment reads as `0.4s` rather than
+/// `00:00`, which says nothing about how long it took.
 fn clock(elapsed: std::time::Duration) -> String {
     let secs = elapsed.as_secs();
-    format!("{:02}:{:02}", secs / 60, secs % 60)
+    if secs < 10 {
+        format!("{:.1}s", elapsed.as_secs_f32())
+    } else if secs < 60 {
+        format!("{secs}s")
+    } else {
+        format!("{:02}:{:02}", secs / 60, secs % 60)
+    }
 }
 
 /// renders one transcript entry as a titled frame.
@@ -3113,7 +3184,7 @@ fn framed_tool(
     output: &str,
     exit_code: Option<i32>,
     expanded: bool,
-    running: Option<std::time::Duration>,
+    elapsed: Option<std::time::Duration>,
     width: usize,
 ) -> Vec<Line<'static>> {
     let (_, edge, ink) = role_style(Role::Tool, "");
@@ -3123,7 +3194,7 @@ fn framed_tool(
     let mut out = Vec::new();
     top(
         &mut out,
-        &tool_title(tool, call, exit_code, running, width),
+        &tool_title(tool, call, exit_code, elapsed, width),
         width,
         edge,
     );
@@ -3271,11 +3342,22 @@ pub fn transcript_lines(tab: &Tab, width: u16) -> Vec<Line<'static>> {
                 thinking.push_str(&tab.transcript[next].text);
                 next += 1;
             }
+            // the run is one box, so its clock runs from the first reasoning delta to the
+            // end of the reply that follows it, or to its own end when nothing follows.
+            let started = tab.transcript[index..next]
+                .iter()
+                .find_map(|entry| entry.started);
+            let finished = tab.transcript[index..next]
+                .iter()
+                .rev()
+                .find_map(|entry| entry.finished);
             if next < tab.transcript.len() && tab.transcript[next].role == Role::Assistant {
                 let message = tab.transcript[next].text.clone();
+                let mut head = tab.transcript[next].clone();
+                head.started = started.or(head.started);
                 gap(&mut out);
                 out.extend(framed_split(
-                    &tab.transcript[next],
+                    &head,
                     &tab.status.model,
                     &thinking,
                     &message,
@@ -3283,12 +3365,11 @@ pub fn transcript_lines(tab: &Tab, width: u16) -> Vec<Line<'static>> {
                 ));
                 index = next + 1;
             } else {
+                let mut frame = Entry::new(Role::Thinking, thinking);
+                frame.started = started;
+                frame.finished = finished;
                 gap(&mut out);
-                out.extend(framed(
-                    &Entry::new(Role::Thinking, thinking),
-                    inner,
-                    &tab.status.model,
-                ));
+                out.extend(framed(&frame, inner, &tab.status.model));
                 index = next;
             }
             continue;

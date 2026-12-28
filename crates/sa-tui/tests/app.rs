@@ -29,6 +29,18 @@ fn typed(app: &mut App, text: &str) {
     }
 }
 
+/// fires a live event at `after` past `t0`, so the clock a frame shows is a span the test
+/// chose rather than however long the machine took between two calls.
+fn at(
+    app: &mut App,
+    t0: std::time::Instant,
+    after: std::time::Duration,
+    kind: &str,
+    payload: &serde_json::Value,
+) {
+    app.tab_mut().on_event_at(kind, payload, t0 + after);
+}
+
 /// the screen as rows, so a layout that collapsed into one line is visible.
 fn rows(app: &mut App, width: u16, height: u16) -> Vec<String> {
     let backend = TestBackend::new(width, height);
@@ -881,12 +893,20 @@ fn a_standalone_reasoning_frame_is_grey() {
 
 #[test]
 fn a_tool_call_and_its_output_share_one_split_frame() {
+    use std::time::{Duration, Instant};
     let mut app = App::new("s", "m");
-    app.tab_mut().on_event(
+    let t0 = Instant::now();
+    at(
+        &mut app,
+        t0,
+        Duration::ZERO,
         "tool.requested",
         &json!({"tool": "shell", "args": {"command": "ls -la"}}),
     );
-    app.tab_mut().on_event(
+    at(
+        &mut app,
+        t0,
+        Duration::from_millis(400),
         "tool.completed",
         &json!({"output": "file.txt", "exit_code": 1}),
     );
@@ -900,10 +920,10 @@ fn a_tool_call_and_its_output_share_one_split_frame() {
         "the call and its output must share a frame:\n{screen}"
     );
     // the command is the body above the output, and the heading carries no exit code: the
-    // output already reports it.
+    // output already reports it. the clock is what the call took.
     assert!(
-        screen.contains("\u{256d}\u{2500} shell \u{2500}"),
-        "the title names the tool and nothing else:\n{screen}"
+        screen.contains("\u{256d}\u{2500} shell (0.4s) \u{2500}"),
+        "the title names the tool and how long it took:\n{screen}"
     );
     assert!(
         !screen.contains("shell (exit"),
@@ -972,18 +992,28 @@ fn a_web_fetch_names_the_url_it_was_pointed_at() {
 
 #[test]
 fn an_edit_heading_names_the_tool_and_not_the_file_again() {
+    use std::time::{Duration, Instant};
     let mut app = App::new("s", "m");
-    app.tab_mut().on_event(
+    let t0 = Instant::now();
+    at(
+        &mut app,
+        t0,
+        Duration::ZERO,
         "tool.requested",
         &json!({"tool": "edit", "args": {"path": "src/app.rs"}}),
     );
-    app.tab_mut()
-        .on_event("tool.completed", &json!({"output": "wrote 2 lines"}));
+    at(
+        &mut app,
+        t0,
+        Duration::from_millis(300),
+        "tool.completed",
+        &json!({"output": "wrote 2 lines"}),
+    );
 
     let screen = screen(&mut app, 100, 20);
     assert!(
-        screen.contains("\u{256d}\u{2500} edit \u{2500}"),
-        "the heading is the tool alone:\n{screen}"
+        screen.contains("\u{256d}\u{2500} edit (0.3s) \u{2500}"),
+        "the heading is the tool and its clock:\n{screen}"
     );
     // the path is the invocation above the rule, and only there.
     assert_eq!(
@@ -1179,17 +1209,27 @@ fn a_tab_without_a_directory_falls_back_to_its_session() {
 fn a_long_tool_output_shows_its_tail_and_opens_on_ctrl_x() {
     // the command's end is what says how it went, so a collapsed output shows that and
     // offers the rest rather than spending the transcript on forty lines of noise.
+    use std::time::{Duration, Instant};
     let mut app = App::new("s", "m");
+    let t0 = Instant::now();
     let output: String = (0..40)
         .map(|n| format!("line {n}"))
         .collect::<Vec<_>>()
         .join("\n");
-    app.tab_mut().on_event(
+    at(
+        &mut app,
+        t0,
+        Duration::ZERO,
         "tool.requested",
         &json!({"tool": "shell", "args": {"command": "seq 40"}}),
     );
-    app.tab_mut()
-        .on_event("tool.completed", &json!({"output": output, "exit_code": 0}));
+    at(
+        &mut app,
+        t0,
+        Duration::from_secs(1),
+        "tool.completed",
+        &json!({"output": output, "exit_code": 0}),
+    );
 
     // the command's end is what says how it went, so a collapsed output shows that and
     // offers the rest rather than spending the transcript on forty lines of noise. both
@@ -2533,13 +2573,38 @@ fn a_transcript_of_wide_glyphs_scrolls_to_its_last_line() {
 
 #[test]
 fn the_plan_is_pinned_under_the_transcript() {
+    use std::time::{Duration, Instant};
     let mut app = App::new("session-abcdef", "m");
-    app.tab_mut()
-        .on_event("turn.started", &json!({"prompt": "go"}));
+    let t0 = Instant::now();
+    at(
+        &mut app,
+        t0,
+        Duration::ZERO,
+        "turn.started",
+        &json!({"prompt": "go"}),
+    );
     let text = "a line of text\n".repeat(120);
-    app.tab_mut().on_event("llm.delta", &json!({"text": text}));
-    app.tab_mut().on_event("llm.completed", &json!({}));
-    app.tab_mut().on_event("turn.completed", &json!({}));
+    at(
+        &mut app,
+        t0,
+        Duration::ZERO,
+        "llm.delta",
+        &json!({"text": text}),
+    );
+    at(
+        &mut app,
+        t0,
+        Duration::from_secs(2),
+        "llm.completed",
+        &json!({}),
+    );
+    at(
+        &mut app,
+        t0,
+        Duration::from_secs(2),
+        "turn.completed",
+        &json!({}),
+    );
     app.tab_mut().on_event(
         "tool.requested",
         &json!({"tool": "todo", "args": {"items": [
@@ -3043,9 +3108,14 @@ fn escape_reverts_the_view_at_once() {
 
 #[test]
 fn a_running_shell_command_says_it_is_still_running() {
+    use std::time::{Duration, Instant};
     let mut app = App::new("session-abcdef", "m");
+    let t0 = Instant::now();
     app.tab_mut().status.turn_running = true;
-    app.tab_mut().on_event(
+    at(
+        &mut app,
+        t0,
+        Duration::ZERO,
         "tool.requested",
         &json!({"tool": "shell", "args": {"command": "sleep 60"}}),
     );
@@ -3056,9 +3126,14 @@ fn a_running_shell_command_says_it_is_still_running() {
     insta::assert_snapshot!(running);
 
     // the mark clears when the command finishes. the exit code is not in the heading: the
-    // command's output carries it.
-    app.tab_mut()
-        .on_event("tool.completed", &json!({"output": "done", "exit_code": 0}));
+    // command's output carries it. the clock stays, saying how long it took.
+    at(
+        &mut app,
+        t0,
+        Duration::from_secs(3),
+        "tool.completed",
+        &json!({"output": "done", "exit_code": 0}),
+    );
     let done = pane(&mut app, 120, 24);
     insta::assert_snapshot!(done);
 }
@@ -3075,7 +3150,7 @@ fn a_running_command_counts_how_long_it_has_run() {
     );
     let first = pane(&mut app, 120, 24);
     assert!(
-        first.contains("shell (00:00)"),
+        first.contains("shell (0.0s)"),
         "a command that just started:\n{first}"
     );
 
@@ -3097,14 +3172,77 @@ fn a_running_command_counts_how_long_it_has_run() {
         later.contains("shell (01:32)"),
         "the clock stopped where the render was cached:\n{later}"
     );
-    // and it goes back to the plain heading once the command ends.
+    // and the clock stays once the command ends, saying what it took.
     app.tab_mut()
         .on_event("tool.completed", &json!({"output": "done", "exit_code": 0}));
     let done = pane(&mut app, 120, 24);
     assert!(
-        !done.contains("shell ("),
-        "the clock outlived the command:\n{done}"
+        done.contains("shell (01:32)"),
+        "the clock must outlive the command:\n{done}"
     );
+}
+
+#[test]
+fn every_box_keeps_how_long_it_took() {
+    use std::time::{Duration, Instant};
+    let mut app = App::new("session-abcdef", "m");
+    let t0 = Instant::now();
+    at(
+        &mut app,
+        t0,
+        Duration::ZERO,
+        "turn.started",
+        &json!({"prompt": "go"}),
+    );
+    // a reasoning run that ends in a tool call rather than a reply keeps its own box.
+    at(
+        &mut app,
+        t0,
+        Duration::ZERO,
+        "llm.reasoning",
+        &json!({"text": "weighing it"}),
+    );
+    at(
+        &mut app,
+        t0,
+        Duration::from_millis(2500),
+        "tool.requested",
+        &json!({"tool": "read", "args": {"path": "notes.txt"}}),
+    );
+    at(
+        &mut app,
+        t0,
+        Duration::from_millis(2900),
+        "tool.completed",
+        &json!({"output": "text"}),
+    );
+    // then the reply that ends the turn.
+    at(
+        &mut app,
+        t0,
+        Duration::from_millis(2900),
+        "llm.delta",
+        &json!({"text": "done"}),
+    );
+    at(
+        &mut app,
+        t0,
+        Duration::from_millis(9400),
+        "llm.completed",
+        &json!({}),
+    );
+    at(
+        &mut app,
+        t0,
+        Duration::from_millis(9400),
+        "turn.completed",
+        &json!({}),
+    );
+
+    let drawn = pane(&mut app, 120, 40);
+    for label in ["thinking (2.5s)", "read notes.txt (0.4s)", "m (6.5s)"] {
+        assert!(drawn.contains(label), "missing {label:?}:\n{drawn}");
+    }
 }
 
 #[test]
@@ -4703,12 +4841,20 @@ fn a_diff_in_a_tool_output_is_coloured_by_what_it_does() {
 /// of `#` and `[text](url)`; laid out, it is the page. the model still gets the markdown.
 #[test]
 fn a_fetched_page_is_laid_out_as_prose() {
+    use std::time::{Duration, Instant};
     let mut app = App::new("s", "m");
-    app.tab_mut().on_event(
+    let t0 = Instant::now();
+    at(
+        &mut app,
+        t0,
+        Duration::ZERO,
         "tool.requested",
         &json!({"tool": "web_fetch", "args": {"url": "https://example.com/a"}}),
     );
-    app.tab_mut().on_event(
+    at(
+        &mut app,
+        t0,
+        Duration::from_millis(1200),
         "tool.completed",
         &json!({"output": "url: https://example.com/a\nstatus: 200\n\n# Notes\n\nThe **prose** that matters.\n\n- one\n- two\n\n## Second\n\nmore text\n\nfooter line", "exit_code": 0}),
     );
