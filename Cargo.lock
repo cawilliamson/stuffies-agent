@@ -4561,25 +4561,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
-name = "sa"
-version = "0.1.0"
-dependencies = [
- "clap",
- "insta",
- "sa-client",
- "sa-core",
- "sa-daemon",
- "sa-proto",
- "sa-transport",
- "sa-tui",
- "serde_json",
- "tempfile",
- "tokio",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
 name = "sa-client"
 version = "0.1.0"
 dependencies = [
@@ -4638,28 +4619,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "sa-daemon"
+name = "sa-paths"
 version = "0.1.0"
 dependencies = [
- "base64 0.22.1",
  "directories",
- "futures-util",
- "insta",
  "nix 0.29.0",
- "rusqlite",
- "sa-client",
- "sa-core",
- "sa-proto",
- "sa-transport",
- "serde_json",
- "sha2 0.10.9",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "tokio-util",
- "tracing",
- "tracing-subscriber",
- "uuid",
 ]
 
 [[package]]
@@ -5225,6 +5189,50 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "stuffies-agent-client"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "insta",
+ "sa-client",
+ "sa-core",
+ "sa-paths",
+ "sa-proto",
+ "sa-transport",
+ "sa-tui",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "stuffies-agent-daemon"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "futures-util",
+ "insta",
+ "nix 0.29.0",
+ "rusqlite",
+ "sa-client",
+ "sa-core",
+ "sa-paths",
+ "sa-proto",
+ "sa-transport",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]

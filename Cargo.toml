@@ -1,13 +1,14 @@
 [workspace]
 resolver = "2"
 members = [
-  "crates/sa",
   "crates/sa-client",
   "crates/sa-core",
-  "crates/sa-daemon",
+  "crates/sa-paths",
   "crates/sa-proto",
   "crates/sa-transport",
   "crates/sa-tui",
+  "crates/stuffies-agent-client",
+  "crates/stuffies-agent-daemon",
 ]
 
 [workspace.package]
@@ -78,7 +79,7 @@ rusqlite = { version = "0.41", default-features = false, features = ["bundled", 
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std"] }
 sa-client = { path = "crates/sa-client", version = "0.1.0" }
 sa-core = { path = "crates/sa-core", version = "0.1.0" }
-sa-daemon = { path = "crates/sa-daemon", version = "0.1.0" }
+sa-paths = { path = "crates/sa-paths", version = "0.1.0" }
 sa-proto = { path = "crates/sa-proto", version = "0.1.0" }
 sa-transport = { path = "crates/sa-transport", version = "0.1.0" }
 sa-tui = { path = "crates/sa-tui", version = "0.1.0" }

@@ -4,10 +4,10 @@ A daemon-first coding agent. A long-lived daemon owns session state; the termina
 one-shot CLI and web surface are disposable clients of it.
 
 Behaviour is specified by the tests: every scenario is a `#[tokio::test]` whose doc comment
-carries the requirement it checks, in `crates/sa-daemon/tests/specs/`. A claim the code does
-not meet is a red build rather than a document nobody re-reads. The public API is documented
-in the source itself (`cargo doc --workspace --no-deps --open`), and the gate refuses a public
-item without a doc comment.
+carries the requirement it checks, in `crates/stuffies-agent-daemon/tests/specs/`. A claim the
+code does not meet is a red build rather than a document nobody re-reads. The public API is
+documented in the source itself (`cargo doc --workspace --no-deps --open`), and the gate
+refuses a public item without a doc comment.
 
 Build with `cargo build`, test with `cargo test`, and run the full gate with `./ci/gate.sh`.
 
@@ -90,20 +90,6 @@ the pty its size and `term.close` stops the shell. Output is pushed as `term.out
 connection that opened it and nowhere else; a connection that goes away takes its terminals
 with it. `ctrl+d` leaves the terminal in the client, which is the one key the client keeps
 for itself.
-
-## running without a daemon
-
-`sa --standalone` is a supported way to use `sa` with no daemon running, not a debugging
-mode. It builds the same backend — the same dispatcher, manager and tools — inside the
-client process, over a socketpair and an in-memory store. Nothing outlives the run: no
-database, no socket, no session.
-
-The state directory is read-only to it. What it needs to write as it goes — checkpoints and
-spilled tool output — goes in a temporary directory of its own, removed with the connection,
-and what it reads from the state directory (the effort cache) it leaves exactly as it found
-it. So a standalone run beside a daemon neither disturbs the daemon nor inherits its rows.
-What it loses is what a daemon is for: durability, resume, detach, and a second client
-seeing the same session.
 
 ## what is deliberately not built
 

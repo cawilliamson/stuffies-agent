@@ -77,7 +77,7 @@ pub async fn connect_remote(
 
 /// a connection to the daemon: one framed stream, a request counter and a timeout.
 ///
-/// the stream is boxed so a unix socket, an encrypted tcp connection and an in-process
+/// the stream is boxed so a unix socket, an encrypted tcp connection and a test's in-process
 /// socketpair are all driven by this one client.
 pub struct Client {
     framed: Framed<Box<dyn Stream>, LinesCodec>,
@@ -111,8 +111,8 @@ impl Client {
         ))
     }
 
-    /// a client over an already-connected stream. used by the standalone backend, which
-    /// stands itself on the other end of a socketpair, and by tests.
+    /// a client over an already-connected stream, for tests that serve both ends of a
+    /// socketpair.
     #[must_use]
     pub fn from_stream<S: Stream + 'static>(stream: S) -> Self {
         Self {

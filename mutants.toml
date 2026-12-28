@@ -6,6 +6,6 @@ timeout_multiplier = 3.0
 
 exclude_globs = [
   # binary entry points: wiring, not logic.
-  "crates/sa/src/main.rs",
-  "crates/sa-daemon/src/main.rs",
+  "crates/stuffies-agent-client/src/main.rs",
+  "crates/stuffies-agent-daemon/src/main.rs",
 ]
