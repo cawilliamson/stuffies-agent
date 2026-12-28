@@ -46,12 +46,23 @@ async fn remote_stream(addr: &str) -> Result<Box<dyn sa_client::Stream>> {
 }
 
 pub async fn connect() -> Result<Client> {
-    let mut client = Client::from_stream(stream().await?);
+    connect_over(stream().await?).await
+}
+
+/// handshakes a stream that is already connected. every connection says hello before it is
+/// used, so a daemon from other code is refused at once rather than mid-turn.
+async fn connect_over(stream: Box<dyn sa_client::Stream>) -> Result<Client> {
+    let mut client = Client::from_stream(stream);
     client
         .handshake("sa")
         .await
         .map_err(|e| format!("handshake failed: {e}"))?;
     Ok(client)
+}
+
+/// the client for the daemon on the other host, when `SA_REMOTE` names one.
+async fn remote_client(addr: &str) -> Result<Client> {
+    connect_over(remote_stream(addr).await?).await
 }
 
 fn cwd() -> Result<String> {
@@ -816,13 +827,23 @@ async fn slash_command(
 // awaited from `main` on the current task and never spawned, so that costs nothing.
 #[allow(clippy::future_not_send)]
 pub async fn attach(session: Option<String>, new: bool, line: bool) -> Result<()> {
-    let mut client = connect().await?;
-
     // a terminal gets the whole window: every session is a tab in it, so there is nothing
-    // to choose here beyond which tab to land on.
+    // to choose here beyond which tab to land on. the window holds both daemons, so the
+    // remote one is connected first when one is configured: a host that does not answer
+    // leaves the window working locally and saying why.
     if !line && std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
-        return sa_tui::run(&mut client, session, new).await;
+        let local = connect().await?;
+        let mut daemons = sa_tui::Daemons::local(local);
+        if let Some(addr) = crate::cli::remote_addr() {
+            daemons = match remote_client(&addr).await {
+                Ok(client) => daemons.with_remote(client),
+                Err(err) => daemons.with_remote_error(err),
+            };
+        }
+        return sa_tui::run(&mut daemons, session, new).await;
     }
+
+    let mut client = connect().await?;
 
     // a pipe gets plain lines for one session, which is also what the tests drive.
     let mut session_id = if new {

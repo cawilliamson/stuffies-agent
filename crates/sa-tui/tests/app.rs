@@ -4,7 +4,9 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, ModifierKeyCode};
 use ratatui::backend::TestBackend;
 use ratatui::Terminal;
-use sa_tui::app::{transcript_lines, Action, App, PickerItem, PickerKind, Role, ServedModel};
+use sa_tui::app::{
+    transcript_lines, Action, App, Daemon, PickerItem, PickerKind, Role, ServedModel,
+};
 use sa_tui::ui::{picker_text_area, tab_hits};
 use serde_json::json;
 
@@ -2193,7 +2195,7 @@ fn the_strip_keeps_a_tab_for_every_live_session() {
     app.switch_tab(1);
 
     // a session deleted elsewhere loses its tab; the rest keep theirs.
-    let survived = app.retain_tabs(&["one", "three"]);
+    let survived = app.retain_tabs(Daemon::Local, &["one", "three"]);
     assert!(!survived, "the active tab was the deleted one");
     let live: Vec<&str> = app.tabs.iter().map(|tab| tab.session.as_str()).collect();
     assert_eq!(live, ["one", "three"]);
@@ -2201,10 +2203,59 @@ fn the_strip_keeps_a_tab_for_every_live_session() {
     // and the tab that stayed active is still the one the operator was on.
     app.switch_tab(1);
     assert!(
-        app.retain_tabs(&["one", "three"]),
+        app.retain_tabs(Daemon::Local, &["one", "three"]),
         "an untouched tab survives"
     );
     assert_eq!(app.tab().session, "three");
+}
+
+#[test]
+fn a_strip_keeps_the_other_daemon_s_tabs() {
+    // a local refresh says nothing about what the other host holds, so its tabs must
+    // survive one: they are that daemon's business.
+    let mut app = App::new("here", "m");
+    app.daemons = vec![Daemon::Local, Daemon::Remote];
+    app.add_tab("elsewhere", "m");
+    app.tab_mut().daemon = Daemon::Remote;
+
+    app.retain_tabs(Daemon::Local, &["here"]);
+    let live: Vec<&str> = app.tabs.iter().map(|tab| tab.session.as_str()).collect();
+    assert_eq!(live, ["here", "elsewhere"]);
+}
+
+#[test]
+fn ctrl_g_swaps_the_tab_to_the_other_daemon() {
+    let mut app = App::new("s", "m");
+    assert_eq!(app.on_key(ctrl('g')), Action::SwapDaemon);
+    assert_eq!(app.tab().daemon, Daemon::Local);
+    assert_eq!(Daemon::Local.other(), Daemon::Remote);
+    assert_eq!(Daemon::Remote.other(), Daemon::Local);
+}
+
+#[test]
+fn the_strip_and_bar_name_the_daemon_a_tab_is_on() {
+    let mut app = App::new("s", "m");
+    app.tab_mut().cwd = "/work/local-thing".to_owned();
+    app.add_tab("t2", "m");
+    app.tab_mut().cwd = "/work/remote-thing".to_owned();
+    app.tab_mut().daemon = Daemon::Remote;
+
+    // one daemon is the whole world: saying so on every tab would only cost cells.
+    let alone = strip(&mut app, 80);
+    assert!(!alone.contains("1L"), "no tag with one daemon:\n{alone}");
+    let lone_bar = pane(&mut app, 160, 24);
+    assert!(!lone_bar.contains(" local "), "{lone_bar}");
+
+    app.daemons = vec![Daemon::Local, Daemon::Remote];
+    let both = strip(&mut app, 80);
+    assert!(both.contains("1L"), "the local tab is tagged:\n{both}");
+    assert!(both.contains("2R"), "the remote tab is tagged:\n{both}");
+    let screen = pane(&mut app, 160, 24);
+    assert!(
+        screen.contains(" remote "),
+        "the bar names the active tab's daemon:\n{screen}"
+    );
+    assert!(screen.contains("ctrl+g daemon"), "{screen}");
 }
 
 #[test]

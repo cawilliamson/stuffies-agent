@@ -67,8 +67,19 @@ public half is logged there to copy out; a client is admitted only when its publ
 in `$XDG_CONFIG_HOME/stuffies-agent/authorized_devices`, which is re-read on every handshake.
 
 The client half is `SA_REMOTE` (the address) and `SA_DAEMON_KEY` (the daemon's public key as
-hex, pinned in the handshake). Setting `SA_REMOTE` replaces the unix socket for that process;
-without `SA_DAEMON_KEY` it refuses to connect rather than trust whatever answers.
+hex, pinned in the handshake); without `SA_DAEMON_KEY` it refuses to connect rather than trust
+whatever answers. A one-shot command (`sa run`, `sa sessions`, …) uses that connection alone.
+
+The terminal window holds both daemons at once. The local one is always attached, and the
+remote one joins it when `SA_REMOTE` is set and the handshake succeeds; a host that does not
+answer leaves the window working locally and says so once. Every session either daemon knows
+about is a tab in the same strip, tagged with the host it is on (`1L` / `1R`, and the status
+bar names it), because that is what decides whose files the turn edits.
+
+`ctrl+g` moves the active tab to the other daemon, keeping its directory: the tab becomes a
+session on that host for the same path — the one already working there, or a new one — and
+its transcript is read from that host's own log. Nothing about the old host's history carries
+over, and the session it left behind stays where it was, still a tab if you go back.
 
 This is the ordinary way to use `sa` across machines, not an escape hatch, because the work
 stays on the daemon's host: the client attaches, shows the transcript and sends the prompt.

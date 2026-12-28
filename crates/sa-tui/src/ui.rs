@@ -138,7 +138,7 @@ fn fit_label(label: &str, max: usize) -> String {
 const TAB_LABEL_MAX: usize = 28;
 
 /// the cells a tab spends before its name: the busy spinner while it runs, then the number
-/// that says which tab it is.
+/// that says which tab it is, and with two daemons attached which of the two it speaks to.
 fn tab_prefix(app: &App, index: usize) -> String {
     let tab = &app.tabs[index];
     let mark = if tab.status.turn_running {
@@ -146,7 +146,14 @@ fn tab_prefix(app: &App, index: usize) -> String {
     } else {
         String::new()
     };
-    format!("{mark}{} ", index + 1)
+    // one daemon is the whole world: naming it on every tab would only take cells off the
+    // name, so the tag appears only when there is a choice.
+    let which = if app.multi_daemon() {
+        tab.daemon.tag()
+    } else {
+        ""
+    };
+    format!("{mark}{}{which} ", index + 1)
 }
 
 /// how many cells a tab's name may occupy once the cap and that tab's own prefix are taken
@@ -754,11 +761,20 @@ pub fn status_bar(app: &App, width: u16) -> Line<'static> {
     let tab = app.tab();
     // each segment is its own styled spans plus the colour the separator before the next
     // one leaves in. most segments are one span; the meter is three.
-    let mut segments: Vec<(Vec<Span<'static>>, Color)> = vec![segment(
+    let mut segments: Vec<(Vec<Span<'static>>, Color)> = Vec::new();
+    // which host this tab's files are on, first because it qualifies everything after it.
+    if app.multi_daemon() {
+        let (ink, track) = match tab.daemon {
+            app::Daemon::Local => (Color::Rgb(0xd8, 0xd8, 0xd8), Color::Rgb(0x3a, 0x3f, 0x48)),
+            app::Daemon::Remote => (Color::Rgb(0xe6, 0xd8, 0xff), Color::Rgb(0x45, 0x36, 0x66)),
+        };
+        segments.push(segment(format!(" {} ", tab.daemon.name()), ink, track));
+    }
+    segments.push(segment(
         format!(" {} ", short_path(&tab.cwd)),
         Color::Rgb(0xd8, 0xd8, 0xd8),
         TRACK,
-    )];
+    ));
     if let Some(branch) = &tab.branch {
         segments.push(segment(
             format!(" \u{e725} {branch} "),
@@ -814,6 +830,10 @@ pub fn status_bar(app: &App, width: u16) -> Line<'static> {
     } else {
         " \u{2191}\u{2193} history \u{00b7} ctrl+t new \u{00b7} ctrl+w close \u{00b7} ctrl+1..9 jump"
     });
+    // swapping hosts is only a key when there is another host to swap to.
+    if app.multi_daemon() {
+        hint.push_str(" \u{00b7} ctrl+g daemon");
+    }
     // the shortcut is only offered while there is a tail to open, so it never claims a key
     // that would do nothing.
     if tab

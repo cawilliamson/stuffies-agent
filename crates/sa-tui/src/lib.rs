@@ -9,7 +9,7 @@ pub mod ui;
 
 use std::io::Write;
 
-use app::{Action, App};
+use app::{Action, App, Daemon};
 use crossterm::event::{Event, EventStream, KeyEventKind};
 use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen};
 use futures_util::StreamExt;
@@ -23,6 +23,78 @@ use serde_json::{json, Value};
 /// token, so an unthrottled loop spends all its time rebuilding the transcript and the UI
 /// stops answering keys.
 const FRAME_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// the daemons this window is attached to: this machine's, and the other host's when one is
+/// configured and reachable.
+///
+/// both run the same program, so the only thing that differs between them is which host's
+/// files a tab is working on, and that is a property of the tab.
+pub struct Daemons {
+    local: Client,
+    remote: Option<Client>,
+    remote_error: Option<String>,
+}
+
+impl Daemons {
+    /// a window attached to the local daemon alone.
+    #[must_use]
+    pub const fn local(client: Client) -> Self {
+        Self {
+            local: client,
+            remote: None,
+            remote_error: None,
+        }
+    }
+
+    /// adds the daemon on the other host.
+    #[must_use]
+    pub fn with_remote(mut self, client: Client) -> Self {
+        self.remote = Some(client);
+        self.remote_error = None;
+        self
+    }
+
+    /// records why there is no remote daemon, so the operator is told once at startup and a
+    /// swap says the reason rather than looking like a key that does nothing.
+    #[must_use]
+    pub fn with_remote_error(mut self, error: impl Into<String>) -> Self {
+        self.remote_error = Some(error.into());
+        self
+    }
+
+    /// the connection to one daemon, or `none` when that daemon is not attached.
+    pub const fn client(&mut self, which: Daemon) -> Option<&mut Client> {
+        match which {
+            Daemon::Local => Some(&mut self.local),
+            Daemon::Remote => self.remote.as_mut(),
+        }
+    }
+
+    /// the daemons this window can talk to.
+    #[must_use]
+    pub fn attached(&self) -> Vec<Daemon> {
+        let mut out = vec![Daemon::Local];
+        if self.remote.is_some() {
+            out.push(Daemon::Remote);
+        }
+        out
+    }
+
+    /// why the remote daemon is absent, when it was meant to be there.
+    #[must_use]
+    pub fn remote_error(&self) -> Option<&str> {
+        self.remote_error.as_deref()
+    }
+}
+
+/// the next notification from the remote daemon. with no remote attached this never
+/// completes, so the loop's select has an arm that simply does not fire.
+async fn next_remote(remote: &mut Option<Client>) -> Result<Value, sa_client::ClientError> {
+    match remote {
+        Some(client) => client.next_notification().await,
+        None => std::future::pending().await,
+    }
+}
 
 /// frame pacing: only rebuild when the view changed, and never faster than the interval.
 struct Frame {
@@ -119,7 +191,7 @@ pub fn draw<B: ratatui::backend::Backend>(
 // the editor holds an `Rc` clipboard, so the app is not `Send` and neither is this future.
 // it is awaited by the one task that owns the terminal, never spawned.
 #[allow(clippy::future_not_send)]
-pub async fn run(client: &mut Client, session: Option<String>, new: bool) -> Result<(), String> {
+pub async fn run(daemons: &mut Daemons, session: Option<String>, new: bool) -> Result<(), String> {
     crossterm::terminal::enable_raw_mode().map_err(|e| e.to_string())?;
     crossterm::execute!(
         std::io::stdout(),
@@ -170,7 +242,7 @@ pub async fn run(client: &mut Client, session: Option<String>, new: bool) -> Res
     let backend = CrosstermBackend::new(std::io::stdout());
     let mut terminal = Terminal::new(backend).map_err(|e| e.to_string())?;
     terminal.clear().map_err(|e| e.to_string())?;
-    run_with(client, session, new, &mut terminal, EventStream::new()).await
+    run_with(daemons, session, new, &mut terminal, EventStream::new()).await
 }
 
 /// the interaction itself, over a terminal and an event source the caller supplies. a test
@@ -178,7 +250,7 @@ pub async fn run(client: &mut Client, session: Option<String>, new: bool) -> Res
 /// the loop without owning a tty.
 #[allow(clippy::future_not_send)]
 async fn run_with<S, B>(
-    client: &mut Client,
+    daemons: &mut Daemons,
     session: Option<String>,
     new: bool,
     terminal: &mut Terminal<B>,
@@ -196,51 +268,93 @@ where
                 .to_string()
         })
         .unwrap_or_default();
-    let catalog = model_catalog(client).await;
-    let fallback_model = catalog
-        .first()
-        .map(|(id, _)| id.clone())
-        .unwrap_or_default();
-    let mut rows = list_sessions(client).await?;
+    // every attached daemon's catalogues and sessions: the strip is the whole history the
+    // operator has, and which host a session lives on is the tab's own property. the local
+    // daemon's first model is the fallback for a session that has not chosen one.
+    let attached = daemons.attached();
+    let mut served: std::collections::HashMap<String, app::ServedModel> =
+        std::collections::HashMap::new();
+    let mut fallback_model = String::new();
+    let mut rows: Vec<(Daemon, Value)> = Vec::new();
+    for which in &attached {
+        let Some(client) = daemons.client(*which) else {
+            continue;
+        };
+        let catalog = model_catalog(client).await;
+        if *which == Daemon::Local {
+            fallback_model = catalog
+                .first()
+                .map(|(id, _)| id.clone())
+                .unwrap_or_default();
+        }
+        for (id, model) in catalog {
+            served.entry(id).or_insert(model);
+        }
+        for row in list_sessions(client).await? {
+            rows.push((*which, row));
+        }
+    }
 
     // landing tab: the one already working here, or a fresh session for this directory.
+    // "here" is this machine's directory, so both the match and the fresh session are local.
     let landing = if new {
         None
     } else {
         session
             .clone()
-            .filter(|id| rows.iter().any(|row| row["id"] == *id))
+            .filter(|id| rows.iter().any(|(_, row)| row["id"] == *id))
             .or_else(|| {
                 rows.iter()
-                    .find(|row| row["state"] == "active" && row["cwd"] == here.as_str())
-                    .and_then(|row| row["id"].as_str())
+                    .find(|(which, row)| {
+                        *which == Daemon::Local
+                            && row["state"] == "active"
+                            && row["cwd"] == here.as_str()
+                    })
+                    .and_then(|(_, row)| row["id"].as_str())
                     .map(str::to_owned)
             })
     };
     let landing = if let Some(id) = landing {
         id
     } else {
+        let Some(client) = daemons.client(Daemon::Local) else {
+            return Err("the local daemon is not attached".to_owned());
+        };
         let id = create_session(client, &here).await?;
-        rows = list_sessions(client).await?;
+        rows.retain(|(which, _)| *which != Daemon::Local);
+        for row in list_sessions(client).await? {
+            rows.push((Daemon::Local, row));
+        }
         id
     };
 
     // the strip is ordered by creation time so tabs never shuffle under the operator.
-    rows.sort_by_key(|row| row["created_at"].as_i64().unwrap_or_default());
-    let Some(first) = rows.first() else {
+    rows.sort_by_key(|(_, row)| row["created_at"].as_i64().unwrap_or_default());
+    let Some((first_daemon, first)) = rows.first() else {
         return Err("the daemon reported no sessions".to_owned());
     };
     let mut app = App::new(
         first["id"].as_str().unwrap_or_default().to_owned(),
         tab_model(first, &fallback_model),
     );
+    app.tabs[0].daemon = *first_daemon;
     app.image_picker = ratatui_image::picker::Picker::from_query_stdio().ok();
-    app.served = catalog.into_iter().collect();
-    for row in &rows {
-        open_tab(client, &mut app, row, &fallback_model).await;
+    app.served = served;
+    app.daemons = attached;
+    for (which, row) in &rows {
+        let Some(client) = daemons.client(*which) else {
+            continue;
+        };
+        open_tab(client, &mut app, row, &fallback_model, *which).await;
     }
     if let Some(index) = app.tabs.iter().position(|tab| tab.session == landing) {
         app.switch_tab(index);
+    }
+    // a remote daemon that was configured and did not answer is said once, here: silently
+    // working locally would leave the operator thinking the swap key was broken.
+    if let Some(error) = daemons.remote_error() {
+        let notice = format!("remote daemon unavailable: {error}");
+        app.tab_mut().push(app::Role::Error, notice);
     }
 
     // what the terminal actually delivers, when SA_KEYLOG names a file.
@@ -258,7 +372,8 @@ where
         enum Incoming {
             Key(crossterm::event::KeyEvent),
             Mouse(crossterm::event::MouseEvent),
-            Frame(Value),
+            /// a notification, and the daemon it came from.
+            Frame(Daemon, Value),
             Tick,
             Resize,
         }
@@ -280,8 +395,13 @@ where
                 Some(Err(err)) => return Err(err.to_string()),
                 None => break,
             },
-            frame = client.next_notification() => Incoming::Frame(
+            frame = daemons.local.next_notification() => Incoming::Frame(
+                Daemon::Local,
                 frame.map_err(|e| format!("connection lost: {e}"))?,
+            ),
+            frame = next_remote(&mut daemons.remote) => Incoming::Frame(
+                Daemon::Remote,
+                frame.map_err(|e| format!("remote connection lost: {e}"))?,
             ),
             _ = ticker.tick() => Incoming::Tick,
         };
@@ -325,8 +445,10 @@ where
                 // a key press must always produce a frame, even inside the throttle window.
                 force_draw = true;
             }
-            Incoming::Frame(frame) => {
-                apply_frame(client, &mut app, &frame, &fallback_model).await?;
+            Incoming::Frame(from, frame) => {
+                if let Some(client) = daemons.client(from) {
+                    apply_frame(client, &mut app, from, &frame, &fallback_model).await?;
+                }
             }
         }
 
@@ -342,70 +464,125 @@ where
             Action::NextTab => app.next_tab(),
             Action::PrevTab => app.prev_tab(),
             Action::SwitchTab(index) => app.switch_tab(index),
+            // every rpc below goes to the daemon the active tab is attached to: that tab's
+            // files, its shell and its turn belong to that host and no other.
+            Action::SwapDaemon => {
+                let target = app.tab().daemon.other();
+                let reason = daemons.remote_error().map(str::to_owned);
+                if let Some(client) = daemons.client(target) {
+                    swap_daemon(client, &mut app, &fallback_model, target).await;
+                } else {
+                    let why = reason.unwrap_or_else(|| {
+                        "no remote daemon: set SA_REMOTE and SA_DAEMON_KEY".to_owned()
+                    });
+                    app.tab_mut().push(app::Role::Error, why);
+                }
+            }
             Action::NewTab => {
-                // a new tab starts where the current one works, not where the process
-                // happens to have been started.
+                // a new tab starts where the current one works, on the current one's daemon:
+                // a tab on the other host is a swap away, not a new-tab away.
+                let which = app.tab().daemon;
                 let cwd = tab_cwd(&app);
-                match create_session(client, &cwd).await {
-                    Ok(id) => {
-                        if let Err(err) = sync_tabs(client, &mut app, &fallback_model, &cwd).await {
-                            app.tab_mut().push(app::Role::Error, err);
-                        } else if let Some(index) =
-                            app.tabs.iter().position(|tab| tab.session == id)
-                        {
-                            app.switch_tab(index);
+                if let Some(client) = daemons.client(which) {
+                    match create_session(client, &cwd).await {
+                        Ok(id) => {
+                            if let Err(err) =
+                                sync_tabs(client, &mut app, &fallback_model, &cwd, which).await
+                            {
+                                app.tab_mut().push(app::Role::Error, err);
+                            } else if let Some(index) =
+                                app.tabs.iter().position(|tab| tab.session == id)
+                            {
+                                app.switch_tab(index);
+                            }
                         }
+                        Err(err) => app.tab_mut().push(app::Role::Error, err),
                     }
-                    Err(err) => app.tab_mut().push(app::Role::Error, err),
                 }
             }
             Action::ResumePicked(id) => {
-                // a closed session comes back before it can be shown.
-                let _ = rpc(client, "session.restore", json!({"session_id": id})).await;
-                if let Some(index) = app.tabs.iter().position(|tab| tab.session == id) {
-                    app.switch_tab(index);
-                } else {
-                    let cwd = tab_cwd(&app);
-                    if let Err(err) = sync_tabs(client, &mut app, &fallback_model, &cwd).await {
+                let which = app.tab().daemon;
+                let cwd = tab_cwd(&app);
+                if let Some(client) = daemons.client(which) {
+                    // a closed session comes back before it can be shown.
+                    let _ = rpc(client, "session.restore", json!({"session_id": id})).await;
+                    if let Some(index) = app.tabs.iter().position(|tab| tab.session == id) {
+                        app.switch_tab(index);
+                    } else if let Err(err) =
+                        sync_tabs(client, &mut app, &fallback_model, &cwd, which).await
+                    {
                         app.tab_mut().push(app::Role::Error, err);
                     } else if let Some(index) = app.tabs.iter().position(|tab| tab.session == id) {
                         app.switch_tab(index);
                     }
                 }
             }
-            Action::EffortPicked(level) => set_effort(client, &mut app, &level).await,
+            Action::EffortPicked(level) => {
+                let which = app.tab().daemon;
+                if let Some(client) = daemons.client(which) {
+                    set_effort(client, &mut app, &level).await;
+                }
+            }
             Action::CloseTab => {
+                // the tab being closed may be the only one on its daemon, so which daemon it
+                // was is read before the tab goes.
+                let which = app.tab().daemon;
                 let cwd = tab_cwd(&app);
-                if let Some(closed) = app.close_tab() {
-                    // a closed tab is retired, not parked: sessions are tabs, not history.
-                    let _ = rpc(client, "session.delete", json!({"session_id": closed})).await;
-                } else {
-                    // the last tab: retire it and let the strip refill, rather than leaving
-                    // the window with nothing to type into.
-                    let previous = app.tab().session.clone();
-                    let _ = rpc(client, "session.delete", json!({"session_id": previous})).await;
-                    if let Err(err) = sync_tabs(client, &mut app, &fallback_model, &cwd).await {
-                        app.tab_mut().push(app::Role::Error, err);
+                if let Some(client) = daemons.client(which) {
+                    if let Some(closed) = app.close_tab() {
+                        // a closed tab is retired, not parked: sessions are tabs, not history.
+                        let _ = rpc(client, "session.delete", json!({"session_id": closed})).await;
+                    } else {
+                        // the last tab: retire it and let the strip refill, rather than
+                        // leaving the window with nothing to type into.
+                        let previous = app.tab().session.clone();
+                        let _ =
+                            rpc(client, "session.delete", json!({"session_id": previous})).await;
+                        if let Err(err) =
+                            sync_tabs(client, &mut app, &fallback_model, &cwd, which).await
+                        {
+                            app.tab_mut().push(app::Role::Error, err);
+                        }
                     }
                 }
             }
             // pi's escape: take the queue back into the editor, then interrupt.
-            Action::Cancel => take_back(client, &mut app, true).await,
-            Action::Dequeue => take_back(client, &mut app, false).await,
+            Action::Cancel => {
+                if let Some(client) = daemons.client(app.tab().daemon) {
+                    take_back(client, &mut app, true).await;
+                }
+            }
+            Action::Dequeue => {
+                if let Some(client) = daemons.client(app.tab().daemon) {
+                    take_back(client, &mut app, false).await;
+                }
+            }
             Action::QueueFocus => app.focus_queue(),
-            Action::QueueEdit(index) => edit_queued(client, &mut app, index).await,
-            Action::QueueDrop(index) => drop_selected(client, &app, index).await,
+            Action::QueueEdit(index) => {
+                if let Some(client) = daemons.client(app.tab().daemon) {
+                    edit_queued(client, &mut app, index).await;
+                }
+            }
+            Action::QueueDrop(index) => {
+                if let Some(client) = daemons.client(app.tab().daemon) {
+                    drop_selected(client, &app, index).await;
+                }
+            }
             Action::FollowUp(prompt) => {
                 let sid = app.tab().session.clone();
                 // the composer was emptied when this was queued, so its pictures go with it.
                 app.tab_mut().attachments.clear();
-                match rpc(
-                    client,
-                    "turn.follow_up",
-                    json!({"session_id": sid, "prompt": prompt}),
-                )
-                .await
-                {
+                let sent = if let Some(client) = daemons.client(app.tab().daemon) {
+                    rpc(
+                        client,
+                        "turn.follow_up",
+                        json!({"session_id": sid, "prompt": prompt}),
+                    )
+                    .await
+                } else {
+                    Err("the tab's daemon is not attached".to_owned())
+                };
+                match sent {
                     Ok(_) => app
                         .tab_mut()
                         .push(app::Role::System, format!("after this turn: {prompt}")),
@@ -420,6 +597,10 @@ where
                     .map_err(|e| e.to_string())?;
             }
             Action::Submit(prompt) => {
+                let which = app.tab().daemon;
+                let Some(client) = daemons.client(which) else {
+                    continue;
+                };
                 if send_prompt(client, &mut app, &prompt).await? {
                     app.touch();
                     frame.force();
@@ -430,19 +611,33 @@ where
                 }
             }
             Action::Command(command) => {
-                if run_command(client, &mut app, &fallback_model, &command).await? {
+                let which = app.tab().daemon;
+                let Some(client) = daemons.client(which) else {
+                    continue;
+                };
+                if run_command(client, &mut app, &fallback_model, &command, which).await? {
                     break;
                 }
             }
             // keystrokes go straight to the daemon's shell: no reply is waited on, because
             // a terminal that waited for a round trip per key would feel like lag.
-            Action::TermInput(bytes) => send_term_input(client, &app, bytes).await,
-            Action::TermClose => close_term(client, &mut app).await,
+            Action::TermInput(bytes) => {
+                if let Some(client) = daemons.client(app.tab().daemon) {
+                    send_term_input(client, &app, bytes).await;
+                }
+            }
+            Action::TermClose => {
+                if let Some(client) = daemons.client(app.tab().daemon) {
+                    close_term(client, &mut app).await;
+                }
+            }
         }
 
         // the pty and the screen must agree on their size, or the shell wraps at a width the
         // client does not draw.
-        sync_term_size(client, &mut app).await;
+        if let Some(client) = daemons.client(app.tab().daemon) {
+            sync_term_size(client, &mut app).await;
+        }
 
         if force_draw {
             frame.force();
@@ -532,9 +727,16 @@ async fn create_session(client: &mut Client, cwd: &str) -> Result<String, String
 }
 
 /// fills one tab from a session row: its directory, model, effort, title and history, then
-/// subscribes it. a tab that already exists is left alone.
+/// subscribes it. a tab that already exists is left alone. `daemon` is the host the row came
+/// from: it decides which connection the history is read over, and where the tab's files are.
 #[allow(clippy::future_not_send)]
-async fn open_tab(client: &mut Client, app: &mut App, row: &Value, fallback_model: &str) {
+async fn open_tab(
+    client: &mut Client,
+    app: &mut App,
+    row: &Value,
+    fallback_model: &str,
+    daemon: Daemon,
+) {
     let Some(id) = row["id"].as_str() else {
         return;
     };
@@ -548,9 +750,11 @@ async fn open_tab(client: &mut Client, app: &mut App, row: &Value, fallback_mode
         return;
     }
     if !app.tabs.iter().any(|tab| tab.session == id) {
-        app.add_tab(id.to_owned(), tab_model(row, fallback_model));
+        let index = app.add_tab(id.to_owned(), tab_model(row, fallback_model));
+        app.tabs[index].daemon = daemon;
     }
     if let Some(tab) = app.tab_for(id) {
+        tab.daemon = daemon;
         tab.apply_session_row(row);
         tab.hydrated = true;
     }
@@ -622,31 +826,87 @@ async fn open_tab(client: &mut Client, app: &mut App, row: &Value, fallback_mode
 /// how many events one replay page asks for.
 const REPLAY_PAGE: usize = 5000;
 
-/// brings the strip in line with the daemon: a session created anywhere becomes a tab, a
-/// deleted one loses its tab, and the window never ends up with no tabs at all.
+/// brings the strip in line with one daemon: a session created anywhere becomes a tab, a
+/// deleted one loses its tab, and the window never ends up with no tabs at all. the other
+/// daemon's tabs are left exactly as they are.
 #[allow(clippy::future_not_send)]
 async fn sync_tabs(
     client: &mut Client,
     app: &mut App,
     fallback_model: &str,
     cwd: &str,
+    daemon: Daemon,
 ) -> Result<(), String> {
     let mut rows = list_sessions(client).await?;
-    if rows.is_empty() {
-        // a window with no tabs has nothing to type into, so make one to fill it.
+    // a daemon with nothing in it gets a session to land on, but only the local one: an
+    // unused remote must not grow a session every time the strip is refreshed.
+    if rows.is_empty() && daemon == Daemon::Local {
         create_session(client, cwd).await?;
         rows = list_sessions(client).await?;
     }
     let live: Vec<&str> = rows.iter().filter_map(|row| row["id"].as_str()).collect();
-    let active = app.tab().session.clone();
-    app.retain_tabs(&live);
+    let active = (app.tab().daemon, app.tab().session.clone());
+    app.retain_tabs(daemon, &live);
     for row in &rows {
-        open_tab(client, app, row, fallback_model).await;
+        open_tab(client, app, row, fallback_model, daemon).await;
     }
-    if let Some(index) = app.tabs.iter().position(|tab| tab.session == active) {
+    if let Some(index) = app
+        .tabs
+        .iter()
+        .position(|tab| tab.daemon == active.0 && tab.session == active.1)
+    {
         app.switch_tab(index);
     }
     Ok(())
+}
+
+/// moves the active tab to the other daemon: the same directory there, on the session that
+/// already works in it or a fresh one. the tab keeps its place in the strip and its history
+/// is read from the other host's own log, because none of the old one belongs to it.
+#[allow(clippy::future_not_send)]
+async fn swap_daemon(client: &mut Client, app: &mut App, fallback_model: &str, target: Daemon) {
+    let cwd = tab_cwd(app);
+    let rows = match list_sessions(client).await {
+        Ok(rows) => rows,
+        Err(err) => {
+            app.tab_mut()
+                .push(app::Role::Error, format!("{}: {err}", target.name()));
+            return;
+        }
+    };
+    let existing = rows
+        .iter()
+        .find(|row| row["state"] == "active" && row["cwd"] == cwd.as_str())
+        .cloned();
+    let row = if let Some(row) = existing {
+        row
+    } else {
+        match create_session(client, &cwd).await {
+            Ok(id) => json!({"id": id, "cwd": cwd, "state": "active"}),
+            Err(err) => {
+                app.tab_mut().push(app::Role::Error, err);
+                return;
+            }
+        }
+    };
+    let Some(id) = row["id"].as_str().map(str::to_owned) else {
+        return;
+    };
+    // that session is already open as a tab: land on it rather than showing it twice.
+    if let Some(index) = app
+        .tabs
+        .iter()
+        .position(|tab| tab.daemon == target && tab.session == id)
+    {
+        app.switch_tab(index);
+        return;
+    }
+    let index = app.active.min(app.tabs.len().saturating_sub(1));
+    let model = tab_model(&row, fallback_model);
+    app.tabs[index] = app::Tab::new(id, model);
+    app.tabs[index].daemon = target;
+    app.touch();
+    open_tab(client, app, &row, fallback_model, target).await;
 }
 
 /// the directory the active tab works in, falling back to the process directory.
@@ -661,8 +921,9 @@ fn tab_cwd(app: &App) -> String {
 }
 
 /// resolves a `/cwd` argument against the tab's own directory, which is what a relative
-/// path means to the operator.
-fn resolve_dir(current: &str, arg: &str) -> Option<String> {
+/// path means to the operator. a directory on the other host is taken as typed: this machine
+/// cannot say whether it exists, and the daemon is the one that answers.
+fn resolve_dir(current: &str, arg: &str, daemon: Daemon) -> Option<String> {
     let expanded = app::expand_home(arg);
     let path = std::path::Path::new(&expanded);
     let joined = if path.is_absolute() {
@@ -670,6 +931,9 @@ fn resolve_dir(current: &str, arg: &str) -> Option<String> {
     } else {
         std::path::Path::new(current).join(path)
     };
+    if daemon == Daemon::Remote {
+        return Some(joined.display().to_string());
+    }
     let resolved = std::fs::canonicalize(joined).ok()?;
     resolved.is_dir().then(|| resolved.display().to_string())
 }
@@ -946,7 +1210,7 @@ mod daemon_tests {
             session_row_created("alpha", "/work/alpha", 200),
             session_row_created("beta", "/work/beta", 100),
         ]);
-        let (mut client, _server) = daemon(vec![
+        let (client, _server) = daemon(vec![
             (
                 "model.list",
                 json!([{"id": "m", "context_limit": 1_000_000}]),
@@ -962,7 +1226,7 @@ mod daemon_tests {
             crossterm::event::KeyModifiers::CONTROL,
         ));
         run_with(
-            &mut client,
+            &mut Daemons::local(client),
             Some("beta".to_owned()),
             false,
             &mut terminal,
@@ -1008,6 +1272,7 @@ mod daemon_tests {
             &mut app,
             &session_row("s1", "/tmp"),
             "fallback",
+            Daemon::Local,
         )
         .await;
 
@@ -1036,8 +1301,8 @@ mod daemon_tests {
 
         let mut app = App::new("s1", "m");
         let row = session_row("s1", "/tmp");
-        open_tab(&mut client, &mut app, &row, "fallback").await;
-        open_tab(&mut client, &mut app, &row, "fallback").await;
+        open_tab(&mut client, &mut app, &row, "fallback", Daemon::Local).await;
+        open_tab(&mut client, &mut app, &row, "fallback", Daemon::Local).await;
 
         drop(client);
         let seen = server.await.expect("server");
@@ -1058,7 +1323,7 @@ mod daemon_tests {
         ]);
 
         let mut app = App::new("s1", "m");
-        sync_tabs(&mut client, &mut app, "m", "/tmp")
+        sync_tabs(&mut client, &mut app, "m", "/tmp", Daemon::Local)
             .await
             .expect("sync");
 
@@ -1080,7 +1345,7 @@ mod daemon_tests {
         app.add_tab("gone", "m");
         app.tab_mut().hydrated = true;
 
-        sync_tabs(&mut client, &mut app, "m", "/tmp")
+        sync_tabs(&mut client, &mut app, "m", "/tmp", Daemon::Local)
             .await
             .expect("sync");
 
@@ -1129,14 +1394,15 @@ mod daemon_tests {
         std::fs::create_dir_all(base.join("inner")).expect("dirs");
         let base = std::fs::canonicalize(&base).expect("canonical");
 
-        let resolved = resolve_dir(&base.display().to_string(), "inner").expect("resolved");
+        let resolved =
+            resolve_dir(&base.display().to_string(), "inner", Daemon::Local).expect("resolved");
         assert_eq!(
             std::path::Path::new(&resolved),
             base.join("inner"),
             "a relative path means relative to where the tab works"
         );
         assert!(
-            resolve_dir(&base.display().to_string(), "nope").is_none(),
+            resolve_dir(&base.display().to_string(), "nope", Daemon::Local).is_none(),
             "a path that does not exist is refused"
         );
     }
@@ -1195,10 +1461,111 @@ mod daemon_tests {
     // the mock daemon is a task beside the client, so the runtime must be able to run both:
     // a single-threaded one never schedules the server while the client is busy writing.
     #[tokio::test(flavor = "multi_thread")]
+    async fn ctrl_g_moves_the_tab_to_the_remote_daemon() {
+        let (local, local_server) = daemon(startup_replies());
+        // the other host has no session at this directory yet, so the swap makes one.
+        let (remote, remote_server) = daemon(vec![
+            (
+                "model.list",
+                json!([{"id": "m", "context_limit": 1_000_000}]),
+            ),
+            ("session.create", json!({"session_id": "r1"})),
+            ("events.replay", json!({"events": []})),
+            ("events.subscribe", json!({"subscription_id": 1})),
+        ]);
+        let mut daemons = Daemons::local(local).with_remote(remote);
+        let backend = ratatui::backend::TestBackend::new(100, 24);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+
+        let swap = Event::Key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('g'),
+            crossterm::event::KeyModifiers::CONTROL,
+        ));
+        let quit = Event::Key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('c'),
+            crossterm::event::KeyModifiers::CONTROL,
+        ));
+        run_with(
+            &mut daemons,
+            Some("s1".to_owned()),
+            false,
+            &mut terminal,
+            keys(vec![swap, quit]),
+        )
+        .await
+        .expect("run");
+
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(ratatui::buffer::Cell::symbol)
+            .collect();
+        assert!(screen.contains("1R"), "the tab is on remote now:\n{screen}");
+        assert!(screen.contains(" remote "), "{screen}");
+
+        drop(daemons);
+        let remote_seen = remote_server.await.expect("remote");
+        assert!(
+            remote_seen.iter().any(|r| r["method"] == "session.create"),
+            "the other host got a session for this directory: {remote_seen:?}"
+        );
+        assert!(
+            remote_seen
+                .iter()
+                .any(|r| r["method"] == "events.subscribe"),
+            "its history is subscribed: {remote_seen:?}"
+        );
+        let local_seen = local_server.await.expect("local");
+        assert!(
+            !local_seen.iter().any(|r| r["method"] == "session.create"),
+            "the local daemon was left alone: {local_seen:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_swap_with_no_remote_says_so() {
+        let (client, _server) = daemon(startup_replies());
+        let backend = ratatui::backend::TestBackend::new(100, 24);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+
+        let swap = Event::Key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('g'),
+            crossterm::event::KeyModifiers::CONTROL,
+        ));
+        let quit = Event::Key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('c'),
+            crossterm::event::KeyModifiers::CONTROL,
+        ));
+        run_with(
+            &mut Daemons::local(client),
+            Some("s1".to_owned()),
+            false,
+            &mut terminal,
+            keys(vec![swap, quit]),
+        )
+        .await
+        .expect("run");
+
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(ratatui::buffer::Cell::symbol)
+            .collect();
+        assert!(
+            screen.contains("no remote daemon"),
+            "the key says why it did nothing:\n{screen}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn slash_term_sends_keystrokes_to_the_daemon_s_shell() {
         let mut replies = startup_replies();
         replies.push(("term.open", json!({"term_id": "term-1"})));
-        let (mut client, server) = daemon(replies);
+        let (client, server) = daemon(replies);
         let backend = ratatui::backend::TestBackend::new(80, 24);
         let mut terminal = Terminal::new(backend).expect("terminal");
 
@@ -1212,7 +1579,7 @@ mod daemon_tests {
         )));
 
         run_with(
-            &mut client,
+            &mut Daemons::local(client),
             Some("s1".to_owned()),
             false,
             &mut terminal,
@@ -1221,7 +1588,6 @@ mod daemon_tests {
         .await
         .expect("run");
 
-        drop(client);
         let seen = server.await.expect("server");
         assert!(
             seen.iter().any(|r| r["method"] == "term.open"),
@@ -1255,7 +1621,7 @@ mod daemon_tests {
 
     #[tokio::test]
     async fn a_typed_prompt_starts_a_turn() {
-        let (mut client, server) = daemon(startup_replies());
+        let (client, server) = daemon(startup_replies());
         let backend = ratatui::backend::TestBackend::new(80, 24);
         let mut terminal = Terminal::new(backend).expect("terminal");
 
@@ -1263,7 +1629,7 @@ mod daemon_tests {
         stream.push(press(crossterm::event::KeyCode::Enter));
 
         run_with(
-            &mut client,
+            &mut Daemons::local(client),
             Some("s1".to_owned()),
             false,
             &mut terminal,
@@ -1272,7 +1638,6 @@ mod daemon_tests {
         .await
         .expect("run");
 
-        drop(client);
         let seen = server.await.expect("server");
         let started = seen
             .iter()
@@ -1297,7 +1662,7 @@ mod daemon_tests {
                 "model": "m", "effort": "medium", "created_at": 1, "updated_at": 2,
             }]),
         );
-        let (mut client, _server) = daemon(replies);
+        let (client, _server) = daemon(replies);
 
         let backend = ratatui::backend::TestBackend::new(140, 24);
         let mut terminal = Terminal::new(backend).expect("terminal");
@@ -1306,7 +1671,7 @@ mod daemon_tests {
             crossterm::event::KeyModifiers::CONTROL,
         ));
         run_with(
-            &mut client,
+            &mut Daemons::local(client),
             Some("s1".to_owned()),
             false,
             &mut terminal,
@@ -1334,7 +1699,7 @@ mod daemon_tests {
 
     #[tokio::test]
     async fn ctrl_c_leaves_the_loop() {
-        let (mut client, _server) = daemon(startup_replies());
+        let (client, _server) = daemon(startup_replies());
         let backend = ratatui::backend::TestBackend::new(80, 24);
         let mut terminal = Terminal::new(backend).expect("terminal");
 
@@ -1343,7 +1708,7 @@ mod daemon_tests {
             crossterm::event::KeyModifiers::CONTROL,
         ));
         run_with(
-            &mut client,
+            &mut Daemons::local(client),
             Some("s1".to_owned()),
             false,
             &mut terminal,
@@ -1396,6 +1761,7 @@ mod daemon_tests {
             &mut app,
             &session_row("s1", "/tmp"),
             "fallback",
+            Daemon::Local,
         )
         .await;
 
@@ -1415,14 +1781,14 @@ mod daemon_tests {
 
     #[tokio::test]
     async fn pwd_answers_locally_and_starts_no_turn() {
-        let (mut client, server) = daemon(startup_replies());
+        let (client, server) = daemon(startup_replies());
         let backend = ratatui::backend::TestBackend::new(80, 24);
         let mut terminal = Terminal::new(backend).expect("terminal");
 
         let mut stream = typed("/pwd");
         stream.push(press(crossterm::event::KeyCode::Enter));
         run_with(
-            &mut client,
+            &mut Daemons::local(client),
             Some("s1".to_owned()),
             false,
             &mut terminal,
@@ -1431,7 +1797,6 @@ mod daemon_tests {
         .await
         .expect("run");
 
-        drop(client);
         let seen = server.await.expect("server");
         assert!(
             !seen.iter().any(|r| r["method"] == "turn.start"),
@@ -1451,14 +1816,14 @@ mod daemon_tests {
 
     #[tokio::test]
     async fn cd_is_an_alias_for_cwd() {
-        let (mut client, server) = daemon(startup_replies());
+        let (client, server) = daemon(startup_replies());
         let backend = ratatui::backend::TestBackend::new(80, 24);
         let mut terminal = Terminal::new(backend).expect("terminal");
 
         let mut stream = typed("/cd /tmp");
         stream.push(press(crossterm::event::KeyCode::Enter));
         run_with(
-            &mut client,
+            &mut Daemons::local(client),
             Some("s1".to_owned()),
             false,
             &mut terminal,
@@ -1467,7 +1832,6 @@ mod daemon_tests {
         .await
         .expect("run");
 
-        drop(client);
         let seen = server.await.expect("server");
         assert!(
             seen.iter()
@@ -1479,7 +1843,7 @@ mod daemon_tests {
     #[tokio::test]
     async fn shift_enter_never_sends_the_message() {
         // the terminal reports the shift key itself, then sends a bare carriage return.
-        let (mut client, server) = daemon(startup_replies());
+        let (client, server) = daemon(startup_replies());
         let backend = ratatui::backend::TestBackend::new(80, 24);
         let mut terminal = Terminal::new(backend).expect("terminal");
 
@@ -1504,7 +1868,7 @@ mod daemon_tests {
         stream.push(press(crossterm::event::KeyCode::Enter));
 
         run_with(
-            &mut client,
+            &mut Daemons::local(client),
             Some("s1".to_owned()),
             false,
             &mut terminal,
@@ -1513,7 +1877,6 @@ mod daemon_tests {
         .await
         .expect("run");
 
-        drop(client);
         let seen = server.await.expect("server");
         let started: Vec<&Value> = seen
             .iter()
@@ -1533,7 +1896,7 @@ mod daemon_tests {
     #[tokio::test]
     async fn a_reported_shift_enter_never_sends_the_message() {
         // a terminal that puts the modifier in the key event: the same outcome.
-        let (mut client, server) = daemon(startup_replies());
+        let (client, server) = daemon(startup_replies());
         let backend = ratatui::backend::TestBackend::new(80, 24);
         let mut terminal = Terminal::new(backend).expect("terminal");
 
@@ -1548,7 +1911,7 @@ mod daemon_tests {
         stream.push(press(crossterm::event::KeyCode::Enter));
 
         run_with(
-            &mut client,
+            &mut Daemons::local(client),
             Some("s1".to_owned()),
             false,
             &mut terminal,
@@ -1557,7 +1920,6 @@ mod daemon_tests {
         .await
         .expect("run");
 
-        drop(client);
         let seen = server.await.expect("server");
         let started: Vec<&Value> = seen
             .iter()
@@ -1573,7 +1935,7 @@ mod daemon_tests {
     #[tokio::test]
     async fn a_command_reaches_the_daemon() {
         // "/pwd" is answered from local state, but it must not reach turn.start.
-        let (mut client, server) = daemon(startup_replies());
+        let (client, server) = daemon(startup_replies());
         let backend = ratatui::backend::TestBackend::new(80, 24);
         let mut terminal = Terminal::new(backend).expect("terminal");
 
@@ -1581,7 +1943,7 @@ mod daemon_tests {
         stream.push(press(crossterm::event::KeyCode::Enter));
 
         run_with(
-            &mut client,
+            &mut Daemons::local(client),
             Some("s1".to_owned()),
             false,
             &mut terminal,
@@ -1590,7 +1952,6 @@ mod daemon_tests {
         .await
         .expect("run");
 
-        drop(client);
         let seen = server.await.expect("server");
         assert!(
             !seen.iter().any(|r| r["method"] == "turn.start"),
@@ -1601,14 +1962,14 @@ mod daemon_tests {
     #[tokio::test]
     async fn a_bare_dot_asks_the_daemon_to_continue() {
         // resuming is a request to carry on, not a prompt of one character.
-        let (mut client, server) = daemon(startup_replies());
+        let (client, server) = daemon(startup_replies());
         let backend = ratatui::backend::TestBackend::new(80, 24);
         let mut terminal = Terminal::new(backend).expect("terminal");
 
         let mut stream = typed(".");
         stream.push(press(crossterm::event::KeyCode::Enter));
         run_with(
-            &mut client,
+            &mut Daemons::local(client),
             Some("s1".to_owned()),
             false,
             &mut terminal,
@@ -1617,7 +1978,6 @@ mod daemon_tests {
         .await
         .expect("run");
 
-        drop(client);
         let seen = server.await.expect("server");
         let started = seen
             .iter()
@@ -1631,14 +1991,14 @@ mod daemon_tests {
 
     #[tokio::test]
     async fn ordinary_text_is_not_a_continue() {
-        let (mut client, server) = daemon(startup_replies());
+        let (client, server) = daemon(startup_replies());
         let backend = ratatui::backend::TestBackend::new(80, 24);
         let mut terminal = Terminal::new(backend).expect("terminal");
 
         let mut stream = typed("hello");
         stream.push(press(crossterm::event::KeyCode::Enter));
         run_with(
-            &mut client,
+            &mut Daemons::local(client),
             Some("s1".to_owned()),
             false,
             &mut terminal,
@@ -1647,7 +2007,6 @@ mod daemon_tests {
         .await
         .expect("run");
 
-        drop(client);
         let seen = server.await.expect("server");
         let started = seen
             .iter()
@@ -1664,6 +2023,7 @@ async fn run_command(
     app: &mut App,
     fallback_model: &str,
     command: &str,
+    daemon: Daemon,
 ) -> Result<bool, String> {
     let (name, arg) = command
         .split_once(' ')
@@ -1677,7 +2037,7 @@ async fn run_command(
             let cwd = app.tab().cwd.clone();
             app.tab_mut().push(app::Role::System, format!("cwd: {cwd}"));
         }
-        "/cwd" | "/cd" => match resolve_dir(&app.tab().cwd, arg) {
+        "/cwd" | "/cd" => match resolve_dir(&app.tab().cwd, arg, daemon) {
             Some(cwd) => {
                 match rpc(
                     client,
@@ -1688,7 +2048,11 @@ async fn run_command(
                 {
                     Ok(result) => {
                         let cwd = result["cwd"].as_str().unwrap_or(&cwd).to_owned();
-                        let branch = app::git_head(&cwd);
+                        // the branch is this machine's git: a directory on the other host has
+                        // none to read here.
+                        let branch = (daemon == Daemon::Local)
+                            .then(|| app::git_head(&cwd))
+                            .flatten();
                         let tab = app.tab_mut();
                         tab.cwd = cwd.clone();
                         tab.branch = branch;
@@ -1852,7 +2216,7 @@ async fn run_command(
             let cwd = tab_cwd(app);
             match create_session(client, &cwd).await {
                 Ok(id) => {
-                    if let Err(err) = sync_tabs(client, app, fallback_model, &cwd).await {
+                    if let Err(err) = sync_tabs(client, app, fallback_model, &cwd, daemon).await {
                         app.tab_mut().push(app::Role::Error, err);
                     } else if let Some(index) = app.tabs.iter().position(|tab| tab.session == id) {
                         app.switch_tab(index);
@@ -1885,7 +2249,8 @@ async fn run_command(
             .push(app::Role::System, "usage: /rewind <checkpoint id>"),
         "/resume" => {
             // every live session is already a tab, so what is worth bringing
-            // back is a session that was closed while working in this directory.
+            // back is a session that was closed while working in this directory. the list is
+            // this daemon's: the closed session has to come back on the host it was on.
             let cwd = app.tab().cwd.clone();
             match rpc(client, "session.list", json!({"include_deleted": true})).await {
                 Ok(list) => {
@@ -2065,11 +2430,12 @@ async fn send_prompt(client: &mut Client, app: &mut App, prompt: &str) -> Result
     Ok(false)
 }
 
-/// applies one notification from the daemon to the view.
+/// applies one notification from the daemon it came from to the view.
 #[allow(clippy::future_not_send)]
 async fn apply_frame(
     client: &mut Client,
     app: &mut App,
+    from: Daemon,
     frame: &Value,
     fallback_model: &str,
 ) -> Result<(), String> {
@@ -2086,10 +2452,11 @@ async fn apply_frame(
             }
         }
         "sessions.changed" => {
-            // a session was created or deleted somewhere: every window shows
-            // every session, so bring the strip back in line.
+            // a session was created or deleted somewhere: every window shows every session on
+            // that daemon, so bring its tabs back in line. the other daemon's tabs are its
+            // own business, and this frame says nothing about them.
             let cwd = tab_cwd(app);
-            if let Err(err) = sync_tabs(client, app, fallback_model, &cwd).await {
+            if let Err(err) = sync_tabs(client, app, fallback_model, &cwd, from).await {
                 app.tab_mut().push(app::Role::Error, err);
             }
         }

@@ -378,6 +378,46 @@ pub fn present_participle(tool: &str) -> String {
     verb.to_owned()
 }
 
+/// which daemon a tab is attached to. both run this same program on different hosts, so
+/// this is what decides where the tab's files are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Daemon {
+    /// the daemon on this machine, reached over its unix socket.
+    #[default]
+    Local,
+    /// the daemon on the other host, reached over tcp.
+    Remote,
+}
+
+impl Daemon {
+    /// the name the interface shows for it.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Remote => "remote",
+        }
+    }
+
+    /// one cell for the tab strip, where there is no room for the name.
+    #[must_use]
+    pub const fn tag(self) -> &'static str {
+        match self {
+            Self::Local => "L",
+            Self::Remote => "R",
+        }
+    }
+
+    /// the other one: where a swap moves the tab.
+    #[must_use]
+    pub const fn other(self) -> Self {
+        match self {
+            Self::Local => Self::Remote,
+            Self::Remote => Self::Local,
+        }
+    }
+}
+
 /// who a transcript entry came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
@@ -566,6 +606,8 @@ impl QueuedKind {
 pub struct Tab {
     /// the session this tab is attached to.
     pub session: String,
+    /// which daemon that session lives on, and so which host this tab's files are on.
+    pub daemon: Daemon,
     /// the directory this tab works in. tools and context follow it.
     pub cwd: String,
     /// whether history has been replayed and the event stream subscribed. a tab that is not
@@ -637,6 +679,7 @@ impl Tab {
     pub fn new(session: impl Into<String>, model: impl Into<String>) -> Self {
         Self {
             session: session.into(),
+            daemon: Daemon::Local,
             cwd: String::new(),
             hydrated: false,
             branch: None,
@@ -817,6 +860,11 @@ impl Tab {
     /// completes the path token at the cursor. returns true when the text changed, so
     /// tab keeps its other meanings when there is nothing to complete.
     fn complete_path(&mut self) -> bool {
+        // a path on the other host is not a path here: completing it against this machine's
+        // filesystem would offer files the tab cannot reach.
+        if self.daemon != Daemon::Local {
+            return false;
+        }
         let text = self.input_text();
         let cursor = self.cursor_offset();
         let byte = text
@@ -843,6 +891,9 @@ impl Tab {
 
     /// completes the directory named in `/cwd`. returns true when the text changed.
     fn complete_cwd(&mut self) -> bool {
+        if self.daemon != Daemon::Local {
+            return false;
+        }
         let text = self.input_text();
         let Some(arg) = cwd_arg(&text) else {
             return false;
@@ -1277,7 +1328,11 @@ impl Tab {
         let cwd = row["cwd"].as_str().unwrap_or_default();
         if cwd != self.cwd {
             self.cwd = cwd.to_owned();
-            self.branch = git_head(&self.cwd);
+            // the branch is read from this machine's git: a directory on the other host is
+            // not a directory here, and a branch guessed from it would be a lie.
+            self.branch = (self.daemon == Daemon::Local)
+                .then(|| git_head(&self.cwd))
+                .flatten();
         }
         self.status.effort = row["effort"].as_str().unwrap_or_default().to_owned();
         if let Some(model) = row["model"].as_str().filter(|model| !model.is_empty()) {
@@ -1910,6 +1965,8 @@ pub enum Action {
     CloseTab,
     /// jump straight to a tab by index.
     SwitchTab(usize),
+    /// move the active tab to the other daemon, keeping its directory.
+    SwapDaemon,
     /// the operator chose a session to resume.
     ResumePicked(String),
     /// the operator chose a reasoning effort level.
@@ -1964,6 +2021,9 @@ pub struct App {
     pub term: Option<crate::term::TermView>,
     /// the size the last frame was drawn at, so the terminal opens at the right one.
     pub viewport: (u16, u16),
+    /// the daemons this window can talk to. one entry means the interface has nothing to
+    /// swap between and says nothing about daemons at all.
+    pub daemons: Vec<Daemon>,
 }
 
 impl App {
@@ -1989,7 +2049,15 @@ impl App {
             scrollbar_hovered: false,
             term: None,
             viewport: (80, 24),
+            daemons: vec![Daemon::Local],
         }
+    }
+
+    /// whether there is more than one daemon to swap between, so the interface has to say
+    /// which one a tab is on.
+    #[must_use]
+    pub const fn multi_daemon(&self) -> bool {
+        self.daemons.len() > 1
     }
 
     /// scrolls the transcript to where the pointer is on the scrollbar.
@@ -2111,11 +2179,13 @@ impl App {
 
     /// applies a generated session title to the tab that owns it. the id is always kept,
     /// so a tab stays identifiable after it is renamed.
-    /// drops every tab whose session is no longer in `keep`, leaving the same tab active
-    /// where it survives. returns whether the active tab survived.
-    pub fn retain_tabs(&mut self, keep: &[&str]) -> bool {
+    /// drops every tab on `daemon` whose session is no longer in `keep`, leaving the same tab
+    /// active where it survives. tabs on the other daemon are none of this call's business.
+    /// returns whether the active tab survived.
+    pub fn retain_tabs(&mut self, daemon: Daemon, keep: &[&str]) -> bool {
         let active = self.tab().session.clone();
-        self.tabs.retain(|tab| keep.contains(&tab.session.as_str()));
+        self.tabs
+            .retain(|tab| tab.daemon != daemon || keep.contains(&tab.session.as_str()));
         let survived = self.tabs.iter().any(|tab| tab.session == active);
         self.active = self
             .tabs
@@ -2562,6 +2632,10 @@ impl App {
                 KeyCode::Char('c' | 'd') => Action::Quit,
                 // plain ctrl+n / ctrl+w, with the shifted forms accepted as aliases.
                 KeyCode::Char('n' | 'N' | 't' | 'T') => Action::NewTab,
+                // swaps the tab between the local and the remote daemon. ctrl+h would be the
+                // memory-friendly key, but 0x08 is what a terminal sends for backspace, so on
+                // anything without the kitty keyboard protocol it eats the key next to enter.
+                KeyCode::Char('g' | 'G') => Action::SwapDaemon,
                 KeyCode::Char('-' | 'z') => {
                     self.tab_mut().undo();
                     Action::None
