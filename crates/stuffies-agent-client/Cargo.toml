@@ -11,7 +11,7 @@ repository.workspace = true
 rust-version.workspace = true
 
 [[bin]]
-name = "stuffies-agent-client"
+name = "sa"
 path = "src/main.rs"
 
 [dependencies]

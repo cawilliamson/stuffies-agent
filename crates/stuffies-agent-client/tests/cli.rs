@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-const CLIENT: &str = env!("CARGO_BIN_EXE_stuffies-agent-client");
+const CLIENT: &str = env!("CARGO_BIN_EXE_sa");
 
 /// the daemon is its own binary now, and cargo names it beside the client.
 fn daemon_bin() -> PathBuf {
