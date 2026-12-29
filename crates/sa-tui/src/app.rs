@@ -25,14 +25,34 @@ const FLASH_PHASE: std::time::Duration = std::time::Duration::from_millis(400);
 #[must_use]
 pub fn context_summary(cwd: &str, groups: &[Value]) -> String {
     let home = std::env::var("HOME").unwrap_or_default();
+    let app_dir = std::env::var_os("SA_DIR").map_or_else(
+        || {
+            directories::BaseDirs::new().map_or_else(std::path::PathBuf::new, |dirs| {
+                dirs.data_dir().join("stuffies-agent")
+            })
+        },
+        std::path::PathBuf::from,
+    );
     let short = |path: &str| -> String {
+        if let Ok(rest) = std::path::Path::new(path).strip_prefix(&app_dir) {
+            let rest = rest.display().to_string();
+            if !rest.is_empty() {
+                return rest;
+            }
+        }
         match path.strip_prefix(&home) {
             Some(rest) if !home.is_empty() => format!("~{rest}"),
             _ => path.to_owned(),
         }
     };
+    let project = project_label(cwd);
+    let label = if project.is_empty() {
+        short(cwd)
+    } else {
+        project
+    };
     if groups.is_empty() {
-        return format!("context: nothing loaded for {}", short(cwd));
+        return format!("context: nothing loaded for {label}");
     }
 
     let mut root: Option<ContextNode> = None;
@@ -300,7 +320,6 @@ workspace
   /checkpoints — list this project's checkpoints, newest first
   /project [group/name] — switch project; bare opens the project picker
   /projects — list the projects on this daemon
-  /pwd — print the working directory
   /rewind <id> — restore the project to a checkpoint
 
 servers
@@ -1765,21 +1784,42 @@ fn blend(pixel: [u8; 4]) -> Color {
     )
 }
 
+/// the short name a path is shown by: `<group>/<repo>` for a project path.
+#[must_use]
+pub fn project_label(path: &str) -> String {
+    let path = std::path::Path::new(path);
+    let parts: Vec<String> = path
+        .components()
+        .filter_map(|part| part.as_os_str().to_str().map(str::to_owned))
+        .collect();
+    if let Some(at) = parts.iter().position(|part| part == "projects") {
+        if let (Some(group), Some(name)) = (parts.get(at + 1), parts.get(at + 2)) {
+            return format!("{group}/{name}");
+        }
+    }
+    parts
+        .last()
+        .filter(|name| !name.is_empty())
+        .cloned()
+        .unwrap_or_default()
+}
+
 /// what a tab is called.
 ///
-/// the last component of its working directory, because that is what tells two pieces of
-/// work apart. tabs sharing a directory are numbered while there is more than one of them,
+/// `<group>/<repo>` for the project it works in, because that is what tells two pieces of
+/// work apart. tabs sharing a project are numbered while there is more than one of them,
 /// and the numbers go when they are alone again.
 #[must_use]
 pub fn tab_names(tabs: &[Tab]) -> Vec<String> {
     let names: Vec<String> = tabs
         .iter()
         .map(|tab| {
-            std::path::Path::new(&tab.cwd)
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .filter(|name| !name.is_empty())
-                .unwrap_or_else(|| tab.session.chars().take(8).collect())
+            let label = project_label(&tab.cwd);
+            if label.is_empty() {
+                tab.session.chars().take(8).collect()
+            } else {
+                label
+            }
         })
         .collect();
     let mut totals: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();

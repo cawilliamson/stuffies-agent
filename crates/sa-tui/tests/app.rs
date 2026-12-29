@@ -350,11 +350,11 @@ fn the_transcript_shows_no_raw_role_gutters() {
 #[test]
 fn the_status_bar_shows_the_working_directory_rate_and_tokens() {
     let mut app = App::new("session-abcdef", "deepseek");
-    app.tab_mut().cwd = "/work/project".to_owned();
+    app.tab_mut().cwd = "/home/x/.local/share/stuffies-agent/projects/work/project".to_owned();
     app.tab_mut().status.context_tokens = 32_000;
     app.tab_mut().status.context_limit = 128_000;
     let screen = screen(&mut app, 160, 24);
-    assert!(screen.contains("/work/project"), "{screen}");
+    assert!(screen.contains("work/project"), "{screen}");
     assert!(screen.contains("0.0 t/s"), "{screen}");
     // the token counts gave way to a context meter.
     assert!(screen.contains("25%"), "{screen}");
@@ -2096,7 +2096,7 @@ fn undo_with_nothing_recorded_is_harmless() {
 #[test]
 fn the_status_bar_shows_the_working_directory_not_the_session_id() {
     let mut app = App::new("session-abcdef", "m");
-    app.tab_mut().cwd = "/work/project".to_owned();
+    app.tab_mut().cwd = "/home/x/.local/share/stuffies-agent/projects/work/project".to_owned();
 
     let backend = TestBackend::new(160, 24);
     let mut terminal = Terminal::new(backend).expect("terminal");
@@ -2110,7 +2110,7 @@ fn the_status_bar_shows_the_working_directory_not_the_session_id() {
         .skip(23 * width)
         .map(ratatui::buffer::Cell::symbol)
         .collect();
-    assert!(status.contains("/work/project"), "status row:\n{status}");
+    assert!(status.contains("work/project"), "status row:\n{status}");
     assert!(
         !status.contains("session-"),
         "the session id belongs to the tab strip, not the status row:\n{status}"

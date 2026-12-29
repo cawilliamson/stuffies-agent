@@ -523,7 +523,7 @@ fn run_cli_exits_nonzero_when_the_turn_fails() {
 }
 
 #[test]
-fn opening_sa_where_a_session_runs_returns_to_that_session() {
+fn opening_sa_ignores_the_launch_directory_and_reuses_the_project_session() {
     let daemon = Daemon::start();
     let first_project = daemon.app_dir().join("projects/work/one");
     let second_project = daemon.app_dir().join("projects/work/two");
@@ -552,13 +552,16 @@ fn opening_sa_where_a_session_runs_returns_to_that_session() {
     let second = run(&first_project);
     assert!(
         second.contains(&id),
-        "the directory already had session {id}, got: {second}"
+        "the project already had session {id}, got: {second}"
     );
 
-    // and a different project gets its own session rather than that one.
-    let third = run(&second_project);
-    assert!(
-        !third.contains(&id),
-        "a new project must not reuse {id}: {third}"
-    );
+    // launching from another project or elsewhere no longer picks a session by directory.
+    let elsewhere = tempfile::tempdir().expect("other dir");
+    for dir in [&second_project, &elsewhere.path().to_path_buf()] {
+        let third = run(dir);
+        assert!(
+            third.contains(&id),
+            "the launch directory is irrelevant, got: {third}"
+        );
+    }
 }

@@ -65,12 +65,6 @@ async fn remote_client(addr: &str) -> Result<Client> {
     connect_over(remote_stream(addr).await?).await
 }
 
-fn cwd() -> Result<String> {
-    std::env::current_dir()
-        .map(|p| p.display().to_string())
-        .map_err(|e| format!("cannot read cwd: {e}"))
-}
-
 // ---- rendering ----------------------------------------------------------
 
 /// renders a session transcript for a terminal.
@@ -275,25 +269,14 @@ fn truncate_chars(text: &str, limit: usize) -> String {
 
 // ---- session helpers ----------------------------------------------------
 
-/// the project a session opened from this directory should use: the one containing the
-/// current directory, else the first on the daemon, else a default project is added.
+/// the project a session should use: the first on the daemon, else a default project is
+/// added. the directory sa was launched from is irrelevant.
 async fn project_cwd(client: &mut Client) -> Result<String> {
-    let here = std::env::current_dir().map_err(|e| format!("cannot read cwd: {e}"))?;
-    let here = std::fs::canonicalize(&here).unwrap_or(here);
     let listed = client
         .call("project.list", json!({}))
         .await
         .map_err(|e| format!("project.list failed: {e}"))?;
     let projects = listed["projects"].as_array().cloned().unwrap_or_default();
-    if let Some(project) = projects.iter().find(|project| {
-        project["path"]
-            .as_str()
-            .is_some_and(|path| here.starts_with(path))
-    }) {
-        if let Some(path) = project["path"].as_str() {
-            return Ok(path.to_owned());
-        }
-    }
     if let Some(path) = projects
         .first()
         .and_then(|project| project["path"].as_str())
@@ -309,7 +292,7 @@ async fn project_cwd(client: &mut Client) -> Result<String> {
         .map_err(|e| format!("project.add failed: {e}"))?;
     Ok(added["path"]
         .as_str()
-        .map_or_else(|| cwd().unwrap_or_default(), str::to_owned))
+        .map_or_else(String::new, str::to_owned))
 }
 
 async fn create_session(client: &mut Client) -> Result<String> {

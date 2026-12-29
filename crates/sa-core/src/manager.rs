@@ -1294,7 +1294,8 @@ impl Manager {
             turn_id: turn_id.clone(),
             prompt,
             model: model.clone(),
-            workspace: workspace.display().to_string(),
+            workspace: crate::project::containing(&self.config.projects_dir, &workspace)
+                .map_or_else(|| workspace.display().to_string(), |project| project.key()),
             history,
             compaction_summary,
             // the daemon's own cwd belongs to no session, so only the project's context

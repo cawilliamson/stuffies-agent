@@ -731,29 +731,6 @@ fn rate_segment(tab: &app::Tab, flash: bool, bg: Color) -> Vec<Span<'static>> {
     )]
 }
 
-/// a path as the status bar shows it: home-relative, and cut from the left so the leaf
-/// stays readable on a narrow terminal.
-#[must_use]
-pub fn short_path(path: &str) -> String {
-    const MAX: usize = 40;
-    let mut shown = path.to_owned();
-    if let Some(dirs) = directories::BaseDirs::new() {
-        let home = dirs.home_dir().to_string_lossy().into_owned();
-        if let Some(rest) = shown.strip_prefix(&home) {
-            // only a whole component: /home/chrisaw2 is not inside /home/chrisaw.
-            if rest.is_empty() || rest.starts_with('/') {
-                shown = format!("~{rest}");
-            }
-        }
-    }
-    let count = shown.chars().count();
-    if count > MAX {
-        let tail: String = shown.chars().skip(count - (MAX - 1)).collect();
-        shown = format!("\u{2026}{tail}");
-    }
-    shown
-}
-
 /// the powerline status bar.
 #[must_use]
 pub fn status_bar(app: &App, width: u16) -> Line<'static> {
@@ -771,7 +748,7 @@ pub fn status_bar(app: &App, width: u16) -> Line<'static> {
         segments.push(segment(format!(" {} ", tab.daemon.name()), ink, track));
     }
     segments.push(segment(
-        format!(" {} ", short_path(&tab.cwd)),
+        format!(" {} ", app::project_label(&tab.cwd)),
         Color::Rgb(0xd8, 0xd8, 0xd8),
         TRACK,
     ));

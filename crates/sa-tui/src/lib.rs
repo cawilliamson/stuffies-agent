@@ -273,7 +273,6 @@ async fn startup(
     daemons: &mut Daemons,
     session: Option<String>,
     new: bool,
-    here: &str,
 ) -> Result<Startup, String> {
     let attached = daemons.attached();
     let mut served: std::collections::HashMap<String, app::ServedModel> =
@@ -307,7 +306,7 @@ async fn startup(
         }
     }
 
-    let landing = landing_session(daemons, &rows, session, new, here, &mut project_map).await?;
+    let landing = landing_session(daemons, &rows, session, new, &mut project_map).await?;
     Ok(Startup {
         attached,
         served,
@@ -326,7 +325,6 @@ async fn landing_session(
     rows: &[(Daemon, Value)],
     session: Option<String>,
     new: bool,
-    here: &str,
     project_map: &mut std::collections::HashMap<Daemon, Vec<app::ProjectItem>>,
 ) -> Result<String, String> {
     if !new {
@@ -334,9 +332,7 @@ async fn landing_session(
             .filter(|id| rows.iter().any(|(_, row)| row["id"] == *id))
             .or_else(|| {
                 rows.iter()
-                    .find(|(which, row)| {
-                        *which == Daemon::Local && row["state"] == "active" && row["cwd"] == here
-                    })
+                    .find(|(which, row)| *which == Daemon::Local && row["state"] == "active")
                     .and_then(|(_, row)| row["id"].as_str().map(str::to_owned))
             });
         if let Some(id) = chosen {
@@ -346,18 +342,10 @@ async fn landing_session(
     let Some(client) = daemons.client(Daemon::Local) else {
         return Err("the local daemon is not attached".to_owned());
     };
-    // a fresh window lands in the project the operator is standing in, else the first one on
-    // the host. a host with no projects gets a default one so the interface has somewhere
-    // to open; /project adds the rest.
+    // the launch directory is irrelevant: a fresh window opens the first project on the
+    // host, or a default one when there are none yet; /project adds the rest.
     let (projects, _groups) = list_projects(client).await?;
-    let here = std::fs::canonicalize(here)
-        .map_or_else(|_| here.to_owned(), |path| path.display().to_string());
-    let chosen = projects
-        .iter()
-        .find(|project| std::path::Path::new(&here).starts_with(&project.path))
-        .or_else(|| projects.first())
-        .map(|project| project.path.clone());
-    let cwd = if let Some(path) = chosen {
+    let cwd = if let Some(path) = projects.first().map(|project| project.path.clone()) {
         path
     } else {
         let added = rpc(
@@ -366,7 +354,7 @@ async fn landing_session(
             json!({"group": "personal", "name": "default"}),
         )
         .await?;
-        added["path"].as_str().unwrap_or(&here).to_owned()
+        added["path"].as_str().unwrap_or_default().to_owned()
     };
     let id = create_session(client, &cwd).await?;
     if let Ok((projects, _groups)) = list_projects(client).await {
@@ -390,14 +378,6 @@ where
     B: ratatui::backend::Backend,
     S: futures_util::Stream<Item = std::io::Result<Event>> + Unpin,
 {
-    let here = std::env::current_dir()
-        .map(|path| {
-            std::fs::canonicalize(&path)
-                .unwrap_or(path)
-                .display()
-                .to_string()
-        })
-        .unwrap_or_default();
     let Startup {
         attached,
         served,
@@ -406,7 +386,7 @@ where
         mut rows,
         landing,
         group_map,
-    } = startup(daemons, session, new, &here).await?;
+    } = startup(daemons, session, new).await?;
 
     // the strip is ordered by creation time so tabs never shuffle under the operator.
     rows.sort_by_key(|(_, row)| row["created_at"].as_i64().unwrap_or_default());
@@ -613,7 +593,7 @@ async fn apply_project_action(
                     .and_then(|projects| projects.iter().find(|project| project.key() == key))
                     .map(|project| project.path.clone());
                 if let (Some(client), Some(path)) = (daemons.client(which), path) {
-                    set_project(client, app, which, &key, &path).await;
+                    enter_project(client, app, fallback_model, which, &key, &path).await;
                 }
             }
         }
@@ -744,7 +724,7 @@ async fn apply_project_action(
                     if app.pending_swap.take().is_some() {
                         swap_to_project(client, app, fallback_model, which, &path).await;
                     } else {
-                        set_project(client, app, which, &key, &path).await;
+                        enter_project(client, app, fallback_model, which, &key, &path).await;
                     }
                 }
                 Err(err) => {
@@ -1091,6 +1071,37 @@ async fn set_project(client: &mut Client, app: &mut App, daemon: Daemon, key: &s
     }
 }
 
+/// enters a project from the picker: an empty tab is repointed, a tab that already has a
+/// conversation gets a new tab for the chosen project so its work is not lost.
+#[allow(clippy::future_not_send)]
+async fn enter_project(
+    client: &mut Client,
+    app: &mut App,
+    fallback_model: &str,
+    daemon: Daemon,
+    key: &str,
+    path: &str,
+) {
+    if !app.tab().has_content() {
+        set_project(client, app, daemon, key, path).await;
+        return;
+    }
+    match create_session(client, path).await {
+        Ok(id) => {
+            if let Err(err) = sync_tabs(client, app, fallback_model, path, daemon).await {
+                app.tab_mut().push(app::Role::Error, err);
+                return;
+            }
+            if let Some(index) = app.tabs.iter().position(|tab| tab.session == id) {
+                app.switch_tab(index);
+                app.tab_mut()
+                    .push(app::Role::System, format!("project: {key}"));
+            }
+        }
+        Err(err) => app.tab_mut().push(app::Role::Error, err),
+    }
+}
+
 /// the session rows the daemon knows about.
 async fn list_sessions(client: &mut Client) -> Result<Vec<Value>, String> {
     let list = rpc(client, "session.list", json!({})).await?;
@@ -1341,15 +1352,9 @@ async fn swap_to_project(
     open_tab(client, app, &row, fallback_model, target).await;
 }
 
-/// the directory the active tab works in, falling back to the process directory.
+/// the directory the active tab works in.
 fn tab_cwd(app: &App) -> String {
-    if app.tab().cwd.is_empty() {
-        std::env::current_dir()
-            .map(|p| p.display().to_string())
-            .unwrap_or_default()
-    } else {
-        app.tab().cwd.clone()
-    }
+    app.tab().cwd.clone()
 }
 
 /// how many closed sessions `/resume` offers for a directory.
@@ -1802,13 +1807,9 @@ mod daemon_tests {
     }
 
     #[test]
-    fn the_tab_directory_falls_back_to_the_process_directory() {
+    fn the_tab_directory_never_uses_where_sa_was_launched_from() {
         let mut app = App::new("s1", "m");
-        assert_eq!(
-            tab_cwd(&app),
-            std::env::current_dir().expect("cwd").display().to_string(),
-            "an unset tab directory uses where the process was started"
-        );
+        assert_eq!(tab_cwd(&app), "", "an unset tab directory is empty");
 
         app.tab_mut().cwd = "/work/project".to_owned();
         assert_eq!(tab_cwd(&app), "/work/project");
@@ -2224,7 +2225,6 @@ mod daemon_tests {
             "/new",
             "/project",
             "/projects",
-            "/pwd",
             "/resume",
         ] {
             assert!(
@@ -2286,31 +2286,6 @@ mod daemon_tests {
         assert_eq!(replays, 2, "the second page must be fetched");
     }
 
-    #[tokio::test]
-    async fn pwd_answers_locally_and_starts_no_turn() {
-        let (client, server) = daemon(startup_replies());
-        let backend = ratatui::backend::TestBackend::new(80, 24);
-        let mut terminal = Terminal::new(backend).expect("terminal");
-
-        let mut stream = typed("/pwd");
-        stream.push(press(crossterm::event::KeyCode::Enter));
-        run_with(
-            &mut Daemons::local(client),
-            Some("s1".to_owned()),
-            false,
-            &mut terminal,
-            keys(stream),
-        )
-        .await
-        .expect("run");
-
-        let seen = server.await.expect("server");
-        assert!(
-            !seen.iter().any(|r| r["method"] == "turn.start"),
-            "/pwd prints, it does not prompt"
-        );
-    }
-
     /// a command that lists rows answers once. pushing one entry per row reads as several
     /// answers to one question, which is what /lsp used to do.
     #[test]
@@ -2319,6 +2294,63 @@ mod daemon_tests {
         let text = answer("nothing here", &rows);
         assert_eq!(text, "a: running\nb: missing", "rows join into one message");
         assert_eq!(answer("nothing here", &[]), "nothing here");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn picking_a_project_starts_a_new_tab_only_when_the_current_tab_has_stuff() {
+        let replies = vec![
+            ("session.create", json!({"session_id": "s2", "seq": 1})),
+            (
+                "session.list",
+                json!([
+                    session_row("s1", "/projects/work/one"),
+                    session_row("s2", "/projects/work/two"),
+                ]),
+            ),
+            ("events.replay", json!({"events": []})),
+            ("events.subscribe", json!({"subscription_id": 1})),
+            ("session.cwd", json!({"cwd": "/projects/work/two"})),
+        ];
+        let (mut client, server) = daemon(replies);
+
+        // an empty tab is repointed rather than duplicated.
+        let mut app = App::new("s1", "m");
+        app.tab_mut().cwd = "/projects/work/one".to_owned();
+        enter_project(
+            &mut client,
+            &mut app,
+            "m",
+            Daemon::Local,
+            "work/two",
+            "/projects/work/two",
+        )
+        .await;
+        assert_eq!(app.tabs.len(), 1, "an empty tab is reused");
+        assert_eq!(app.tab().cwd, "/projects/work/two");
+
+        // a tab with a conversation gets a new tab so its work is kept.
+        let mut app = App::new("s1", "m");
+        app.tab_mut().cwd = "/projects/work/one".to_owned();
+        app.tab_mut().push(app::Role::User, "hello".to_owned());
+        enter_project(
+            &mut client,
+            &mut app,
+            "m",
+            Daemon::Local,
+            "work/two",
+            "/projects/work/two",
+        )
+        .await;
+        assert_eq!(
+            app.tabs.len(),
+            2,
+            "the old conversation survives in its own tab"
+        );
+        assert_eq!(app.tab().session, "s2");
+        assert_eq!(app.tab().cwd, "/projects/work/two");
+
+        drop(client);
+        let _ = server.await.expect("server");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -2489,12 +2521,12 @@ mod daemon_tests {
 
     #[tokio::test]
     async fn a_command_reaches_the_daemon() {
-        // "/pwd" is answered from local state, but it must not reach turn.start.
+        // "/help" is answered from local state, but it must not reach turn.start.
         let (client, server) = daemon(startup_replies());
         let backend = ratatui::backend::TestBackend::new(80, 24);
         let mut terminal = Terminal::new(backend).expect("terminal");
 
-        let mut stream = typed("/pwd");
+        let mut stream = typed("/help");
         stream.push(press(crossterm::event::KeyCode::Enter));
 
         run_with(
@@ -2640,10 +2672,6 @@ async fn run_command(
     match name {
         "/cancel" => {
             let _ = rpc(client, "turn.cancel", json!({"session_id": sid})).await;
-        }
-        "/pwd" => {
-            let cwd = app.tab().cwd.clone();
-            app.tab_mut().push(app::Role::System, format!("cwd: {cwd}"));
         }
         "/project" | "/projects" => project_command(client, app, name, arg, daemon).await?,
         "/effort" if arg.is_empty() => {
@@ -3070,7 +3098,7 @@ async fn apply_frame(
                 if app.pending_swap.take().is_some() {
                     swap_to_project(client, app, fallback_model, from, &path).await;
                 } else {
-                    set_project(client, app, from, &key, &path).await;
+                    enter_project(client, app, fallback_model, from, &key, &path).await;
                 }
                 app.touch();
             }

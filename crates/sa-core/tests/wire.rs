@@ -189,8 +189,13 @@ async fn a_turn_round_trips_tool_rounds_over_http() {
     assert_eq!(roles(first), vec!["system", "user"]);
     assert_eq!(texts_by_role(first, "user"), vec!["read the notes"]);
     assert!(
-        message_text(&first["messages"][0]).contains(dir.path().to_str().expect("utf8")),
-        "the system prompt names the workspace"
+        message_text(&first["messages"][0]).contains(
+            dir.path()
+                .file_name()
+                .and_then(|name| name.to_str())
+                .expect("name")
+        ),
+        "the system prompt names the project, not its full path"
     );
     assert!(
         tool_names(first).iter().any(|name| name == "read"),
