@@ -49,6 +49,19 @@ pub async fn connect() -> Result<Client> {
     connect_over(stream().await?).await
 }
 
+/// connects to the local daemon's unix socket, ignoring `SA_REMOTE`.
+///
+/// the terminal window always holds the local daemon as well as the remote one; using
+/// `connect()` for the local half would connect to the remote daemon twice when `SA_REMOTE`
+/// is set, subscribing every session twice and streaming each delta twice.
+async fn connect_local() -> Result<Client> {
+    let path = socket();
+    let stream = sa_client::connect_raw(&path)
+        .await
+        .map_err(|e| format!("cannot reach daemon at {}: {e}", path.display()))?;
+    connect_over(Box::new(stream)).await
+}
+
 /// handshakes a stream that is already connected. every connection says hello before it is
 /// used, so a daemon from other code is refused at once rather than mid-turn.
 async fn connect_over(stream: Box<dyn sa_client::Stream>) -> Result<Client> {
@@ -873,7 +886,7 @@ pub async fn attach(session: Option<String>, new: bool, line: bool) -> Result<()
     // remote one is connected first when one is configured: a host that does not answer
     // leaves the window working locally and saying why.
     if !line && std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
-        let local = connect().await?;
+        let local = connect_local().await?;
         let mut daemons = sa_tui::Daemons::local(local);
         if let Some(addr) = crate::cli::remote_addr() {
             daemons = match remote_client(&addr).await {
