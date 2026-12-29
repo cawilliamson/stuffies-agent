@@ -928,7 +928,10 @@ pub fn picker(frame: &mut Frame<'_>, app: &App) {
         .title(Line::from(format!(" {} ", picker.title)).style(Style::default().fg(app::ACCENT)))
         .title_bottom(
             Line::from(match picker.kind {
-                app::PickerKind::Project | app::PickerKind::Group => {
+                app::PickerKind::Project => {
+                    " \u{2190} back \u{00b7} enter select \u{00b7} d delete \u{00b7} c create group \u{00b7} esc close "
+                }
+                app::PickerKind::Group => {
                     " enter select \u{00b7} d delete \u{00b7} c create group \u{00b7} esc close "
                 }
                 _ => " enter select \u{00b7} esc close ",

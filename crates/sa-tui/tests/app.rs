@@ -3727,6 +3727,39 @@ fn deleting_a_group_asks_for_its_name() {
 }
 
 #[test]
+fn left_arrow_in_the_project_picker_returns_to_the_group_list() {
+    let mut app = App::new("session-abcdef", "m");
+    app.set_projects(
+        Daemon::Local,
+        vec![ProjectItem {
+            group: "work".to_owned(),
+            name: "alpha".to_owned(),
+            path: "/projects/work/alpha".to_owned(),
+        }],
+        vec!["work".to_owned(), "home".to_owned()],
+    );
+    app.open_group_picker();
+    // choose work, landing on its project list.
+    app.on_key(key(KeyCode::Down));
+    assert_eq!(app.on_key(key(KeyCode::Enter)), Action::None);
+    assert_eq!(app.pending_group.as_deref(), Some("work"));
+    assert_eq!(
+        app.picker.as_ref().map(|picker| picker.kind),
+        Some(PickerKind::Project)
+    );
+
+    // left goes back to the group list so another group can be chosen.
+    assert_eq!(app.on_key(key(KeyCode::Left)), Action::None);
+    assert_eq!(
+        app.picker.as_ref().map(|picker| picker.kind),
+        Some(PickerKind::Group)
+    );
+    let shown = screen(&mut app, 100, 20);
+    assert!(shown.contains("home"), "{shown}");
+    assert!(shown.contains("work"), "{shown}");
+}
+
+#[test]
 fn the_group_picker_lists_each_hosts_groups_separately() {
     let mut app = App::new("session-abcdef", "m");
     app.daemons = vec![Daemon::Local, Daemon::Remote];
