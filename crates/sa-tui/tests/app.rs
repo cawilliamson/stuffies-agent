@@ -5,7 +5,8 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, ModifierKe
 use ratatui::backend::TestBackend;
 use ratatui::Terminal;
 use sa_tui::app::{
-    transcript_lines, Action, App, Daemon, PickerItem, PickerKind, ProjectItem, Role, ServedModel,
+    transcript_lines, Action, App, CloneProgress, Daemon, PickerItem, PickerKind, ProjectItem,
+    Role, ServedModel,
 };
 use sa_tui::ui::{picker_text_area, tab_hits};
 use serde_json::json;
@@ -3726,6 +3727,27 @@ fn deleting_a_group_asks_for_its_name() {
         Action::GroupDelete("empty".to_owned())
     );
     assert!(app.delete_confirm.is_none());
+}
+
+#[test]
+fn the_clone_progress_screen_is_drawn_while_a_clone_runs() {
+    let mut app = App::new("session-abcdef", "m");
+    app.clone = Some(CloneProgress {
+        job_id: "j1".to_owned(),
+        group: "work".to_owned(),
+        name: "repo".to_owned(),
+        url: "https://example/repo.git".to_owned(),
+        stage: "fetching".to_owned(),
+        started: std::time::Instant::now(),
+    });
+    let shown = screen(&mut app, 100, 24);
+    assert!(shown.contains("cloning project"), "{shown}");
+    assert!(shown.contains("work/repo"), "{shown}");
+    assert!(shown.contains("https://example/repo.git"), "{shown}");
+    assert!(shown.contains("fetching"), "{shown}");
+    // keys other than ctrl+c are swallowed while the progress screen is up.
+    assert_eq!(app.on_key(key(KeyCode::Esc)), Action::None);
+    assert!(app.clone.is_some());
 }
 
 #[test]

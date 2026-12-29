@@ -182,6 +182,7 @@ pub fn draw<B: ratatui::backend::Backend>(
             ui::picker(frame, app);
             ui::project_form_panel(frame, app);
             ui::group_form_panel(frame, app);
+            ui::clone_panel(frame, app);
             ui::delete_confirm_panel(frame, app);
             ui::confirm_prompt(frame, app);
         })
@@ -494,8 +495,8 @@ where
                 for tab in &mut app.tabs {
                     tab.tick();
                 }
-                // animate the spinner while anything is in flight.
-                if app.tabs.iter().any(|t| t.status.turn_running) {
+                // animate the spinner while anything is in flight, including a clone.
+                if app.clone.is_some() || app.tabs.iter().any(|t| t.status.turn_running) {
                     app.spinner = app.spinner.wrapping_add(1);
                     app.touch();
                 }
@@ -698,11 +699,42 @@ async fn apply_project_action(
             let Some(client) = daemons.client(which) else {
                 return Ok(Flow::Skip);
             };
-            let mut params = json!({"group": group, "name": name});
-            if !url.trim().is_empty() {
-                params["url"] = json!(url.trim());
+            let trimmed = url.trim().to_owned();
+            if !trimmed.is_empty() {
+                // a clone can take a long time, so it runs as a daemon job and the progress
+                // screen stays up until the done or error notification arrives.
+                match rpc(
+                    client,
+                    "project.clone",
+                    json!({"group": group, "name": name, "url": trimmed}),
+                )
+                .await
+                {
+                    Ok(started) => {
+                        app.clone = Some(app::CloneProgress {
+                            job_id: started["job_id"].as_str().unwrap_or_default().to_owned(),
+                            group,
+                            name,
+                            url: trimmed,
+                            stage: "starting".to_owned(),
+                            started: std::time::Instant::now(),
+                        });
+                        app.touch();
+                    }
+                    Err(err) => {
+                        app.tab_mut().push(app::Role::Error, err.clone());
+                        app.project_form = Some(app::ProjectForm {
+                            group,
+                            name,
+                            url,
+                            field: 0,
+                            error: Some(err),
+                        });
+                    }
+                }
+                return Ok(Flow::Continue);
             }
-            match rpc(client, "project.add", params).await {
+            match rpc(client, "project.add", json!({"group": group, "name": name})).await {
                 Ok(added) => {
                     let key = added["key"].as_str().unwrap_or_default().to_owned();
                     let path = added["path"].as_str().unwrap_or_default().to_owned();
@@ -3006,6 +3038,59 @@ async fn apply_frame(
             let cwd = tab_cwd(app);
             if let Err(err) = sync_tabs(client, app, fallback_model, &cwd, from).await {
                 app.tab_mut().push(app::Role::Error, err);
+            }
+        }
+        "project.clone" => {
+            let job = frame["params"]["job_id"].as_str().unwrap_or_default();
+            if let Some(clone) = app.clone.as_mut().filter(|clone| clone.job_id == job) {
+                clone.stage = frame["params"]["stage"]
+                    .as_str()
+                    .unwrap_or(clone.stage.as_str())
+                    .to_owned();
+                app.touch();
+            }
+        }
+        "project.clone.done" => {
+            let job = frame["params"]["job_id"].as_str().unwrap_or_default();
+            if app.clone.as_ref().is_some_and(|clone| clone.job_id == job) {
+                app.clone = None;
+                let key = frame["params"]["key"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned();
+                let path = frame["params"]["path"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned();
+                if let Ok((projects, groups)) = list_projects(client).await {
+                    app.set_projects(from, projects, groups);
+                }
+                app.tab_mut()
+                    .push(app::Role::System, format!("project cloned: {key}"));
+                if app.pending_swap.take().is_some() {
+                    swap_to_project(client, app, fallback_model, from, &path).await;
+                } else {
+                    set_project(client, app, from, &key, &path).await;
+                }
+                app.touch();
+            }
+        }
+        "project.clone.error" => {
+            let job = frame["params"]["job_id"].as_str().unwrap_or_default();
+            if let Some(clone) = app.clone.take().filter(|clone| clone.job_id == job) {
+                let error = frame["params"]["error"]
+                    .as_str()
+                    .unwrap_or("clone failed")
+                    .to_owned();
+                app.tab_mut().push(app::Role::Error, error.clone());
+                app.project_form = Some(app::ProjectForm {
+                    group: clone.group,
+                    name: clone.name,
+                    url: clone.url,
+                    field: 0,
+                    error: Some(error),
+                });
+                app.touch();
             }
         }
         // the daemon's shell said something: parse it into the screen and draw.

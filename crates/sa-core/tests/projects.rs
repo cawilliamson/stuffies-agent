@@ -160,7 +160,12 @@ fn a_project_can_be_cloned_from_a_repository() {
     let app = app_dir();
     let root = app.path().join("projects");
     let url = source.path().to_str().expect("utf8");
-    let created = project::create(&root, "work", "cloned", Some(url)).expect("clone");
+    let mut stages = Vec::new();
+    let created = project::create_with_progress(&root, "work", "cloned", Some(url), |stage| {
+        stages.push(stage.to_owned());
+    })
+    .expect("clone");
+    assert_eq!(stages, ["fetching", "checking out", "done"]);
     assert_eq!(
         std::fs::read_to_string(created.path.join("README.md")).expect("read"),
         "hello\n"

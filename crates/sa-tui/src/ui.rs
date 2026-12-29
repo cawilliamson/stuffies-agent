@@ -1132,6 +1132,58 @@ pub fn group_form_panel(frame: &mut Frame<'_>, app: &App) {
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
+/// draws the clone progress screen over the interface while a clone is running.
+pub fn clone_panel(frame: &mut Frame<'_>, app: &App) {
+    let Some(clone) = &app.clone else {
+        return;
+    };
+    let screen = frame.area();
+    let width = screen
+        .width
+        .saturating_sub(8)
+        .clamp(30, 68)
+        .min(screen.width);
+    let height = 8.min(screen.height);
+    let rect = Rect {
+        x: screen.x + screen.width.saturating_sub(width) / 2,
+        y: screen.y + screen.height.saturating_sub(height) / 2,
+        width,
+        height,
+    };
+    frame.render_widget(Clear, rect);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(app::ACCENT))
+        .title(Line::from(" cloning project ").style(Style::default().fg(app::ACCENT)))
+        .title_bottom(
+            Line::from(" ctrl+c quit ")
+                .style(Style::default().fg(app::FAINT))
+                .right_aligned(),
+        );
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+    let elapsed = clone.started.elapsed().as_secs();
+    let lines = vec![
+        Line::from(format!("  {}/{}", clone.group, clone.name))
+            .style(Style::default().fg(app::INK)),
+        Line::from(format!("  {}", clone.url)).style(Style::default().fg(app::DIM)),
+        Line::from(format!(
+            " {} {}… {}s",
+            busy_frame(app.spinner),
+            clone.stage,
+            elapsed
+        ))
+        .style(Style::default().fg(app::ACCENT)),
+        Line::from(""),
+        Line::from(Span::styled(
+            "the project appears when the clone finishes",
+            Style::default().fg(app::FAINT),
+        )),
+    ];
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
 /// draws the typed delete confirmation over the interface.
 pub fn delete_confirm_panel(frame: &mut Frame<'_>, app: &App) {
     let Some(confirm) = &app.delete_confirm else {

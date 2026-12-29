@@ -682,6 +682,56 @@ impl Manager {
         crate::project::create(&self.config.projects_dir, group, name, url)
     }
 
+    /// starts an asynchronous clone into a project, pushing `project.clone`, `.done` and
+    /// `.error` notifications to `conn`. returns the job id at once so the client can draw
+    /// progress while the fetch runs.
+    pub fn start_clone(self: &Arc<Self>, conn: u64, group: &str, name: &str, url: &str) -> String {
+        let job_id = uuid::Uuid::new_v4().to_string();
+        let manager = Arc::clone(self);
+        let job = job_id.clone();
+        let group = group.to_owned();
+        let name = name.to_owned();
+        let url = url.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let progress = |stage: &str| {
+                manager.notify(
+                    conn,
+                    "project.clone",
+                    &json!({
+                        "job_id": job,
+                        "group": group,
+                        "name": name,
+                        "url": url,
+                        "stage": stage,
+                    }),
+                );
+            };
+            match crate::project::create_with_progress(
+                &manager.config.projects_dir,
+                &group,
+                &name,
+                Some(&url),
+                progress,
+            ) {
+                Ok(project) => manager.notify(
+                    conn,
+                    "project.clone.done",
+                    &json!({
+                        "job_id": job,
+                        "key": project.key(),
+                        "path": project.path.display().to_string(),
+                    }),
+                ),
+                Err(err) => manager.notify(
+                    conn,
+                    "project.clone.error",
+                    &json!({"job_id": job, "error": err.to_string()}),
+                ),
+            }
+        });
+        job_id
+    }
+
     /// creates an empty project group directory on this host.
     pub fn add_group(&self, group: &str) -> Result<(), crate::project::ProjectError> {
         crate::project::create_group(&self.config.projects_dir, group)

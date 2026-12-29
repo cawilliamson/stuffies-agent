@@ -1900,6 +1900,23 @@ pub struct GroupForm {
     pub error: Option<String>,
 }
 
+/// the progress of a clone running on a daemon.
+#[derive(Debug, Clone)]
+pub struct CloneProgress {
+    /// the daemon job this progress belongs to.
+    pub job_id: String,
+    /// the group the project is being cloned into.
+    pub group: String,
+    /// the project directory name.
+    pub name: String,
+    /// the repository url being cloned.
+    pub url: String,
+    /// the current stage reported by the daemon.
+    pub stage: String,
+    /// when the progress screen opened, so elapsed time can be shown.
+    pub started: std::time::Instant,
+}
+
 /// the typed confirmation before a project or group is deleted.
 #[derive(Debug, Clone)]
 pub struct DeleteConfirm {
@@ -2034,6 +2051,8 @@ pub struct App {
     pub project_form: Option<ProjectForm>,
     /// the create-group form, when it is up.
     pub group_form: Option<GroupForm>,
+    /// a clone running on a daemon, shown as a progress screen.
+    pub clone: Option<CloneProgress>,
     /// the group whose project list the picker is showing.
     pub pending_group: Option<String>,
     /// the typed delete confirmation, when it is up.
@@ -2091,6 +2110,7 @@ impl App {
             picker: None,
             project_form: None,
             group_form: None,
+            clone: None,
             delete_confirm: None,
             pending_group: None,
             pending_swap: None,
@@ -2930,6 +2950,13 @@ impl App {
 
     /// routes one key press to the open overlay, the composer or the tab keys.
     pub fn on_key(&mut self, key: KeyEvent) -> Action {
+        if self.clone.is_some() {
+            let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+            if ctrl && matches!(key.code, KeyCode::Char('c' | 'C')) {
+                return Action::Quit;
+            }
+            return Action::None;
+        }
         if self.confirm.is_some() {
             return self.on_confirm_key(key);
         }

@@ -169,6 +169,23 @@ pub fn create(
     name: &str,
     url: Option<&str>,
 ) -> Result<Project, ProjectError> {
+    create_with_progress(root, group, name, url, |_| {})
+}
+
+/// creates a project directory, cloning `url` into it when one is given, reporting the
+/// current stage (`fetching`, `checking out`, `done`) as it goes.
+///
+/// # Errors
+///
+/// invalid names, an existing directory, or a clone that failed. a clone that fails leaves
+/// no partial project behind.
+pub fn create_with_progress(
+    root: &Path,
+    group: &str,
+    name: &str,
+    url: Option<&str>,
+    mut progress: impl FnMut(&str),
+) -> Result<Project, ProjectError> {
     if !valid_component(group) {
         return Err(ProjectError::InvalidName(group.to_owned()));
     }
@@ -182,7 +199,7 @@ pub fn create(
     std::fs::create_dir_all(root.join(group))?;
     let url = url.map(str::trim).filter(|url| !url.is_empty());
     if let Some(url) = url {
-        if let Err(err) = clone(url, &path) {
+        if let Err(err) = clone_with_progress(url, &path, &mut progress) {
             let _ = std::fs::remove_dir_all(&path);
             return Err(err);
         }
@@ -255,17 +272,25 @@ pub fn delete(root: &Path, group: &str, name: &str) -> Result<(), ProjectError> 
     Ok(())
 }
 
-/// clones `url` into `path` with gix, blocking the calling thread.
-fn clone(url: &str, path: &Path) -> Result<(), ProjectError> {
+/// clones `url` into `path` with gix, reporting the stage as it moves through fetch and
+/// checkout. blocks the calling thread.
+fn clone_with_progress(
+    url: &str,
+    path: &Path,
+    progress: &mut impl FnMut(&str),
+) -> Result<(), ProjectError> {
+    progress("fetching");
     let mut prepare =
         gix::prepare_clone(url, path).map_err(|err| ProjectError::Clone(err.to_string()))?;
     let interrupt = AtomicBool::new(false);
     let (mut checkout, _) = prepare
         .fetch_then_checkout(gix::progress::Discard, &interrupt)
         .map_err(|err| ProjectError::Clone(err.to_string()))?;
+    progress("checking out");
     checkout
         .main_worktree(gix::progress::Discard, &interrupt)
         .map_err(|err| ProjectError::Clone(err.to_string()))?;
+    progress("done");
     Ok(())
 }
 

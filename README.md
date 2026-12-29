@@ -90,7 +90,8 @@ session it left behind stays where it was, still a tab if you go back.
 
 `/project` opens the active tab's daemon's group list, with a `<Create Group>` row even when
 the list is empty (pressing `c` does the same). Picking a group shows that group's projects with
-an `Add New` row that takes a project name and an optional repository url; `d` deletes the
+an `Add New` row that takes a project name and an optional repository url (a clone runs as a
+daemon job with a progress screen showing its stage and elapsed time); `d` deletes the
 selected project after the operator types its directory name to confirm, and the daemon refuses
 while an active session still works in it. In the group picker `d` deletes an empty group after
 typing its name; non-empty groups must have their projects deleted first. `/project

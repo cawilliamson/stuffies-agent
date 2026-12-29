@@ -144,6 +144,7 @@ impl Dispatcher {
             "model.select" => self.model_select(&params),
             "ping" => self.ping(),
             "project.add" => self.project_add(&params),
+            "project.clone" => self.project_clone(conn, &params),
             "project.delete" => self.project_delete(&params),
             "project.group.add" => self.project_group_add(&params),
             "project.group.delete" => self.project_group_delete(&params),
@@ -586,6 +587,20 @@ impl Dispatcher {
             .delete_project(&group, &name)
             .map_err(|err| RpcError::new(code::INVALID_PARAMS, err.to_string()))?;
         Ok(json!({"deleted": format!("{group}/{name}")}))
+    }
+
+    fn project_clone(&self, conn: &ConnState, params: &Value) -> Result<Value, RpcError> {
+        let group = string_field(params, "group")?;
+        let name = string_field(params, "name")?;
+        let url = string_field(params, "url")?;
+        if url.trim().is_empty() {
+            return Err(RpcError::new(
+                code::INVALID_PARAMS,
+                "url required".to_owned(),
+            ));
+        }
+        let job_id = self.manager.start_clone(conn.conn(), &group, &name, &url);
+        Ok(json!({"job_id": job_id}))
     }
 
     fn project_add(&self, params: &Value) -> Result<Value, RpcError> {
