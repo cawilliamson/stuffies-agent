@@ -181,6 +181,7 @@ pub fn draw<B: ratatui::backend::Backend>(
             ui::attachment_preview(frame, app);
             ui::picker(frame, app);
             ui::project_form_panel(frame, app);
+            ui::group_form_panel(frame, app);
             ui::delete_confirm_panel(frame, app);
             ui::confirm_prompt(frame, app);
         })
@@ -631,11 +632,33 @@ async fn apply_project_action(
                     app.open_project_picker(which, pending, &group);
                 }
                 Err(err) => {
-                    app.tab_mut().push(app::Role::Error, err);
+                    app.tab_mut().push(app::Role::Error, err.clone());
                     app.group_form = Some(app::GroupForm {
                         name: group,
-                        error: None,
+                        error: Some(err),
                     });
+                }
+            }
+        }
+        Action::GroupDelete(group) => {
+            let which = app.pending_swap.unwrap_or_else(|| app.tab().daemon);
+            let Some(client) = daemons.client(which) else {
+                return Ok(Flow::Skip);
+            };
+            match rpc(client, "project.group.delete", json!({"group": group})).await {
+                Ok(_) => {
+                    if let Ok((projects, groups)) = list_projects(client).await {
+                        app.set_projects(which, projects, groups);
+                    }
+                    app.tab_mut()
+                        .push(app::Role::System, format!("group deleted: {group}"));
+                    let pending = app.pending_swap;
+                    app.open_group_picker(which, pending);
+                }
+                Err(err) => {
+                    app.tab_mut().push(app::Role::Error, err);
+                    let pending = app.pending_swap;
+                    app.open_group_picker(which, pending);
                 }
             }
         }
@@ -785,6 +808,7 @@ async fn apply_action(
             | Action::ProjectAdd { .. }
             | Action::ProjectDelete(_)
             | Action::GroupAdd(_)
+            | Action::GroupDelete(_)
     ) {
         return apply_project_action(daemons, app, fallback_model, action).await;
     }
@@ -811,7 +835,8 @@ async fn apply_action(
         | Action::ProjectPicked(_)
         | Action::ProjectAdd { .. }
         | Action::ProjectDelete(_)
-        | Action::GroupAdd(_) => {
+        | Action::GroupAdd(_)
+        | Action::GroupDelete(_) => {
             unreachable!("project actions are handled above");
         }
         Action::Cancel

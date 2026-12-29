@@ -955,7 +955,9 @@ pub fn picker(frame: &mut Frame<'_>, app: &App) {
         .title(Line::from(format!(" {} ", picker.title)).style(Style::default().fg(app::ACCENT)))
         .title_bottom(
             Line::from(match picker.kind {
-                app::PickerKind::Project => " enter select \u{00b7} d delete \u{00b7} esc close ",
+                app::PickerKind::Project | app::PickerKind::Group => {
+                    " enter select \u{00b7} d delete \u{00b7} c create group \u{00b7} esc close "
+                }
                 _ => " enter select \u{00b7} esc close ",
             })
             .style(Style::default().fg(app::FAINT)),
@@ -1086,6 +1088,50 @@ pub fn project_form_panel(frame: &mut Frame<'_>, app: &App) {
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
+/// draws the create-group form over the interface.
+pub fn group_form_panel(frame: &mut Frame<'_>, app: &App) {
+    let Some(form) = &app.group_form else {
+        return;
+    };
+    let screen = frame.area();
+    let width = screen
+        .width
+        .saturating_sub(8)
+        .clamp(28, 56)
+        .min(screen.width);
+    let height = 6.min(screen.height);
+    let rect = Rect {
+        x: screen.x + screen.width.saturating_sub(width) / 2,
+        y: screen.y + screen.height.saturating_sub(height) / 2,
+        width,
+        height,
+    };
+    frame.render_widget(Clear, rect);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(app::ACCENT))
+        .title(Line::from(" create group ").style(Style::default().fg(app::ACCENT)));
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+    let mut lines =
+        vec![Line::from(format!("\u{25b8} name: {}", form.name))
+            .style(Style::default().fg(app::ACCENT))];
+    if let Some(error) = &form.error {
+        lines.push(Line::from(Span::styled(
+            error.clone(),
+            Style::default().fg(app::BAD),
+        )));
+    } else {
+        lines.push(Line::from(""));
+    }
+    lines.push(Line::from(Span::styled(
+        "enter create \u{00b7} esc cancel",
+        Style::default().fg(app::FAINT),
+    )));
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
 /// draws the typed delete confirmation over the interface.
 pub fn delete_confirm_panel(frame: &mut Frame<'_>, app: &App) {
     let Some(confirm) = &app.delete_confirm else {
@@ -1109,12 +1155,23 @@ pub fn delete_confirm_panel(frame: &mut Frame<'_>, app: &App) {
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(app::BAD))
-        .title(Line::from(" delete project ").style(Style::default().fg(app::BAD)));
+        .title(
+            Line::from(if confirm.is_group {
+                " delete group "
+            } else {
+                " delete project "
+            })
+            .style(Style::default().fg(app::BAD)),
+        );
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
     let mut lines = vec![
-        Line::from(format!("delete {} on this daemon?", confirm.key))
-            .style(Style::default().fg(app::INK)),
+        Line::from(format!(
+            "delete {} {} on this daemon?",
+            if confirm.is_group { "group" } else { "project" },
+            confirm.key
+        ))
+        .style(Style::default().fg(app::INK)),
         Line::from(format!("type {} to confirm:", confirm.name))
             .style(Style::default().fg(app::DIM)),
         Line::from(format!("\u{25b8} {}", confirm.typed)).style(Style::default().fg(app::ACCENT)),

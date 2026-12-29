@@ -27,6 +27,9 @@ pub enum ProjectError {
     /// no project exists at that group and name.
     #[error("no such project: {0}")]
     NotFound(String),
+    /// the group still holds one or more projects.
+    #[error("group {0} is not empty; delete its projects first")]
+    GroupNotEmpty(String),
 }
 
 /// one project, as a group and a name under the projects root.
@@ -211,6 +214,27 @@ pub fn create_group(root: &Path, group: &str) -> Result<(), ProjectError> {
     Ok(())
 }
 
+/// removes an empty group directory.
+///
+/// # Errors
+///
+/// an invalid name, a missing group, a non-empty group, or a filesystem error.
+pub fn delete_group(root: &Path, group: &str) -> Result<(), ProjectError> {
+    if !valid_component(group) {
+        return Err(ProjectError::InvalidName(group.to_owned()));
+    }
+    let path = root.join(group);
+    if !path.is_dir() {
+        return Err(ProjectError::NotFound(group.to_owned()));
+    }
+    let empty = std::fs::read_dir(&path)?.next().is_none();
+    if !empty {
+        return Err(ProjectError::GroupNotEmpty(group.to_owned()));
+    }
+    std::fs::remove_dir(&path)?;
+    Ok(())
+}
+
 /// removes a project directory.
 ///
 /// # Errors
@@ -279,6 +303,20 @@ mod tests {
             Err(ProjectError::Exists(_))
         ));
         assert!(create_group(root.path(), "../x").is_err());
+    }
+
+    #[test]
+    fn deleting_a_group_requires_it_to_be_empty() {
+        let root = tempfile::tempdir().expect("tempdir");
+        create_group(root.path(), "work").expect("create group");
+        create(root.path(), "work", "a", None).expect("create");
+        assert!(matches!(
+            delete_group(root.path(), "work"),
+            Err(ProjectError::GroupNotEmpty(_))
+        ));
+        delete(root.path(), "work", "a").expect("delete project");
+        delete_group(root.path(), "work").expect("delete empty group");
+        assert!(!root.path().join("work").exists());
     }
 
     #[test]

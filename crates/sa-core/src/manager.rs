@@ -687,6 +687,27 @@ impl Manager {
         crate::project::create_group(&self.config.projects_dir, group)
     }
 
+    /// deletes an empty project group directory on this host.
+    pub fn delete_group(&self, group: &str) -> Result<(), crate::project::ProjectError> {
+        let path = self.config.projects_dir.join(group);
+        let canonical = std::fs::canonicalize(&path).unwrap_or(path);
+        let sessions = self.list_sessions(false).map_err(|err| {
+            crate::project::ProjectError::Io(std::io::Error::other(err.to_string()))
+        })?;
+        let in_use = sessions
+            .iter()
+            .filter(|session| {
+                let cwd = std::fs::canonicalize(&session.cwd)
+                    .unwrap_or_else(|_| PathBuf::from(&session.cwd));
+                cwd.starts_with(&canonical)
+            })
+            .count();
+        if in_use > 0 {
+            return Err(crate::project::ProjectError::InUse(in_use));
+        }
+        crate::project::delete_group(&self.config.projects_dir, group)
+    }
+
     /// deletes a project directory, refusing while an active session works in it.
     pub fn delete_project(
         &self,

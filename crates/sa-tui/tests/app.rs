@@ -3686,6 +3686,49 @@ fn an_empty_group_list_still_offers_create_group() {
 }
 
 #[test]
+fn pressing_c_or_choosing_create_group_shows_the_form() {
+    let mut app = App::new("session-abcdef", "m");
+    app.open_group_picker(Daemon::Local, None);
+    // the shortcut opens the form and the form is drawn, not silently set.
+    assert_eq!(app.on_key(key(KeyCode::Char('c'))), Action::None);
+    assert!(app.group_form.is_some());
+    let shown = screen(&mut app, 100, 20);
+    assert!(shown.contains("create group"), "{shown}");
+    assert!(shown.contains("name:"), "{shown}");
+    assert_eq!(app.on_key(key(KeyCode::Esc)), Action::None);
+    assert!(app.picker.is_some(), "escape returns to the group picker");
+}
+
+#[test]
+fn deleting_a_group_asks_for_its_name() {
+    let mut app = App::new("session-abcdef", "m");
+    app.set_projects(
+        Daemon::Local,
+        vec![ProjectItem {
+            group: "work".to_owned(),
+            name: "alpha".to_owned(),
+            path: "/projects/work/alpha".to_owned(),
+        }],
+        vec!["empty".to_owned(), "work".to_owned()],
+    );
+    app.open_group_picker(Daemon::Local, None);
+    // the first row is the empty group.
+    assert_eq!(app.on_key(key(KeyCode::Char('d'))), Action::None);
+    let confirm = app.delete_confirm.as_ref().expect("the confirmation opens");
+    assert!(confirm.is_group);
+    assert_eq!(confirm.name, "empty");
+
+    for c in "empty".chars() {
+        app.on_key(key(KeyCode::Char(c)));
+    }
+    assert_eq!(
+        app.on_key(key(KeyCode::Enter)),
+        Action::GroupDelete("empty".to_owned())
+    );
+    assert!(app.delete_confirm.is_none());
+}
+
+#[test]
 fn the_add_project_form_returns_the_group_name_and_url() {
     let mut app = App::new("session-abcdef", "m");
     app.set_projects(Daemon::Local, Vec::new(), vec!["work".to_owned()]);

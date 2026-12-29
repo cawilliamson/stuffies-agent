@@ -1900,13 +1900,15 @@ pub struct GroupForm {
     pub error: Option<String>,
 }
 
-/// the typed confirmation before a project is deleted.
+/// the typed confirmation before a project or group is deleted.
 #[derive(Debug, Clone)]
 pub struct DeleteConfirm {
-    /// the `group/name` being deleted.
+    /// the `group/name` or group being deleted.
     pub key: String,
-    /// the project directory name the operator must type to confirm.
+    /// the directory name the operator must type to confirm.
     pub name: String,
+    /// whether a group is being deleted rather than a project.
+    pub is_group: bool,
     /// what the operator has typed so far.
     pub typed: String,
     /// why the last enter did not confirm.
@@ -2002,6 +2004,8 @@ pub enum Action {
     ProjectDelete(String),
     /// the operator submitted the create-group form.
     GroupAdd(String),
+    /// the operator confirmed deleting a group.
+    GroupDelete(String),
     /// keystrokes for the open terminal.
     TermInput(Vec<u8>),
     /// leave the open terminal, stopping its shell.
@@ -2636,21 +2640,39 @@ impl App {
                     self.pick_selected()
                 }
             }
+            KeyCode::Char('c')
+                if key.modifiers == KeyModifiers::NONE
+                    && self.picker.as_ref().is_some_and(|picker| {
+                        matches!(picker.kind, PickerKind::Group | PickerKind::Project)
+                    }) =>
+            {
+                self.picker = None;
+                self.group_form = Some(GroupForm::default());
+                self.touch();
+                Action::None
+            }
             KeyCode::Char('d')
-                if self
-                    .picker
-                    .as_ref()
-                    .is_some_and(|picker| picker.kind == PickerKind::Project) =>
+                if key.modifiers == KeyModifiers::NONE
+                    && self.picker.as_ref().is_some_and(|picker| {
+                        matches!(picker.kind, PickerKind::Project | PickerKind::Group)
+                    }) =>
             {
                 let chosen = self.picker.as_ref().and_then(|picker| {
                     let item = picker.items.get(picker.selected)?;
-                    (!item.id.is_empty() && item.id != "__add__").then(|| item.id.clone())
+                    (!item.id.is_empty() && item.id != "__add__" && item.id != "__newgroup__")
+                        .then(|| (picker.kind, item.id.clone()))
                 });
-                if let Some(key) = chosen {
-                    let name = key.rsplit('/').next().unwrap_or_default().to_owned();
+                if let Some((kind, key)) = chosen {
+                    let is_group = kind == PickerKind::Group;
+                    let name = if is_group {
+                        key.clone()
+                    } else {
+                        key.rsplit('/').next().unwrap_or_default().to_owned()
+                    };
                     self.delete_confirm = Some(DeleteConfirm {
                         key,
                         name,
+                        is_group,
                         typed: String::new(),
                         error: None,
                     });
@@ -2799,10 +2821,15 @@ impl App {
                     return Action::None;
                 }
                 let key = confirm.key.clone();
+                let is_group = confirm.is_group;
                 self.delete_confirm = None;
                 self.picker = None;
                 self.touch();
-                Action::ProjectDelete(key)
+                if is_group {
+                    Action::GroupDelete(key)
+                } else {
+                    Action::ProjectDelete(key)
+                }
             }
             _ => Action::None,
         }
