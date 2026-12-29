@@ -247,7 +247,9 @@ impl ToolRegistry {
     /// the shell tool with its live output wired to a channel the blocking command thread
     /// can send on, and the receiving end to forward from.
     fn shell_with_live(&self) -> (Shell, tokio::sync::mpsc::Receiver<String>) {
-        let (tx, rx) = tokio::sync::mpsc::channel::<String>(64);
+        // a flood of lines is drained in batches by the receiver: a one-line channel would
+        // turn every line into a separate event commit and a slow command into a timeout.
+        let (tx, rx) = tokio::sync::mpsc::channel::<String>(1024);
         let mut shell = self.rig.shell.clone();
         shell.live = Some(Live::new(move |text| {
             let _ = tx.blocking_send(text.to_owned());
@@ -796,11 +798,23 @@ impl ToolExecutor for ToolRegistry {
                 let result = loop {
                     tokio::select! {
                         result = &mut running => break result,
-                        Some(chunk) = live.recv() => sink.output(&call_id, &chunk),
+                        Some(chunk) = live.recv() => {
+                            // drain whatever else arrived while the last batch was committed
+                            // so a flooding command costs a commit per batch, not per line.
+                            let mut batch = chunk;
+                            while let Ok(more) = live.try_recv() {
+                                batch.push_str(&more);
+                            }
+                            sink.output(&call_id, &batch);
+                        }
                     }
                 };
+                let mut rest = String::new();
                 while let Ok(chunk) = live.try_recv() {
-                    sink.output(&call_id, &chunk);
+                    rest.push_str(&chunk);
+                }
+                if !rest.is_empty() {
+                    sink.output(&call_id, &rest);
                 }
                 let mut outcome = result.map_err(|e| e.to_string())?;
                 if !checked.notes.is_empty() {
