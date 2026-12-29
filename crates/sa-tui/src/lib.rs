@@ -807,6 +807,10 @@ async fn apply_action(
         Action::None => {}
         Action::Quit => return Ok(Flow::Quit),
         Action::NextTab => app.next_tab(),
+        Action::OpenProjects => {
+            refresh_all_projects(daemons, app).await;
+            app.open_group_picker();
+        }
         Action::PrevTab => app.prev_tab(),
         Action::SwitchTab(index) => app.switch_tab(index),
         // every rpc below goes to the daemon the active tab is attached to: that tab's

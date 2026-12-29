@@ -2044,6 +2044,8 @@ pub enum Action {
     NewTab,
     /// close the current tab.
     CloseTab,
+    /// open the project/group picker.
+    OpenProjects,
     /// jump straight to a tab by index.
     SwitchTab(usize),
     /// the operator chose a session to resume.
@@ -3124,6 +3126,8 @@ impl App {
                 KeyCode::Char('c' | 'd') => Action::Quit,
                 // plain ctrl+n / ctrl+w, with the shifted forms accepted as aliases.
                 KeyCode::Char('n' | 'N' | 't' | 'T') => Action::NewTab,
+                // the project/group picker, across every attached daemon.
+                KeyCode::Char('p' | 'P') => Action::OpenProjects,
                 KeyCode::Char('-' | 'z') => {
                     self.tab_mut().undo();
                     Action::None

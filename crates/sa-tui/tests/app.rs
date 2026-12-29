@@ -132,6 +132,13 @@ fn previous_tab_wraps_to_the_last_one() {
 }
 
 #[test]
+fn ctrl_p_opens_the_projects_picker() {
+    let mut app = App::new("s", "m");
+    assert_eq!(app.on_key(ctrl('p')), Action::OpenProjects);
+    assert_eq!(app.on_key(ctrl_shift('P')), Action::OpenProjects);
+}
+
+#[test]
 fn ctrl_t_opens_and_ctrl_w_closes() {
     let mut app = App::new("s", "m");
     assert_eq!(app.on_key(ctrl('t')), Action::NewTab);

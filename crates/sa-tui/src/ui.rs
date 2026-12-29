@@ -805,7 +805,7 @@ pub fn status_bar(app: &App, width: u16) -> Line<'static> {
     let mut hint = String::from(if busy {
         " esc interrupt \u{00b7} alt+enter after \u{00b7} alt+up queue"
     } else {
-        " \u{2191}\u{2193} history \u{00b7} ctrl+t new \u{00b7} ctrl+w close \u{00b7} ctrl+1..9 jump"
+        " \u{2191}\u{2193} history \u{00b7} ctrl+p projects \u{00b7} ctrl+t new \u{00b7} ctrl+w close \u{00b7} ctrl+1..9 jump"
     });
     // the shortcut is only offered while there is a tail to open, so it never claims a key
     // that would do nothing.

@@ -81,7 +81,7 @@ answer leaves the window working locally and says so once. Every session either 
 about is a tab in the same strip, tagged with the host it is on (`1L` / `1R`, and the status
 bar names it), because that is what decides whose files the turn edits.
 
-`/project` lists every attached daemon's groups under its host heading, so the same group
+`ctrl+p` (or `/project`) lists every attached daemon's groups under its host heading, so the same group
 name on local and remote is chosen with the host it belongs to. Selecting a group shows the
 projects from that group on that host; choosing a project opens it in the current tab when it
 is empty, or a new tab when the tab already has a conversation.
