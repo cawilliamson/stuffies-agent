@@ -145,6 +145,7 @@ impl Dispatcher {
             "ping" => self.ping(),
             "project.add" => self.project_add(&params),
             "project.delete" => self.project_delete(&params),
+            "project.group.add" => self.project_group_add(&params),
             "project.list" => self.project_list(),
             "session.attach" => self.session_attach(&params),
             "session.create" => self.session_create(conn, &params),
@@ -559,6 +560,14 @@ impl Dispatcher {
             "projects": projects,
             "groups": self.manager.project_groups(),
         }))
+    }
+
+    fn project_group_add(&self, params: &Value) -> Result<Value, RpcError> {
+        let group = string_field(params, "group")?;
+        self.manager
+            .add_group(&group)
+            .map_err(|err| RpcError::new(code::INVALID_PARAMS, err.to_string()))?;
+        Ok(json!({"group": group}))
     }
 
     fn project_delete(&self, params: &Value) -> Result<Value, RpcError> {

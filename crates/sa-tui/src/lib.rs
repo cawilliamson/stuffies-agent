@@ -615,6 +615,30 @@ async fn apply_project_action(
                 }
             }
         }
+        Action::GroupAdd(group) => {
+            let which = app.pending_swap.unwrap_or_else(|| app.tab().daemon);
+            let Some(client) = daemons.client(which) else {
+                return Ok(Flow::Skip);
+            };
+            match rpc(client, "project.group.add", json!({"group": group})).await {
+                Ok(_) => {
+                    if let Ok((projects, groups)) = list_projects(client).await {
+                        app.set_projects(which, projects, groups);
+                    }
+                    app.tab_mut()
+                        .push(app::Role::System, format!("group created: {group}"));
+                    let pending = app.pending_swap;
+                    app.open_project_picker(which, pending, &group);
+                }
+                Err(err) => {
+                    app.tab_mut().push(app::Role::Error, err);
+                    app.group_form = Some(app::GroupForm {
+                        name: group,
+                        error: None,
+                    });
+                }
+            }
+        }
         Action::ProjectDelete(key) => {
             let which = app.pending_swap.unwrap_or_else(|| app.tab().daemon);
             let Some(client) = daemons.client(which) else {
@@ -637,12 +661,12 @@ async fn apply_project_action(
                     app.tab_mut()
                         .push(app::Role::System, format!("project deleted: {key}"));
                     let pending = app.pending_swap;
-                    app.open_project_picker(which, pending);
+                    app.open_project_picker(which, pending, group);
                 }
                 Err(err) => {
                     app.tab_mut().push(app::Role::Error, err);
                     let pending = app.pending_swap;
-                    app.open_project_picker(which, pending);
+                    app.open_project_picker(which, pending, group);
                 }
             }
         }
@@ -760,6 +784,7 @@ async fn apply_action(
             | Action::ProjectPicked(_)
             | Action::ProjectAdd { .. }
             | Action::ProjectDelete(_)
+            | Action::GroupAdd(_)
     ) {
         return apply_project_action(daemons, app, fallback_model, action).await;
     }
@@ -785,7 +810,8 @@ async fn apply_action(
         Action::SwapDaemon
         | Action::ProjectPicked(_)
         | Action::ProjectAdd { .. }
-        | Action::ProjectDelete(_) => {
+        | Action::ProjectDelete(_)
+        | Action::GroupAdd(_) => {
             unreachable!("project actions are handled above");
         }
         Action::Cancel
@@ -1189,7 +1215,7 @@ async fn swap_daemon(client: &mut Client, app: &mut App, fallback_model: &str, t
             app::Role::Error,
             format!("{}: this session is not in a project", target.name()),
         );
-        app.open_project_picker(target, Some(target));
+        app.open_group_picker(target, Some(target));
         return;
     };
     if let Some(project) = projects.iter().find(|project| project.key() == key) {
@@ -1200,7 +1226,7 @@ async fn swap_daemon(client: &mut Client, app: &mut App, fallback_model: &str, t
             app::Role::Error,
             format!("{} has no copy of {key} — choose a project", target.name()),
         );
-        app.open_project_picker(target, Some(target));
+        app.open_group_picker(target, Some(target));
     }
 }
 
@@ -1925,8 +1951,12 @@ mod daemon_tests {
             "the missing project is announced in the transcript:\n{screen}"
         );
         assert!(
-            screen.contains("other"),
-            "the other host's projects are offered:\n{screen}"
+            screen.contains("+ create group"),
+            "the other host's group picker is offered:\n{screen}"
+        );
+        assert!(
+            screen.contains("home"),
+            "its group is listed before the projects:\n{screen}"
         );
     }
 
@@ -2302,8 +2332,10 @@ mod daemon_tests {
             .map(ratatui::buffer::Cell::symbol)
             .collect();
         assert!(screen.contains("work"), "the group is shown:\n{screen}");
-        assert!(screen.contains("sa"), "the project is shown:\n{screen}");
-        assert!(screen.contains("add new"), "{screen}");
+        assert!(
+            screen.contains("+ create group"),
+            "creating a group is offered:\n{screen}"
+        );
     }
 
     #[tokio::test]
@@ -2516,7 +2548,7 @@ async fn project_command(
         return Ok(());
     }
     if arg.is_empty() {
-        app.open_project_picker(daemon, None);
+        app.open_group_picker(daemon, None);
         return Ok(());
     }
     let chosen = app

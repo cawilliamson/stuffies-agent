@@ -193,6 +193,24 @@ pub fn create(
     })
 }
 
+/// creates an empty group directory. refuses an existing group.
+///
+/// # Errors
+///
+/// an invalid name, an existing group, or a filesystem error.
+pub fn create_group(root: &Path, group: &str) -> Result<(), ProjectError> {
+    if !valid_component(group) {
+        return Err(ProjectError::InvalidName(group.to_owned()));
+    }
+    std::fs::create_dir_all(root)?;
+    let path = root.join(group);
+    if path.exists() {
+        return Err(ProjectError::Exists(path.display().to_string()));
+    }
+    std::fs::create_dir_all(&path)?;
+    Ok(())
+}
+
 /// removes a project directory.
 ///
 /// # Errors
@@ -249,6 +267,18 @@ mod tests {
         create(root.path(), "work", "a", None).expect("create");
         std::fs::create_dir_all(root.path().join("home")).expect("dirs");
         assert_eq!(groups(root.path()), ["home", "work"]);
+    }
+
+    #[test]
+    fn a_group_can_be_created_and_is_refused_twice() {
+        let root = tempfile::tempdir().expect("tempdir");
+        create_group(root.path(), "work").expect("create group");
+        assert!(root.path().join("work").is_dir());
+        assert!(matches!(
+            create_group(root.path(), "work"),
+            Err(ProjectError::Exists(_))
+        ));
+        assert!(create_group(root.path(), "../x").is_err());
     }
 
     #[test]

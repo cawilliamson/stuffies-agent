@@ -3639,7 +3639,7 @@ fn typing_a_project_argument_lists_every_project_that_matches() {
 }
 
 #[test]
-fn a_project_picker_skips_group_headings_and_lists_add_new() {
+fn the_group_picker_lists_groups_and_create_group_then_projects() {
     let mut app = App::new("session-abcdef", "m");
     app.set_projects(
         Daemon::Local,
@@ -3650,49 +3650,54 @@ fn a_project_picker_skips_group_headings_and_lists_add_new() {
         }],
         vec!["empty".to_owned(), "work".to_owned()],
     );
-    app.open_project_picker(Daemon::Local, None);
+    app.open_group_picker(Daemon::Local, None);
     let shown = screen(&mut app, 100, 20);
     assert!(shown.contains("work"), "{shown}");
     assert!(shown.contains("empty"), "empty groups are listed: {shown}");
-    assert!(shown.contains("alpha"), "{shown}");
-    assert!(shown.contains("add new"), "{shown}");
+    assert!(shown.contains("+ create group"), "{shown}");
 
-    // down lands on the add-new row, skipping headings.
-    assert_eq!(app.on_key(key(KeyCode::Down)), Action::None);
-    assert_eq!(
-        app.on_key(key(KeyCode::Enter)),
-        Action::None,
-        "add new opens the mandatory group list"
-    );
-    assert!(
-        app.project_form.is_none(),
-        "no form before a group is chosen"
-    );
-    let group_shown = screen(&mut app, 100, 20);
-    assert!(group_shown.contains("empty"), "{group_shown}");
-    assert!(group_shown.contains("work"), "{group_shown}");
-    // choose the second group, work.
+    // choose work; the project list for that group opens with add-new.
     app.on_key(key(KeyCode::Down));
     assert_eq!(app.on_key(key(KeyCode::Enter)), Action::None);
-    let form = app
-        .project_form
-        .as_ref()
-        .expect("the form opens with a group");
-    assert_eq!(form.group, "work");
+    let projects_shown = screen(&mut app, 100, 20);
+    assert!(projects_shown.contains("alpha"), "{projects_shown}");
+    assert!(
+        projects_shown.contains("+ add new project"),
+        "{projects_shown}"
+    );
+    assert_eq!(app.pending_group.as_deref(), Some("work"));
+}
+
+#[test]
+fn an_empty_group_list_still_offers_create_group() {
+    let mut app = App::new("session-abcdef", "m");
+    app.open_group_picker(Daemon::Local, None);
+    let shown = screen(&mut app, 100, 20);
+    assert!(shown.contains("+ create group"), "{shown}");
+    assert_eq!(app.on_key(key(KeyCode::Enter)), Action::None);
+    assert!(app.group_form.is_some(), "the create-group form opens");
+    for c in "newgroup".chars() {
+        app.on_key(key(KeyCode::Char(c)));
+    }
+    assert_eq!(
+        app.on_key(key(KeyCode::Enter)),
+        Action::GroupAdd("newgroup".to_owned())
+    );
 }
 
 #[test]
 fn the_add_project_form_returns_the_group_name_and_url() {
     let mut app = App::new("session-abcdef", "m");
     app.set_projects(Daemon::Local, Vec::new(), vec!["work".to_owned()]);
-    app.open_project_picker(Daemon::Local, None);
-    let shown = screen(&mut app, 100, 20);
-    assert!(shown.contains("+ add new project"), "{shown}");
-    app.on_key(key(KeyCode::Down));
+    app.open_group_picker(Daemon::Local, None);
+    // work is the first row; choosing it shows the empty project list with add-new.
     assert_eq!(app.on_key(key(KeyCode::Enter)), Action::None);
-    // the mandatory group list opens; the only group is work.
     assert_eq!(app.on_key(key(KeyCode::Enter)), Action::None);
-    assert!(app.project_form.is_some());
+    let form = app
+        .project_form
+        .as_ref()
+        .expect("the form opens with a group");
+    assert_eq!(form.group, "work");
 
     for c in "newproj".chars() {
         app.on_key(key(KeyCode::Char(c)));
@@ -3723,7 +3728,7 @@ fn deleting_a_project_asks_for_its_name() {
         }],
         vec!["work".to_owned()],
     );
-    app.open_project_picker(Daemon::Local, None);
+    app.open_project_picker(Daemon::Local, None, "work");
     assert_eq!(app.on_key(key(KeyCode::Char('d'))), Action::None);
     let confirm = app.delete_confirm.as_ref().expect("the confirmation opens");
     assert_eq!(confirm.key, "work/alpha");

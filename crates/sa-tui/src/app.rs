@@ -1891,6 +1891,15 @@ pub struct ProjectForm {
     pub error: Option<String>,
 }
 
+/// the create-group form: just the new group's directory name.
+#[derive(Debug, Clone, Default)]
+pub struct GroupForm {
+    /// the group name being created.
+    pub name: String,
+    /// why the last enter did not submit.
+    pub error: Option<String>,
+}
+
 /// the typed confirmation before a project is deleted.
 #[derive(Debug, Clone)]
 pub struct DeleteConfirm {
@@ -1991,6 +2000,8 @@ pub enum Action {
     },
     /// the operator confirmed deleting a project, as `group/name`.
     ProjectDelete(String),
+    /// the operator submitted the create-group form.
+    GroupAdd(String),
     /// keystrokes for the open terminal.
     TermInput(Vec<u8>),
     /// leave the open terminal, stopping its shell.
@@ -2017,6 +2028,10 @@ pub struct App {
     pub picker: Option<Picker>,
     /// the add-new-project form, when it is up.
     pub project_form: Option<ProjectForm>,
+    /// the create-group form, when it is up.
+    pub group_form: Option<GroupForm>,
+    /// the group whose project list the picker is showing.
+    pub pending_group: Option<String>,
     /// the typed delete confirmation, when it is up.
     pub delete_confirm: Option<DeleteConfirm>,
     /// the daemon a project picker is choosing a swap target for, when it came from ctrl+g.
@@ -2071,7 +2086,9 @@ impl App {
             marquee: 0,
             picker: None,
             project_form: None,
+            group_form: None,
             delete_confirm: None,
+            pending_group: None,
             pending_swap: None,
             projects: std::collections::HashMap::new(),
             project_groups: std::collections::HashMap::new(),
@@ -2282,47 +2299,8 @@ impl App {
             .unwrap_or_default()
     }
 
-    /// opens the project picker for `daemon`, grouped by group with an add-new row.
-    pub fn open_project_picker(&mut self, daemon: Daemon, pending_swap: Option<Daemon>) {
-        let mut items = Vec::new();
-        let projects = self.projects.get(&daemon).cloned().unwrap_or_default();
-        let mut groups = self
-            .project_groups
-            .get(&daemon)
-            .cloned()
-            .unwrap_or_default();
-        for project in &projects {
-            if !groups.contains(&project.group) {
-                groups.push(project.group.clone());
-            }
-        }
-        groups.sort();
-        for group in groups {
-            items.push(PickerItem {
-                id: String::new(),
-                label: group.clone(),
-            });
-            for project in projects.iter().filter(|project| project.group == group) {
-                items.push(PickerItem {
-                    id: project.key(),
-                    label: format!("  {}", project.name),
-                });
-            }
-        }
-        items.push(PickerItem {
-            id: String::new(),
-            label: "add new".to_owned(),
-        });
-        items.push(PickerItem {
-            id: "__add__".to_owned(),
-            label: "  + add new project".to_owned(),
-        });
-        self.pending_swap = pending_swap;
-        self.open_picker(PickerKind::Project, "project", items);
-    }
-
-    /// opens the mandatory group list for adding a project.
-    pub fn open_group_picker(&mut self, daemon: Daemon) {
+    /// opens the group picker for `daemon`: every group plus a create-group row.
+    pub fn open_group_picker(&mut self, daemon: Daemon, pending_swap: Option<Daemon>) {
         let mut groups = self
             .project_groups
             .get(&daemon)
@@ -2334,20 +2312,48 @@ impl App {
             }
         }
         groups.sort();
-        if groups.is_empty() {
-            self.tab_mut()
-                .push(Role::Error, "no project groups on this daemon".to_owned());
-            self.touch();
-            return;
-        }
-        let items = groups
+        let mut items: Vec<PickerItem> = groups
             .into_iter()
             .map(|group| PickerItem {
                 id: group.clone(),
                 label: group,
             })
             .collect();
+        items.push(PickerItem {
+            id: "__newgroup__".to_owned(),
+            label: "+ create group".to_owned(),
+        });
+        self.pending_swap = pending_swap;
+        self.pending_group = None;
         self.open_picker(PickerKind::Group, "group", items);
+    }
+
+    /// opens the project picker for one group on `daemon`, with an add-new row.
+    pub fn open_project_picker(
+        &mut self,
+        daemon: Daemon,
+        pending_swap: Option<Daemon>,
+        group: &str,
+    ) {
+        let mut items: Vec<PickerItem> = self
+            .projects
+            .get(&daemon)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|project| project.group == group)
+            .map(|project| PickerItem {
+                id: project.key(),
+                label: project.name,
+            })
+            .collect();
+        items.push(PickerItem {
+            id: "__add__".to_owned(),
+            label: "+ add new project".to_owned(),
+        });
+        self.pending_swap = pending_swap;
+        self.pending_group = Some(group.to_owned());
+        self.open_picker(PickerKind::Project, format!("project · {group}"), items);
     }
 
     /// opens a picker over the interface, replacing any that is already up.
@@ -2452,18 +2458,24 @@ impl App {
             PickerKind::Resume => Action::ResumePicked(id),
             PickerKind::Effort => Action::EffortPicked(id),
             PickerKind::Project if id == "__add__" => {
-                let daemon = self.pending_swap.unwrap_or_else(|| self.tab().daemon);
-                self.open_group_picker(daemon);
-                Action::None
-            }
-            PickerKind::Project => Action::ProjectPicked(id),
-            PickerKind::Group => {
                 self.project_form = Some(ProjectForm {
-                    group: id,
+                    group: self.pending_group.clone().unwrap_or_default(),
                     field: 0,
                     ..ProjectForm::default()
                 });
                 self.touch();
+                Action::None
+            }
+            PickerKind::Project => Action::ProjectPicked(id),
+            PickerKind::Group if id == "__newgroup__" => {
+                self.group_form = Some(GroupForm::default());
+                self.touch();
+                Action::None
+            }
+            PickerKind::Group => {
+                let daemon = self.pending_swap.unwrap_or_else(|| self.tab().daemon);
+                let pending = self.pending_swap;
+                self.open_project_picker(daemon, pending, &id);
                 Action::None
             }
         })
@@ -2649,7 +2661,9 @@ impl App {
             KeyCode::Esc => {
                 self.picker = None;
                 self.pending_swap = None;
+                self.pending_group = None;
                 self.project_form = None;
+                self.group_form = None;
                 self.delete_confirm = None;
                 self.touch();
                 Action::None
@@ -2710,6 +2724,46 @@ impl App {
                 self.project_form = None;
                 self.touch();
                 Action::ProjectAdd { group, name, url }
+            }
+            _ => Action::None,
+        }
+    }
+
+    /// keys while the create-group form is open.
+    fn on_group_form_key(&mut self, key: KeyEvent) -> Action {
+        let Some(form) = self.group_form.as_mut() else {
+            return Action::None;
+        };
+        match key.code {
+            KeyCode::Esc => {
+                self.group_form = None;
+                let daemon = self.pending_swap.unwrap_or_else(|| self.tab().daemon);
+                let pending = self.pending_swap;
+                self.open_group_picker(daemon, pending);
+                Action::None
+            }
+            KeyCode::Backspace => {
+                form.name.pop();
+                form.error = None;
+                self.touch();
+                Action::None
+            }
+            KeyCode::Char(c) => {
+                form.name.push(c);
+                form.error = None;
+                self.touch();
+                Action::None
+            }
+            KeyCode::Enter => {
+                let name = form.name.trim().to_owned();
+                if name.is_empty() || name.contains('/') {
+                    form.error = Some("enter a plain group name".to_owned());
+                    self.touch();
+                    return Action::None;
+                }
+                self.group_form = None;
+                self.touch();
+                Action::GroupAdd(name)
             }
             _ => Action::None,
         }
@@ -2851,6 +2905,9 @@ impl App {
     pub fn on_key(&mut self, key: KeyEvent) -> Action {
         if self.confirm.is_some() {
             return self.on_confirm_key(key);
+        }
+        if self.group_form.is_some() {
+            return self.on_group_form_key(key);
         }
         if self.delete_confirm.is_some() {
             return self.on_delete_confirm_key(key);

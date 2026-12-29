@@ -88,12 +88,12 @@ that project the swap says so and offers that host's project list to choose from
 adding a project from a git url. Nothing about the old host's history carries over, and the
 session it left behind stays where it was, still a tab if you go back.
 
-`/project` lists the projects on the active tab's daemon, grouped by group (empty groups
-included), with an `Add New` row that first makes the operator pick a group from that daemon's
-group list, then takes a project name and an optional repository url; `/project <group>/<name>`
-switches directly and tab-completes like a directory would. In the project picker `d` deletes
-the selected project after the operator types its directory name to confirm; the daemon refuses
-while an active session still works in it. `/projects` prints the same grouped list as text.
+`/project` opens the active tab's daemon's group list, with a `<Create Group>` row even when
+the list is empty. Picking a group shows that group's projects with an `Add New` row that takes
+a project name and an optional repository url; `d` deletes the selected project after the operator
+types its directory name to confirm, and the daemon refuses while an active session still works
+in it. `/project <group>/<name>` switches directly and tab-completes like a directory would.
+`/projects` prints the grouped list as text.
 
 This is the ordinary way to use `sa` across machines, not an escape hatch, because the work
 stays on the daemon's host: the client attaches, shows the transcript and sends the prompt.

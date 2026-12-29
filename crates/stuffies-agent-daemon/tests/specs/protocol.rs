@@ -530,7 +530,8 @@ async fn a_silent_connection_is_closed() {
 /// `-32601`. ```text checkpoint.list      checkpoint.rewind   events.replay        events.subscribe
 /// events.unsubscribe   goal.set            goal.status          goal.stop hello
 /// lsp.list            mcp.list             model.effort model.list           model.select
-/// ping project.add     project.delete      project.list         session.attach
+/// ping project.add     project.delete      project.group.add    project.list
+/// session.attach
 /// session.create      session.cwd          session.delete
 /// session.list        session.rename       session.restore session.usage        term.close
 /// term.input          term.open            term.resize          turn.cancel turn.dequeue
@@ -555,7 +556,8 @@ async fn a_dropped_method_is_an_unknown_method() {
 /// `-32601`. ```text checkpoint.list      checkpoint.rewind   events.replay        events.subscribe
 /// events.unsubscribe   goal.set            goal.status          goal.stop hello
 /// lsp.list            mcp.list             model.effort model.list           model.select
-/// ping project.add     project.delete      project.list         session.attach
+/// ping project.add     project.delete      project.group.add    project.list
+/// session.attach
 /// session.create      session.cwd          session.delete
 /// session.list        session.rename       session.restore session.usage        term.close
 /// term.input          term.open            term.resize          turn.cancel turn.dequeue

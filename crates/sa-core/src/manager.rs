@@ -682,6 +682,11 @@ impl Manager {
         crate::project::create(&self.config.projects_dir, group, name, url)
     }
 
+    /// creates an empty project group directory on this host.
+    pub fn add_group(&self, group: &str) -> Result<(), crate::project::ProjectError> {
+        crate::project::create_group(&self.config.projects_dir, group)
+    }
+
     /// deletes a project directory, refusing while an active session works in it.
     pub fn delete_project(
         &self,
