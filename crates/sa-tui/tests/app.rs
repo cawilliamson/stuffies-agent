@@ -361,7 +361,7 @@ fn the_status_bar_shows_the_working_directory_rate_and_tokens() {
     app.tab_mut().status.context_tokens = 32_000;
     app.tab_mut().status.context_limit = 128_000;
     let screen = screen(&mut app, 160, 24);
-    assert!(screen.contains("work/project"), "{screen}");
+    assert!(screen.contains("local:work/project"), "{screen}");
     assert!(screen.contains("0.0 t/s"), "{screen}");
     // the token counts gave way to a context meter.
     assert!(screen.contains("25%"), "{screen}");
@@ -2117,7 +2117,10 @@ fn the_status_bar_shows_the_working_directory_not_the_session_id() {
         .skip(23 * width)
         .map(ratatui::buffer::Cell::symbol)
         .collect();
-    assert!(status.contains("work/project"), "status row:\n{status}");
+    assert!(
+        status.contains("local:work/project"),
+        "status row:\n{status}"
+    );
     assert!(
         !status.contains("session-"),
         "the session id belongs to the tab strip, not the status row:\n{status}"
@@ -2202,11 +2205,14 @@ fn the_strip_and_bar_name_the_daemon_a_tab_is_on() {
     app.tab_mut().cwd = "/work/remote-thing".to_owned();
     app.tab_mut().daemon = Daemon::Remote;
 
-    // one daemon is the whole world: saying so on every tab would only cost cells.
+    // with one daemon the strip omits the host tag, but the path still names the host.
     let alone = strip(&mut app, 80);
     assert!(!alone.contains("1L"), "no tag with one daemon:\n{alone}");
     let lone_bar = pane(&mut app, 160, 24);
-    assert!(!lone_bar.contains(" local "), "{lone_bar}");
+    assert!(
+        lone_bar.contains("remote:remote-thing"),
+        "the path carries the host even alone:\n{lone_bar}"
+    );
 
     app.daemons = vec![Daemon::Local, Daemon::Remote];
     let both = strip(&mut app, 80);
@@ -2214,8 +2220,8 @@ fn the_strip_and_bar_name_the_daemon_a_tab_is_on() {
     assert!(both.contains("2R"), "the remote tab is tagged:\n{both}");
     let screen = pane(&mut app, 160, 24);
     assert!(
-        screen.contains(" remote "),
-        "the bar names the active tab's daemon:\n{screen}"
+        screen.contains("remote:remote-thing"),
+        "the path names the active tab's daemon:\n{screen}"
     );
 }
 

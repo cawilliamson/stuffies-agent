@@ -157,10 +157,11 @@ fn a_projects_roots_are_global_then_group_then_project() {
         roots,
         [
             context.clone(),
+            context.join("_global"),
             context.join("work"),
             context.join("work").join("sa"),
         ],
-        "global, group, project"
+        "global, _global, group, project"
     );
 }
 
@@ -186,6 +187,25 @@ fn group_and_project_context_files_are_both_injected() {
 }
 
 #[test]
+fn the_global_layer_is_read_from_context_global_first() {
+    let app = tempfile::tempdir().expect("app");
+    let projects = app.path().join("projects");
+    let context = app.path().join("context");
+    let project = projects.join("work").join("sa");
+    std::fs::create_dir_all(&project).expect("dirs");
+    std::fs::create_dir_all(context.join("_global")).expect("dirs");
+    std::fs::write(context.join("_global").join("AGENTS.md"), "global").expect("write");
+
+    let roots = context_roots_in(&project, &projects, &context);
+    let bodies: Vec<String> = roots
+        .iter()
+        .flat_map(|root| context_files_in(std::slice::from_ref(root)))
+        .map(|file| file.body)
+        .collect();
+    assert_eq!(bodies, ["global"]);
+}
+
+#[test]
 fn a_directory_outside_projects_sees_only_global_context() {
     let app = tempfile::tempdir().expect("app");
     let projects = app.path().join("projects");
@@ -194,7 +214,7 @@ fn a_directory_outside_projects_sees_only_global_context() {
     let elsewhere = tempfile::tempdir().expect("outside");
 
     let roots = context_roots_in(elsewhere.path(), &projects, &context);
-    assert_eq!(roots, [context]);
+    assert_eq!(roots, [context.clone(), context.join("_global")]);
 }
 
 #[test]

@@ -4,6 +4,7 @@ expression: redacted
 ---
 context roots, global then group then project:
   [TMP]/app/context
+  [TMP]/app/context/_global
   [TMP]/app/context/work
   [TMP]/app/context/work/demo
 

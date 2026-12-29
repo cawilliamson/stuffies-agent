@@ -25,4 +25,4 @@ expression: done
 ╭ ⠋ thinking… ─────────────────────────────────────────────────────────────────────────────────────────────────────────╮
 │                                                                                                                      │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
-    m   0.0 t/s  0 tokens                          esc interrupt · alt+enter after · alt+up queue · ctrl+x expand
+ local:   m   0.0 t/s  0 tokens                    esc interrupt · alt+enter after · alt+up queue · ctrl+x expand

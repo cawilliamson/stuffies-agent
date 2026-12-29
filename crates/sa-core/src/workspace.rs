@@ -76,7 +76,7 @@ pub struct ContextFile {
 
 /// the context roots that apply to a workspace: global, its group, then the project itself.
 ///
-/// the roots are `<context_root>`, `<context_root>/<group>` and
+/// the roots are `<context_root>`, `<context_root>/_global`, `<context_root>/<group>` and
 /// `<context_root>/<group>/<name>`, so group-wide material layers over global material and a
 /// project's own layers over both. a directory outside the projects root sees only global.
 #[must_use]
@@ -95,7 +95,7 @@ pub fn context_roots_in(
     projects_root: &Path,
     context_root: &Path,
 ) -> Vec<PathBuf> {
-    let mut roots = vec![context_root.to_path_buf()];
+    let mut roots = vec![context_root.to_path_buf(), context_root.join("_global")];
     if let Some(project) = crate::project::containing(projects_root, workspace) {
         roots.push(context_root.join(&project.group));
         roots.push(context_root.join(&project.group).join(&project.name));

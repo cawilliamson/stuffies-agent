@@ -14,8 +14,9 @@ Build with `cargo build`, test with `cargo test`, and run the full gate with `./
 Configuration is daemon-local under `$XDG_CONFIG_HOME/stuffies-agent`; nothing is written into a
 workspace. Projects and their context live under `$SA_DIR`, which defaults to
 `$XDG_DATA_HOME/stuffies-agent`: `$SA_DIR/projects/<group>/<name>` is the only tree a session may
-work in, and `$SA_DIR/context/` holds global context, `$SA_DIR/context/<group>/` group context and
-`$SA_DIR/context/<group>/<name>/` project context, each with the same `skills/` layout. The file
+work in, and `$SA_DIR/context/_global/` (or the context root itself) holds global context,
+`$SA_DIR/context/<group>/` group context and `$SA_DIR/context/<group>/<name>/` project
+context, each with the same `skills/` layout. The file
 tools and the shell's working directory are confined to the session's project; a command run in
 the shell is not sandboxed.
 

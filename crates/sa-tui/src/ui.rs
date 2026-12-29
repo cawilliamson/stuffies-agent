@@ -739,16 +739,8 @@ pub fn status_bar(app: &App, width: u16) -> Line<'static> {
     // each segment is its own styled spans plus the colour the separator before the next
     // one leaves in. most segments are one span; the meter is three.
     let mut segments: Vec<(Vec<Span<'static>>, Color)> = Vec::new();
-    // which host this tab's files are on, first because it qualifies everything after it.
-    if app.multi_daemon() {
-        let (ink, track) = match tab.daemon {
-            app::Daemon::Local => (Color::Rgb(0xd8, 0xd8, 0xd8), Color::Rgb(0x3a, 0x3f, 0x48)),
-            app::Daemon::Remote => (Color::Rgb(0xe6, 0xd8, 0xff), Color::Rgb(0x45, 0x36, 0x66)),
-        };
-        segments.push(segment(format!(" {} ", tab.daemon.name()), ink, track));
-    }
     segments.push(segment(
-        format!(" {} ", app::project_label(&tab.cwd)),
+        format!(" {}:{} ", tab.daemon.name(), app::project_label(&tab.cwd)),
         Color::Rgb(0xd8, 0xd8, 0xd8),
         TRACK,
     ));
