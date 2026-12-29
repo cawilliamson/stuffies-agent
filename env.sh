@@ -18,4 +18,4 @@ export SA_MODEL=deepseek-v4-1-flash-1214
 
 echo "sa env: ${SA_MODEL:-unset} @ ${OPENAI_API_ENDPOINT:-unset}"
 echo "  ./target/debug/stuffies-agent-daemon &"
-echo "  cd /some/repo && $PWD/target/debug/sa attach"
+echo "  $PWD/target/debug/sa attach"

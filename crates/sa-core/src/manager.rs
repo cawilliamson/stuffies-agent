@@ -130,6 +130,10 @@ pub struct ManagerConfig {
     pub checkpoint_dir: PathBuf,
     /// where tool output too long for the context is kept whole.
     pub spill_dir: PathBuf,
+    /// the root every session directory must live under, `<app_dir>/projects`.
+    pub projects_dir: PathBuf,
+    /// the context root, `<app_dir>/context`.
+    pub context_dir: PathBuf,
     /// the deadline in seconds for one turn.
     pub turn_timeout_secs: u64,
     /// the deadline in seconds for one tool call. a call that runs past it is stopped and the
@@ -420,7 +424,7 @@ impl Manager {
         let id = uuid::Uuid::new_v4().to_string();
         // an explicit title is the operator's choice and is never overwritten by the model.
         let titled = title.is_some();
-        let canonical = std::fs::canonicalize(cwd).unwrap_or_else(|_| PathBuf::from(cwd));
+        let canonical = self.project_dir(cwd)?;
         let row = self.store.create_session(&NewSession {
             id: id.clone(),
             title: title.unwrap_or_else(|| default_title(&canonical)),
@@ -627,9 +631,8 @@ impl Manager {
         Ok(sessions)
     }
 
-    /// repoints a session at another directory. tools and context follow it from the next
-    /// turn, so this is the whole of "change where this tab works".
-    pub fn set_cwd(&self, id: &str, cwd: &str) -> Result<String, ManagerError> {
+    /// resolves a directory to a real path inside the project root, refusing anything else.
+    fn project_dir(&self, cwd: &str) -> Result<PathBuf, ManagerError> {
         let canonical = std::fs::canonicalize(cwd).map_err(|err| {
             ManagerError::Rpc(RpcError::new(code::INVALID_PARAMS, format!("{cwd}: {err}")))
         })?;
@@ -639,6 +642,83 @@ impl Manager {
                 format!("not a directory: {cwd}"),
             )));
         }
+        if crate::project::containing(&self.config.projects_dir, &canonical).is_none() {
+            return Err(ManagerError::Rpc(RpcError::new(
+                code::INVALID_PARAMS,
+                format!(
+                    "{cwd} is not a project: projects live under {}",
+                    self.config.projects_dir.display()
+                ),
+            )));
+        }
+        Ok(canonical)
+    }
+
+    /// the projects root this daemon works under.
+    #[must_use]
+    pub fn projects_dir(&self) -> &std::path::Path {
+        &self.config.projects_dir
+    }
+
+    /// every project on this host, grouped and sorted.
+    #[must_use]
+    pub fn list_projects(&self) -> Vec<crate::project::Project> {
+        crate::project::list(&self.config.projects_dir)
+    }
+
+    /// every project group on this host, sorted, including empty groups.
+    #[must_use]
+    pub fn project_groups(&self) -> Vec<String> {
+        crate::project::groups(&self.config.projects_dir)
+    }
+
+    /// creates a project, cloning `url` when one is given.
+    pub fn add_project(
+        &self,
+        group: &str,
+        name: &str,
+        url: Option<&str>,
+    ) -> Result<crate::project::Project, crate::project::ProjectError> {
+        crate::project::create(&self.config.projects_dir, group, name, url)
+    }
+
+    /// deletes a project directory, refusing while an active session works in it.
+    pub fn delete_project(
+        &self,
+        group: &str,
+        name: &str,
+    ) -> Result<(), crate::project::ProjectError> {
+        let key = format!("{group}/{name}");
+        let path = crate::project::project_path(&self.config.projects_dir, group, name);
+        let root = std::fs::canonicalize(&self.config.projects_dir)
+            .unwrap_or_else(|_| self.config.projects_dir.clone());
+        let path = std::fs::canonicalize(&path).unwrap_or(path);
+        let sessions = self.list_sessions(false).map_err(|err| {
+            crate::project::ProjectError::Io(std::io::Error::other(err.to_string()))
+        })?;
+        let in_use = sessions
+            .iter()
+            .filter(|session| {
+                let cwd = std::fs::canonicalize(&session.cwd)
+                    .unwrap_or_else(|_| PathBuf::from(&session.cwd));
+                cwd.starts_with(&path) && cwd.starts_with(&root)
+            })
+            .count();
+        if in_use > 0 {
+            return Err(crate::project::ProjectError::InUse(in_use));
+        }
+        crate::project::delete(&self.config.projects_dir, group, name).map_err(|err| match err {
+            crate::project::ProjectError::NotFound(_) => {
+                crate::project::ProjectError::NotFound(key)
+            }
+            other => other,
+        })
+    }
+
+    /// repoints a session at another directory. tools and context follow it from the next
+    /// turn, so this is the whole of "change where this tab works".
+    pub fn set_cwd(&self, id: &str, cwd: &str) -> Result<String, ManagerError> {
+        let canonical = self.project_dir(cwd)?;
         let path = canonical.display().to_string();
         self.store.set_session_cwd(id, &path)?;
         self.append(id, kinds::SESSION_CWD, &json!({"cwd": path}))?;
@@ -647,11 +727,16 @@ impl Manager {
         Ok(path)
     }
 
+    /// the context roots that apply to a working directory on this daemon.
+    fn context_roots(&self, cwd: &std::path::Path) -> Vec<PathBuf> {
+        crate::workspace::context_roots_in(cwd, &self.config.projects_dir, &self.config.context_dir)
+    }
+
     /// records which context files a working directory provides. this is the list the model
     /// is given, so it is read from the same place the turn reads it.
     fn announce_context(&self, session_id: &str, cwd: &str) -> Result<(), ManagerError> {
         let groups: Vec<serde_json::Value> =
-            crate::workspace::context_listing(std::path::Path::new(cwd), None)
+            crate::workspace::context_listing_in(&self.context_roots(std::path::Path::new(cwd)))
                 .into_iter()
                 .map(|group| {
                     let files: Vec<serde_json::Value> = group
@@ -1136,9 +1221,9 @@ impl Manager {
             workspace: workspace.display().to_string(),
             history,
             compaction_summary,
-            // the daemon's own cwd belongs to no session, so only the workspace and its
-            // deployed config dir are searched.
-            context: crate::workspace::context(&workspace, None),
+            // the daemon's own cwd belongs to no session, so only the project's context
+            // roots are searched.
+            context: crate::workspace::context_for_roots(&self.context_roots(&workspace)),
             images,
             max_tokens: self.config.max_tokens,
             // the value recorded with the turn, so the log and the request agree.

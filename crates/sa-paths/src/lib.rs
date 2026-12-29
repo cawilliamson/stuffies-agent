@@ -51,3 +51,33 @@ pub fn state_dir() -> PathBuf {
 pub fn identity_path() -> PathBuf {
     state_dir().join("identity.key")
 }
+
+/// the user's sa directory, `$XDG_DATA_HOME/stuffies-agent`, overridden by `SA_DIR`.
+///
+/// this is where projects and their context live: the only tree the daemon works inside.
+#[must_use]
+pub fn app_dir() -> PathBuf {
+    std::env::var_os("SA_DIR").map_or_else(
+        || {
+            directories::BaseDirs::new()
+                .map_or_else(
+                    || PathBuf::from("/tmp"),
+                    |dirs| dirs.data_dir().to_path_buf(),
+                )
+                .join("stuffies-agent")
+        },
+        PathBuf::from,
+    )
+}
+
+/// the projects root, `<app_dir>/projects`. each project is `<group>/<name>` under it.
+#[must_use]
+pub fn projects_dir() -> PathBuf {
+    app_dir().join("projects")
+}
+
+/// the context root, `<app_dir>/context`. global, group and project material live here.
+#[must_use]
+pub fn context_dir() -> PathBuf {
+    app_dir().join("context")
+}

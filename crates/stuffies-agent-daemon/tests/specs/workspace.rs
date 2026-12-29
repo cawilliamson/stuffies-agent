@@ -85,8 +85,8 @@ pub(crate) fn the_state_is_outside(world: &mut Spec) {
 }
 
 pub(crate) fn a_repository_with_agents_md(world: &mut Spec) {
-    world.write_file("AGENTS.md", "# rules\nbe terse\n");
-    let context = sa_core::workspace::context_files(&world.root(), None);
+    world.write_context("AGENTS.md", "# rules\nbe terse\n");
+    let context = sa_core::workspace::context_files_in(&[world.project_context_dir()]);
     world.rendered = Some(
         context
             .iter()
@@ -99,12 +99,15 @@ pub(crate) fn a_repository_with_agents_md(world: &mut Spec) {
 pub(crate) fn the_context_is_injected(world: &mut Spec) {
     let injected = world.rendered.clone().unwrap_or_default();
     assert!(injected.contains("AGENTS.md"), "{injected}");
-    assert_eq!(world.read_file("AGENTS.md"), "# rules\nbe terse\n");
+    assert_eq!(
+        std::fs::read_to_string(world.project_context_dir().join("AGENTS.md")).expect("read"),
+        "# rules\nbe terse\n"
+    );
 }
 
 pub(crate) fn a_directory_without_context(world: &mut Spec) {
     world.ensure_dir();
-    let context = sa_core::workspace::context_files(&world.root(), None);
+    let context = sa_core::workspace::context_files_in(&[world.project_context_dir()]);
     world.rendered = Some(
         context
             .iter()
@@ -121,12 +124,16 @@ pub(crate) fn nothing_is_written(world: &mut Spec) {
 
 pub(crate) fn two_levels_of_context(world: &mut Spec) {
     let root = world.ensure_dir();
-    let home = root.join("home");
-    let workspace = home.join("proj");
-    std::fs::create_dir_all(&workspace).expect("mkdir");
-    std::fs::write(home.join("AGENTS.md"), "home rules\n").expect("write");
-    std::fs::write(workspace.join("AGENTS.md"), "repo rules\n").expect("write");
-    let groups = sa_core::workspace::context_listing_in(&workspace, None, &home);
+    let projects = world.projects_root();
+    let context = world.context_root();
+    let project = sa_core::project::containing(&projects, &root).expect("project");
+    let group_dir = context.join(&project.group);
+    let project_dir = group_dir.join(&project.name);
+    std::fs::create_dir_all(&project_dir).expect("mkdir");
+    std::fs::write(group_dir.join("AGENTS.md"), "group rules\n").expect("write");
+    std::fs::write(project_dir.join("AGENTS.md"), "project rules\n").expect("write");
+    let roots = sa_core::workspace::context_roots_in(&root, &projects, &context);
+    let groups = sa_core::workspace::context_listing_in(&roots);
     let with_agents = groups
         .iter()
         .filter(|group| {
@@ -143,12 +150,12 @@ pub(crate) fn both_are_injected(world: &mut Spec) {
     assert_eq!(
         world.rendered.as_deref(),
         Some("2|2"),
-        "the parent's and the child's rules were not both read"
+        "the group's and the project's rules were not both read"
     );
 }
 
 pub(crate) fn a_session_with_context(world: &mut Spec) {
-    world.write_file("AGENTS.md", "# rules\n");
+    world.write_context("AGENTS.md", "# rules\n");
     world.ensure_session();
 }
 

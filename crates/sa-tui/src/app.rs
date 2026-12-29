@@ -297,10 +297,11 @@ model
   /model <name> — switch the model for this tab; tab completes the served models
 
 workspace
-  /checkpoints — list this workspace's checkpoints, newest first
-  /cwd <dir> (alias /cd) — change the working directory; tab completes directories
+  /checkpoints — list this project's checkpoints, newest first
+  /project [group/name] — switch project; bare opens the project picker
+  /projects — list the projects on this daemon
   /pwd — print the working directory
-  /rewind <id> — restore the workspace to a checkpoint
+  /rewind <id> — restore the project to a checkpoint
 
 servers
   /lsp — list the language servers, whether each is installed, and whether it is running
@@ -380,7 +381,7 @@ pub fn present_participle(tool: &str) -> String {
 
 /// which daemon a tab is attached to. both run this same program on different hosts, so
 /// this is what decides where the tab's files are.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Daemon {
     /// the daemon on this machine, reached over its unix socket.
     #[default]
@@ -889,30 +890,6 @@ impl Tab {
         true
     }
 
-    /// completes the directory named in `/cwd`. returns true when the text changed.
-    fn complete_cwd(&mut self) -> bool {
-        if self.daemon != Daemon::Local {
-            return false;
-        }
-        let text = self.input_text();
-        let Some(arg) = cwd_arg(&text) else {
-            return false;
-        };
-        let Some(completed) = complete_dir_token(arg) else {
-            return false;
-        };
-        // the completion keeps whichever spelling the operator is using.
-        let command = if text.starts_with("/cd ") {
-            "/cd"
-        } else {
-            "/cwd"
-        };
-        let new_text = format!("{command} {completed}");
-        self.set_input(&new_text);
-        self.cursor_to_end();
-        true
-    }
-
     /// inserts a line break at the cursor without sending, so a prompt can be composed over
     /// several lines.
     fn insert_newline(&mut self) -> Action {
@@ -985,23 +962,6 @@ impl Tab {
         (lines, line, column)
     }
 
-    /// the completion offered for `/cwd`, drawn dimmed after the cursor. only when the
-    /// answer is unambiguous: otherwise [`Self::cwd_suggestions`] lists the choices.
-    #[must_use]
-    pub fn suggestion(&self) -> Option<String> {
-        let text = self.input_text();
-        if self.cursor_offset() != text.chars().count() {
-            return None;
-        }
-        let arg = cwd_arg(&text)?;
-        let matches = dir_matches(arg);
-        if matches.len() != 1 {
-            return None;
-        }
-        let rest = matches.first()?.strip_prefix(arg)?.to_owned();
-        (!rest.is_empty()).then_some(rest)
-    }
-
     /// the candidates that could complete the argument of `command` being typed. the
     /// candidates are the endpoint's, so they are passed in rather than looked up here.
     fn argument_suggestions(&self, command: &str, candidates: &[String]) -> Vec<String> {
@@ -1033,26 +993,16 @@ impl Tab {
         self.argument_suggestions("/model", models)
     }
 
-    /// the directories that could complete the `/cwd` argument being typed, in the form the
-    /// operator is using. this is the list shown while typing.
+    /// the projects that could complete the `/project` argument being typed.
     #[must_use]
-    pub fn cwd_suggestions(&self) -> Vec<String> {
-        let text = self.input_text();
-        if self.cursor_offset() != text.chars().count() {
-            return Vec::new();
-        }
-        let Some(arg) = cwd_arg(&text) else {
-            return Vec::new();
-        };
-        let mut matches = dir_matches(arg);
-        matches.truncate(SUGGESTION_LIMIT);
-        matches
+    pub fn project_suggestions(&self, projects: &[String]) -> Vec<String> {
+        self.argument_suggestions("/project", projects)
     }
 
-    /// whether the composer holds the `/cwd` command, whose argument is always a directory.
+    /// whether the composer is typing the argument of `/project`.
     #[must_use]
-    pub fn is_cwd_command(&self) -> bool {
-        cwd_arg(&self.input_text()).is_some()
+    pub fn is_project_command(&self) -> bool {
+        command_arg(&self.input_text(), "/project").is_some()
     }
 
     /// whether the composer is typing the argument of `/effort`.
@@ -1094,6 +1044,11 @@ impl Tab {
     /// completes `/model` to the only model it can mean, or to their shared prefix.
     pub fn complete_model(&mut self, models: &[String]) -> bool {
         self.complete_argument("/model", models)
+    }
+
+    /// completes `/project` to the only project it can mean, or to their shared prefix.
+    pub fn complete_project(&mut self, projects: &[String]) -> bool {
+        self.complete_argument("/project", projects)
     }
 
     /// queues the text for after the running turn, as alt+enter does in pi.
@@ -1901,6 +1856,54 @@ pub fn git_head(cwd: &str) -> Option<String> {
     }
 }
 
+/// one project the operator can select, as its group and directory name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectItem {
+    /// the group directory, e.g. `work`.
+    pub group: String,
+    /// the project directory, e.g. `stuffies-agent`.
+    pub name: String,
+    /// where the project lives on its daemon's host.
+    pub path: String,
+}
+
+impl ProjectItem {
+    /// the `group/name` key the interface uses.
+    #[must_use]
+    pub fn key(&self) -> String {
+        format!("{}/{}", self.group, self.name)
+    }
+}
+
+/// the add-new-project form: a group chosen from the daemon's list, a project name and an
+/// optional git url.
+#[derive(Debug, Clone, Default)]
+pub struct ProjectForm {
+    /// the group the project belongs to, chosen from the group list.
+    pub group: String,
+    /// the project directory name.
+    pub name: String,
+    /// the optional repository url to clone from.
+    pub url: String,
+    /// which field the keys edit: 0 for the name, 1 for the url.
+    pub field: usize,
+    /// why the last enter did not submit.
+    pub error: Option<String>,
+}
+
+/// the typed confirmation before a project is deleted.
+#[derive(Debug, Clone)]
+pub struct DeleteConfirm {
+    /// the `group/name` being deleted.
+    pub key: String,
+    /// the project directory name the operator must type to confirm.
+    pub name: String,
+    /// what the operator has typed so far.
+    pub typed: String,
+    /// why the last enter did not confirm.
+    pub error: Option<String>,
+}
+
 /// one selectable row in a picker.
 #[derive(Debug, Clone)]
 pub struct PickerItem {
@@ -1917,6 +1920,10 @@ pub enum PickerKind {
     Resume,
     /// a reasoning effort level for this tab.
     Effort,
+    /// a project on the tab's daemon.
+    Project,
+    /// a group to add a new project under.
+    Group,
 }
 
 /// a list the operator chooses from, drawn over the interface.
@@ -1971,6 +1978,19 @@ pub enum Action {
     ResumePicked(String),
     /// the operator chose a reasoning effort level.
     EffortPicked(String),
+    /// the operator chose a project, as `group/name`.
+    ProjectPicked(String),
+    /// the operator submitted the add-new-project form.
+    ProjectAdd {
+        /// the group the project belongs to.
+        group: String,
+        /// the project directory name.
+        name: String,
+        /// the optional repository url to clone from.
+        url: String,
+    },
+    /// the operator confirmed deleting a project, as `group/name`.
+    ProjectDelete(String),
     /// keystrokes for the open terminal.
     TermInput(Vec<u8>),
     /// leave the open terminal, stopping its shell.
@@ -1995,6 +2015,16 @@ pub struct App {
     pub marquee: usize,
     /// the open picker, if any. keys route to it while it is up.
     pub picker: Option<Picker>,
+    /// the add-new-project form, when it is up.
+    pub project_form: Option<ProjectForm>,
+    /// the typed delete confirmation, when it is up.
+    pub delete_confirm: Option<DeleteConfirm>,
+    /// the daemon a project picker is choosing a swap target for, when it came from ctrl+g.
+    pub pending_swap: Option<Daemon>,
+    /// each daemon's projects, as last listed, for completion.
+    pub projects: std::collections::HashMap<Daemon, Vec<ProjectItem>>,
+    /// each daemon's project groups, including empty groups.
+    pub project_groups: std::collections::HashMap<Daemon, Vec<String>>,
     /// the question awaiting a yes/no answer, if any. keys route to it while it is up.
     pub confirm: Option<String>,
     /// the terminal's image protocol, resolved once at startup. none means the terminal
@@ -2040,6 +2070,11 @@ impl App {
             marquee_tab: None,
             marquee: 0,
             picker: None,
+            project_form: None,
+            delete_confirm: None,
+            pending_swap: None,
+            projects: std::collections::HashMap::new(),
+            project_groups: std::collections::HashMap::new(),
             confirm: None,
             image_picker: None,
             shift_held: false,
@@ -2227,6 +2262,94 @@ impl App {
         }
     }
 
+    /// records the projects and groups one daemon reported.
+    pub fn set_projects(
+        &mut self,
+        daemon: Daemon,
+        projects: Vec<ProjectItem>,
+        groups: Vec<String>,
+    ) {
+        self.projects.insert(daemon, projects);
+        self.project_groups.insert(daemon, groups);
+    }
+
+    /// the `group/name` keys of one daemon's projects, for completion.
+    #[must_use]
+    pub fn project_keys(&self, daemon: Daemon) -> Vec<String> {
+        self.projects
+            .get(&daemon)
+            .map(|projects| projects.iter().map(ProjectItem::key).collect())
+            .unwrap_or_default()
+    }
+
+    /// opens the project picker for `daemon`, grouped by group with an add-new row.
+    pub fn open_project_picker(&mut self, daemon: Daemon, pending_swap: Option<Daemon>) {
+        let mut items = Vec::new();
+        let projects = self.projects.get(&daemon).cloned().unwrap_or_default();
+        let mut groups = self
+            .project_groups
+            .get(&daemon)
+            .cloned()
+            .unwrap_or_default();
+        for project in &projects {
+            if !groups.contains(&project.group) {
+                groups.push(project.group.clone());
+            }
+        }
+        groups.sort();
+        for group in groups {
+            items.push(PickerItem {
+                id: String::new(),
+                label: group.clone(),
+            });
+            for project in projects.iter().filter(|project| project.group == group) {
+                items.push(PickerItem {
+                    id: project.key(),
+                    label: format!("  {}", project.name),
+                });
+            }
+        }
+        items.push(PickerItem {
+            id: String::new(),
+            label: "add new".to_owned(),
+        });
+        items.push(PickerItem {
+            id: "__add__".to_owned(),
+            label: "  + add new project".to_owned(),
+        });
+        self.pending_swap = pending_swap;
+        self.open_picker(PickerKind::Project, "project", items);
+    }
+
+    /// opens the mandatory group list for adding a project.
+    pub fn open_group_picker(&mut self, daemon: Daemon) {
+        let mut groups = self
+            .project_groups
+            .get(&daemon)
+            .cloned()
+            .unwrap_or_default();
+        for project in self.projects.get(&daemon).cloned().unwrap_or_default() {
+            if !groups.contains(&project.group) {
+                groups.push(project.group);
+            }
+        }
+        groups.sort();
+        if groups.is_empty() {
+            self.tab_mut()
+                .push(Role::Error, "no project groups on this daemon".to_owned());
+            self.touch();
+            return;
+        }
+        let items = groups
+            .into_iter()
+            .map(|group| PickerItem {
+                id: group.clone(),
+                label: group,
+            })
+            .collect();
+        self.open_picker(PickerKind::Group, "group", items);
+    }
+
     /// opens a picker over the interface, replacing any that is already up.
     pub fn open_picker(
         &mut self,
@@ -2234,11 +2357,15 @@ impl App {
         title: impl Into<String>,
         items: Vec<PickerItem>,
     ) {
+        let selected = items
+            .iter()
+            .position(|item| !item.id.is_empty())
+            .unwrap_or(0);
         self.picker = Some(Picker {
             kind,
             title: title.into(),
             items,
-            selected: 0,
+            selected,
         });
         self.touch();
     }
@@ -2324,13 +2451,28 @@ impl App {
         picked.map_or(Action::None, |(kind, id)| match kind {
             PickerKind::Resume => Action::ResumePicked(id),
             PickerKind::Effort => Action::EffortPicked(id),
+            PickerKind::Project if id == "__add__" => {
+                let daemon = self.pending_swap.unwrap_or_else(|| self.tab().daemon);
+                self.open_group_picker(daemon);
+                Action::None
+            }
+            PickerKind::Project => Action::ProjectPicked(id),
+            PickerKind::Group => {
+                self.project_form = Some(ProjectForm {
+                    group: id,
+                    field: 0,
+                    ..ProjectForm::default()
+                });
+                self.touch();
+                Action::None
+            }
         })
     }
 
     /// a click on a picker row chooses that row.
     pub fn pick_at(&mut self, index: usize) -> Action {
         if let Some(picker) = self.picker.as_mut() {
-            if index < picker.items.len() {
+            if index < picker.items.len() && !picker.items[index].id.is_empty() {
                 picker.selected = index;
             }
         }
@@ -2454,25 +2596,61 @@ impl App {
     }
 
     fn on_picker_key(&mut self, key: KeyEvent) -> Action {
-        let count = self.picker.as_ref().map_or(0, |p| p.items.len());
         match key.code {
             KeyCode::Up => {
                 if let Some(picker) = self.picker.as_mut() {
-                    picker.selected = picker.selected.saturating_sub(1);
+                    picker.selected = previous_selectable(picker, picker.selected);
                 }
                 self.touch();
                 Action::None
             }
             KeyCode::Down => {
                 if let Some(picker) = self.picker.as_mut() {
-                    picker.selected = (picker.selected + 1).min(count.saturating_sub(1));
+                    picker.selected = next_selectable(picker, picker.selected);
                 }
                 self.touch();
                 Action::None
             }
-            KeyCode::Enter => self.pick_selected(),
+            KeyCode::Enter => {
+                let heading = self.picker.as_ref().is_some_and(|picker| {
+                    picker
+                        .items
+                        .get(picker.selected)
+                        .is_none_or(|item| item.id.is_empty())
+                });
+                if heading {
+                    Action::None
+                } else {
+                    self.pick_selected()
+                }
+            }
+            KeyCode::Char('d')
+                if self
+                    .picker
+                    .as_ref()
+                    .is_some_and(|picker| picker.kind == PickerKind::Project) =>
+            {
+                let chosen = self.picker.as_ref().and_then(|picker| {
+                    let item = picker.items.get(picker.selected)?;
+                    (!item.id.is_empty() && item.id != "__add__").then(|| item.id.clone())
+                });
+                if let Some(key) = chosen {
+                    let name = key.rsplit('/').next().unwrap_or_default().to_owned();
+                    self.delete_confirm = Some(DeleteConfirm {
+                        key,
+                        name,
+                        typed: String::new(),
+                        error: None,
+                    });
+                    self.touch();
+                }
+                Action::None
+            }
             KeyCode::Esc => {
                 self.picker = None;
+                self.pending_swap = None;
+                self.project_form = None;
+                self.delete_confirm = None;
                 self.touch();
                 Action::None
             }
@@ -2480,7 +2658,103 @@ impl App {
         }
     }
 
-    /// what a mouse event means. the mouse is a shortcut for something a key also does: no
+    /// keys while the add-project form is open.
+    fn on_project_form_key(&mut self, key: KeyEvent) -> Action {
+        let Some(form) = self.project_form.as_mut() else {
+            return Action::None;
+        };
+        match key.code {
+            KeyCode::Esc => {
+                self.project_form = None;
+                self.pending_swap = None;
+                self.touch();
+                Action::None
+            }
+            KeyCode::Tab | KeyCode::Down | KeyCode::Up => {
+                form.field = (form.field + 1) % 2;
+                form.error = None;
+                self.touch();
+                Action::None
+            }
+            KeyCode::Backspace => {
+                let target = if form.field == 0 {
+                    &mut form.name
+                } else {
+                    &mut form.url
+                };
+                target.pop();
+                form.error = None;
+                self.touch();
+                Action::None
+            }
+            KeyCode::Char(c) => {
+                let target = if form.field == 0 {
+                    &mut form.name
+                } else {
+                    &mut form.url
+                };
+                target.push(c);
+                form.error = None;
+                self.touch();
+                Action::None
+            }
+            KeyCode::Enter => {
+                let name = form.name.trim().to_owned();
+                let url = form.url.trim().to_owned();
+                if name.is_empty() || name.contains('/') {
+                    form.error = Some("enter a plain project name".to_owned());
+                    self.touch();
+                    return Action::None;
+                }
+                let group = form.group.clone();
+                self.project_form = None;
+                self.touch();
+                Action::ProjectAdd { group, name, url }
+            }
+            _ => Action::None,
+        }
+    }
+
+    /// keys while the typed delete confirmation is open.
+    fn on_delete_confirm_key(&mut self, key: KeyEvent) -> Action {
+        let Some(confirm) = self.delete_confirm.as_mut() else {
+            return Action::None;
+        };
+        match key.code {
+            KeyCode::Esc => {
+                self.delete_confirm = None;
+                self.touch();
+                Action::None
+            }
+            KeyCode::Backspace => {
+                confirm.typed.pop();
+                confirm.error = None;
+                self.touch();
+                Action::None
+            }
+            KeyCode::Char(c) => {
+                confirm.typed.push(c);
+                confirm.error = None;
+                self.touch();
+                Action::None
+            }
+            KeyCode::Enter => {
+                if confirm.typed.trim() != confirm.name {
+                    confirm.error = Some(format!("type {} to confirm", confirm.name));
+                    self.touch();
+                    return Action::None;
+                }
+                let key = confirm.key.clone();
+                self.delete_confirm = None;
+                self.picker = None;
+                self.touch();
+                Action::ProjectDelete(key)
+            }
+            _ => Action::None,
+        }
+    }
+
+    /// what a mouse event means.    /// what a mouse event means. the mouse is a shortcut for something a key also does: no
     /// action is reachable only by clicking.
     pub fn on_mouse(&mut self, area: ratatui::layout::Rect, mouse: MouseEvent) -> Action {
         let hit = crate::ui::hit(self, area, mouse.column, mouse.row);
@@ -2578,6 +2852,12 @@ impl App {
         if self.confirm.is_some() {
             return self.on_confirm_key(key);
         }
+        if self.delete_confirm.is_some() {
+            return self.on_delete_confirm_key(key);
+        }
+        if self.project_form.is_some() {
+            return self.on_project_form_key(key);
+        }
         if self.picker.is_some() {
             return self.on_picker_key(key);
         }
@@ -2665,13 +2945,12 @@ impl App {
 
         match key.code {
             KeyCode::Tab => {
-                // `/cwd` names a directory, so it completes to directories only rather than
-                // falling back to file completion.
                 let levels = self.effort_levels(self.tab());
                 let models = self.model_ids();
+                let projects = self.project_keys(self.tab().daemon);
                 let tab = self.tab_mut();
-                if tab.is_cwd_command() {
-                    tab.complete_cwd();
+                if tab.is_project_command() {
+                    tab.complete_project(&projects);
                 } else if tab.is_effort_command() {
                     tab.complete_effort(&levels);
                 } else if tab.is_model_command() {
@@ -3535,12 +3814,6 @@ fn load_attachment(
     })
 }
 
-/// the argument of `/cwd`, when the composer holds that command.
-fn cwd_arg(text: &str) -> Option<&str> {
-    text.strip_prefix("/cwd ")
-        .or_else(|| text.strip_prefix("/cd "))
-}
-
 /// completes `token` against the filesystem, keeping the form the operator typed so
 /// `~/Dow` becomes `~/Downloads/` rather than an absolute path. `dirs_only` is for the
 /// arguments that can only name a directory.
@@ -3584,20 +3857,6 @@ fn shared_completion(matches: &[&String]) -> Option<String> {
 
 /// how many suggestions are listed at once.
 const SUGGESTION_LIMIT: usize = 8;
-
-/// every directory that matches the token being typed, in the form it was typed: `~/Proj`
-/// offers `~/Projects/`, not an absolute path.
-#[must_use]
-fn dir_matches(token: &str) -> Vec<String> {
-    Completion::read(token, true)
-        .map(|found| found.names.iter().map(|name| found.typed(name)).collect())
-        .unwrap_or_default()
-}
-
-/// the completion for a directory argument, which never offers a file.
-fn complete_dir_token(token: &str) -> Option<String> {
-    complete_token(token, true)
-}
 
 /// a path token being completed: the directory part as the operator typed it, the name
 /// prefix they are part way through, and the entries under that directory that match it.
@@ -3646,6 +3905,31 @@ impl Completion {
     fn typed(&self, name: &str) -> String {
         format!("{}{name}", self.shown_dir)
     }
+}
+
+/// the previous selectable row, skipping group headings.
+fn previous_selectable(picker: &Picker, from: usize) -> usize {
+    (0..from)
+        .rev()
+        .find(|index| {
+            picker
+                .items
+                .get(*index)
+                .is_some_and(|item| !item.id.is_empty())
+        })
+        .unwrap_or(from)
+}
+
+/// the next selectable row, skipping group headings.
+fn next_selectable(picker: &Picker, from: usize) -> usize {
+    (from + 1..picker.items.len())
+        .find(|index| {
+            picker
+                .items
+                .get(*index)
+                .is_some_and(|item| !item.id.is_empty())
+        })
+        .unwrap_or(from)
 }
 
 fn longest_common_prefix(values: &[String]) -> String {

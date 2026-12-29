@@ -5,7 +5,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, ModifierKe
 use ratatui::backend::TestBackend;
 use ratatui::Terminal;
 use sa_tui::app::{
-    transcript_lines, Action, App, Daemon, PickerItem, PickerKind, Role, ServedModel,
+    transcript_lines, Action, App, Daemon, PickerItem, PickerKind, ProjectItem, Role, ServedModel,
 };
 use sa_tui::ui::{picker_text_area, tab_hits};
 use serde_json::json;
@@ -2125,43 +2125,6 @@ fn a_cwd_event_repoints_the_tab() {
 }
 
 #[test]
-fn tab_completes_a_directory_argument_to_cwd_and_suggests_the_rest() {
-    let dir = std::env::temp_dir().join("sa-tui-cwd-complete");
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(dir.join("Downloads")).expect("dirs");
-
-    let mut app = App::new("session-abcdef", "m");
-    type_text(&mut app, &format!("/cwd {}/Down", dir.display()));
-    assert_eq!(
-        app.tab().suggestion().as_deref(),
-        Some("loads/"),
-        "the rest of the completion is offered before it is accepted"
-    );
-
-    app.on_key(key(KeyCode::Tab));
-    assert_eq!(
-        app.tab().input_text(),
-        format!("/cwd {}/Downloads/", dir.display()),
-        "the argument completes to a directory with a trailing slash"
-    );
-}
-
-#[test]
-fn cwd_completion_never_offers_a_file() {
-    let dir = std::env::temp_dir().join("sa-tui-cwd-files");
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("dirs");
-    std::fs::write(dir.join("notes.txt"), b"x").expect("file");
-
-    let mut app = App::new("session-abcdef", "m");
-    let typed = format!("/cwd {}/no", dir.display());
-    type_text(&mut app, &typed);
-    app.on_key(key(KeyCode::Tab));
-
-    assert_eq!(app.tab().input_text(), typed, "a file is not a directory");
-}
-
-#[test]
 fn a_sent_image_is_drawn_inside_the_user_message() {
     // a 1x1 png, which is enough to prove the picture lands in the frame.
     const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
@@ -3344,58 +3307,6 @@ fn the_composer_grows_when_a_newline_is_added() {
 }
 
 #[test]
-fn typing_a_cwd_argument_lists_every_directory_that_matches() {
-    let dir = std::env::temp_dir().join("sa-tui-cwd-list");
-    let _ = std::fs::remove_dir_all(&dir);
-    for name in ["android_device_phh_treble", "api", "beta"] {
-        std::fs::create_dir_all(dir.join(name)).expect("dirs");
-    }
-
-    let mut app = App::new("session-abcdef", "m");
-    type_text(&mut app, &format!("/cwd {}/a", dir.display()));
-
-    let listed = app.tab().cwd_suggestions();
-    assert_eq!(
-        listed,
-        [
-            format!("{}/android_device_phh_treble/", dir.display()),
-            format!("{}/api/", dir.display()),
-        ],
-        "every a* directory, in the form typed"
-    );
-
-    // and they are shown while typing, not only on tab.
-    let shown = screen(&mut app, 120, 24);
-    assert!(shown.contains("android_device_phh_treble"), "{shown}");
-    assert!(shown.contains("api"), "{shown}");
-    assert!(
-        !shown.contains("beta"),
-        "only matches are offered:\n{shown}"
-    );
-}
-
-#[test]
-fn a_cwd_prefix_that_matches_one_directory_still_completes_on_tab() {
-    let dir = std::env::temp_dir().join("sa-tui-cwd-single");
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(dir.join("Projects")).expect("dirs");
-
-    let mut app = App::new("session-abcdef", "m");
-    type_text(&mut app, &format!("/cwd {}/Pro", dir.display()));
-    assert_eq!(
-        app.tab().cwd_suggestions(),
-        [format!("{}/Projects/", dir.display())]
-    );
-
-    app.on_key(key(KeyCode::Tab));
-    assert_eq!(
-        app.tab().input_text(),
-        format!("/cwd {}/Projects/", dir.display())
-    );
-}
-
-/// a terminal that sends a bare enter for shift+enter still reports the shift key itself.
-#[test]
 fn a_bare_enter_while_shift_is_held_makes_a_new_line() {
     let mut app = App::new("session-abcdef", "m");
     typed(&mut app, "one");
@@ -3688,25 +3599,156 @@ fn the_context_listing_is_shown_when_a_session_starts() {
 }
 
 #[test]
-fn cd_offers_the_same_completion_as_cwd() {
-    let dir = std::env::temp_dir().join("sa-tui-cd-completion");
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(dir.join("Projects")).expect("dirs");
-
+fn typing_a_project_argument_lists_every_project_that_matches() {
     let mut app = App::new("session-abcdef", "m");
-    type_text(&mut app, &format!("/cd {}/Pro", dir.display()));
-    assert_eq!(
-        app.tab().cwd_suggestions(),
-        [format!("{}/Projects/", dir.display())],
-        "the list appears for /cd as well"
+    app.set_projects(
+        Daemon::Local,
+        vec![
+            ProjectItem {
+                group: "work".to_owned(),
+                name: "alpha".to_owned(),
+                path: "/projects/work/alpha".to_owned(),
+            },
+            ProjectItem {
+                group: "work".to_owned(),
+                name: "api".to_owned(),
+                path: "/projects/work/api".to_owned(),
+            },
+            ProjectItem {
+                group: "home".to_owned(),
+                name: "beta".to_owned(),
+                path: "/projects/home/beta".to_owned(),
+            },
+        ],
+        vec!["home".to_owned(), "work".to_owned()],
     );
+    type_text(&mut app, "/project w");
+    let keys = app.project_keys(Daemon::Local);
+    assert_eq!(
+        app.tab().project_suggestions(&keys),
+        ["work/alpha".to_owned(), "work/api".to_owned()],
+        "every project whose group/name starts with the argument"
+    );
+
+    let shown = screen(&mut app, 120, 24);
+    assert!(shown.contains("work/alpha"), "{shown}");
+    assert!(shown.contains("work/api"), "{shown}");
 
     app.on_key(key(KeyCode::Tab));
-    assert_eq!(
-        app.tab().input_text(),
-        format!("/cd {}/Projects/", dir.display()),
-        "and it completes without rewriting the command to /cwd"
+    assert_eq!(app.tab().input_text(), "/project work/a");
+}
+
+#[test]
+fn a_project_picker_skips_group_headings_and_lists_add_new() {
+    let mut app = App::new("session-abcdef", "m");
+    app.set_projects(
+        Daemon::Local,
+        vec![ProjectItem {
+            group: "work".to_owned(),
+            name: "alpha".to_owned(),
+            path: "/projects/work/alpha".to_owned(),
+        }],
+        vec!["empty".to_owned(), "work".to_owned()],
     );
+    app.open_project_picker(Daemon::Local, None);
+    let shown = screen(&mut app, 100, 20);
+    assert!(shown.contains("work"), "{shown}");
+    assert!(shown.contains("empty"), "empty groups are listed: {shown}");
+    assert!(shown.contains("alpha"), "{shown}");
+    assert!(shown.contains("add new"), "{shown}");
+
+    // down lands on the add-new row, skipping headings.
+    assert_eq!(app.on_key(key(KeyCode::Down)), Action::None);
+    assert_eq!(
+        app.on_key(key(KeyCode::Enter)),
+        Action::None,
+        "add new opens the mandatory group list"
+    );
+    assert!(
+        app.project_form.is_none(),
+        "no form before a group is chosen"
+    );
+    let group_shown = screen(&mut app, 100, 20);
+    assert!(group_shown.contains("empty"), "{group_shown}");
+    assert!(group_shown.contains("work"), "{group_shown}");
+    // choose the second group, work.
+    app.on_key(key(KeyCode::Down));
+    assert_eq!(app.on_key(key(KeyCode::Enter)), Action::None);
+    let form = app
+        .project_form
+        .as_ref()
+        .expect("the form opens with a group");
+    assert_eq!(form.group, "work");
+}
+
+#[test]
+fn the_add_project_form_returns_the_group_name_and_url() {
+    let mut app = App::new("session-abcdef", "m");
+    app.set_projects(Daemon::Local, Vec::new(), vec!["work".to_owned()]);
+    app.open_project_picker(Daemon::Local, None);
+    let shown = screen(&mut app, 100, 20);
+    assert!(shown.contains("+ add new project"), "{shown}");
+    app.on_key(key(KeyCode::Down));
+    assert_eq!(app.on_key(key(KeyCode::Enter)), Action::None);
+    // the mandatory group list opens; the only group is work.
+    assert_eq!(app.on_key(key(KeyCode::Enter)), Action::None);
+    assert!(app.project_form.is_some());
+
+    for c in "newproj".chars() {
+        app.on_key(key(KeyCode::Char(c)));
+    }
+    app.on_key(key(KeyCode::Tab));
+    for c in "https://example/repo".chars() {
+        app.on_key(key(KeyCode::Char(c)));
+    }
+    assert_eq!(
+        app.on_key(key(KeyCode::Enter)),
+        Action::ProjectAdd {
+            group: "work".to_owned(),
+            name: "newproj".to_owned(),
+            url: "https://example/repo".to_owned(),
+        }
+    );
+}
+
+#[test]
+fn deleting_a_project_asks_for_its_name() {
+    let mut app = App::new("session-abcdef", "m");
+    app.set_projects(
+        Daemon::Local,
+        vec![ProjectItem {
+            group: "work".to_owned(),
+            name: "alpha".to_owned(),
+            path: "/projects/work/alpha".to_owned(),
+        }],
+        vec!["work".to_owned()],
+    );
+    app.open_project_picker(Daemon::Local, None);
+    assert_eq!(app.on_key(key(KeyCode::Char('d'))), Action::None);
+    let confirm = app.delete_confirm.as_ref().expect("the confirmation opens");
+    assert_eq!(confirm.key, "work/alpha");
+    assert_eq!(confirm.name, "alpha");
+
+    // the wrong name does not confirm.
+    for c in "wrong".chars() {
+        app.on_key(key(KeyCode::Char(c)));
+    }
+    assert_eq!(app.on_key(key(KeyCode::Enter)), Action::None);
+    assert!(
+        app.delete_confirm.is_some(),
+        "a wrong name keeps the prompt"
+    );
+    for _ in 0..5 {
+        app.on_key(key(KeyCode::Backspace));
+    }
+    for c in "alpha".chars() {
+        app.on_key(key(KeyCode::Char(c)));
+    }
+    assert_eq!(
+        app.on_key(key(KeyCode::Enter)),
+        Action::ProjectDelete("work/alpha".to_owned())
+    );
+    assert!(app.delete_confirm.is_none());
 }
 
 #[test]

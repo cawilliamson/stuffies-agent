@@ -275,9 +275,51 @@ fn truncate_chars(text: &str, limit: usize) -> String {
 
 // ---- session helpers ----------------------------------------------------
 
+/// the project a session opened from this directory should use: the one containing the
+/// current directory, else the first on the daemon, else a default project is added.
+async fn project_cwd(client: &mut Client) -> Result<String> {
+    let here = std::env::current_dir().map_err(|e| format!("cannot read cwd: {e}"))?;
+    let here = std::fs::canonicalize(&here).unwrap_or(here);
+    let listed = client
+        .call("project.list", json!({}))
+        .await
+        .map_err(|e| format!("project.list failed: {e}"))?;
+    let projects = listed["projects"].as_array().cloned().unwrap_or_default();
+    if let Some(project) = projects.iter().find(|project| {
+        project["path"]
+            .as_str()
+            .is_some_and(|path| here.starts_with(path))
+    }) {
+        if let Some(path) = project["path"].as_str() {
+            return Ok(path.to_owned());
+        }
+    }
+    if let Some(path) = projects
+        .first()
+        .and_then(|project| project["path"].as_str())
+    {
+        return Ok(path.to_owned());
+    }
+    let added = client
+        .call(
+            "project.add",
+            json!({"group": "personal", "name": "default"}),
+        )
+        .await
+        .map_err(|e| format!("project.add failed: {e}"))?;
+    Ok(added["path"]
+        .as_str()
+        .map_or_else(|| cwd().unwrap_or_default(), str::to_owned))
+}
+
 async fn create_session(client: &mut Client) -> Result<String> {
+    let cwd = project_cwd(client).await?;
+    create_session_at(client, &cwd).await
+}
+
+async fn create_session_at(client: &mut Client, cwd: &str) -> Result<String> {
     let response = client
-        .call("session.create", json!({"cwd": cwd()?}))
+        .call("session.create", json!({"cwd": cwd}))
         .await
         .map_err(|e| format!("session.create failed: {e}"))?;
     response["session_id"]
@@ -286,11 +328,10 @@ async fn create_session(client: &mut Client) -> Result<String> {
         .ok_or_else(|| "session.create returned no id".to_owned())
 }
 
-/// the active session already rooted at this directory, so opening `sa` where a session
-/// is running returns to it instead of starting a second one over the same files.
-async fn session_for_cwd(client: &mut Client) -> Result<Option<String>> {
-    let here = std::env::current_dir().map_err(|e| format!("cannot read cwd: {e}"))?;
-    let here = std::fs::canonicalize(&here).unwrap_or(here);
+/// the active session already rooted at `cwd`, so opening `sa` where a session is running
+/// returns to it instead of starting a second one over the same files.
+async fn session_for_cwd(client: &mut Client, cwd: &str) -> Result<Option<String>> {
+    let want = std::path::Path::new(cwd);
     let response = client
         .call("session.list", json!({}))
         .await
@@ -302,11 +343,27 @@ async fn session_for_cwd(client: &mut Client) -> Result<Option<String>> {
                 session["state"] == "active"
                     && session["cwd"]
                         .as_str()
-                        .is_some_and(|cwd| std::path::Path::new(cwd) == here)
+                        .is_some_and(|cwd| std::path::Path::new(cwd) == want)
             })
         })
         .and_then(|session| session["id"].as_str())
         .map(str::to_owned))
+}
+
+/// the session attach lands on: the named one, a fresh one on `--new`, or the project's
+/// active session, making one where none exists.
+async fn attach_session(client: &mut Client, session: Option<String>, new: bool) -> Result<String> {
+    let target = project_cwd(client).await?;
+    if new {
+        return create_session_at(client, &target).await;
+    }
+    if let Some(id) = session {
+        return Ok(id);
+    }
+    match session_for_cwd(client, &target).await? {
+        Some(id) => Ok(id),
+        None => create_session_at(client, &target).await,
+    }
 }
 
 /// the events a history replay shows: everything except the live deltas, which a replay
@@ -329,31 +386,32 @@ fn render_history(renderer: &Renderer, events: &[Value]) {
 
 // ---- context ------------------------------------------------------------
 
-/// shows what pi-contexts material would be injected for a directory.
+/// shows what context and skills would be injected for a project directory.
 pub fn context(dir: Option<String>) -> Result<()> {
     let workspace = match dir {
         Some(dir) => std::path::PathBuf::from(dir),
         None => std::env::current_dir().map_err(|e| format!("cannot read cwd: {e}"))?,
     };
-    let cwd = std::env::current_dir().ok();
-    print!("{}", render_context(&workspace, cwd.as_deref()));
+    print!("{}", render_context(&workspace));
     Ok(())
 }
 
 /// the report `sa context` prints, so a test can read what it would show.
-fn render_context(workspace: &std::path::Path, cwd: Option<&std::path::Path>) -> String {
+fn render_context(workspace: &std::path::Path) -> String {
+    render_context_roots(&sa_core::workspace::context_roots(workspace))
+}
+
+/// the same report against explicit context roots.
+fn render_context_roots(roots: &[std::path::PathBuf]) -> String {
     use std::fmt::Write as _;
 
-    let roots = sa_core::workspace::context_roots(workspace, cwd);
     let mut out = String::new();
-    out.push_str(
-        "roots, outermost scope first (each scope reads its deployed config, then the directory itself):\n",
-    );
-    for root in &roots {
+    out.push_str("context roots, global then group then project:\n");
+    for root in roots {
         let _ = writeln!(out, "  {}", root.display());
     }
 
-    let files = sa_core::workspace::context_files(workspace, cwd);
+    let files = sa_core::workspace::context_files_in(roots);
     if files.is_empty() {
         out.push_str("\nno context files found\n");
     } else {
@@ -369,7 +427,7 @@ fn render_context(workspace: &std::path::Path, cwd: Option<&std::path::Path>) ->
         }
     }
 
-    let skills = sa_core::workspace::skills(workspace, cwd);
+    let skills = sa_core::workspace::skills_in(roots);
     if !skills.is_empty() {
         out.push_str("\nskills:\n");
         for skill in &skills {
@@ -846,16 +904,7 @@ pub async fn attach(session: Option<String>, new: bool, line: bool) -> Result<()
     let mut client = connect().await?;
 
     // a pipe gets plain lines for one session, which is also what the tests drive.
-    let mut session_id = if new {
-        create_session(&mut client).await?
-    } else if let Some(id) = session {
-        id
-    } else {
-        match session_for_cwd(&mut client).await? {
-            Some(id) => id,
-            None => create_session(&mut client).await?,
-        }
-    };
+    let mut session_id = attach_session(&mut client, session, new).await?;
 
     let attached = client
         .call(
@@ -1182,7 +1231,9 @@ mod tests {
         let (mut client, _server) = daemon(vec![("session.list", list)]);
 
         assert_eq!(
-            session_for_cwd(&mut client).await.expect("list"),
+            session_for_cwd(&mut client, &here.display().to_string())
+                .await
+                .expect("list"),
             Some("mine".to_owned()),
             "the live session rooted here, not another directory's"
         );
@@ -1208,18 +1259,26 @@ mod tests {
         )
         .expect("write");
 
-        // the report is compared whole: what `sa context` prints for this directory is the
-        // thing an operator reads. the temporary directory, and the config directory named
-        // after it, are the only parts that move from one machine to the next.
-        let shown = render_context(dir.path(), None);
-        let redacted = shown
-            .replace(
-                &sa_core::workspace::workspace_config_dir(dir.path())
-                    .display()
-                    .to_string(),
-                "[CONFIG]",
-            )
-            .replace(dir.path().to_str().expect("utf8"), "[TMP]");
+        // the report is compared whole: what `sa context` prints for this project is the
+        // thing an operator reads. the sa dir is rooted at the temporary directory so the
+        // report is the same on every machine.
+        let app = dir.path().join("app");
+        std::fs::create_dir_all(app.join("projects/work/demo")).expect("dirs");
+        std::fs::create_dir_all(app.join("context/work/demo")).expect("dirs");
+        std::fs::write(app.join("context/AGENTS.md"), "be brief").expect("write");
+        std::fs::create_dir_all(app.join("context/skills/demo")).expect("dirs");
+        std::fs::write(
+            app.join("context/skills/demo/SKILL.md"),
+            "---\nname: demo\n---\nbody",
+        )
+        .expect("write");
+        let roots = sa_core::workspace::context_roots_in(
+            &app.join("projects/work/demo"),
+            &app.join("projects"),
+            &app.join("context"),
+        );
+        let shown = render_context_roots(&roots);
+        let redacted = shown.replace(dir.path().to_str().expect("utf8"), "[TMP]");
         insta::assert_snapshot!(redacted);
     }
 

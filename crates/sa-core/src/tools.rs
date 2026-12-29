@@ -1,14 +1,13 @@
 //! tool execution.
 //!
 //! the file, search and shell tools are `rig-tools`' own: their schemas, descriptions,
-//! process groups and confinement switches are rig's, and every switch is off. what is added
-//! on top is the sa-specific tools (`goal_done`, `todo`, `lsp`, `web_fetch`, `web_search`) and
-//! the connected mcp servers' tools behind their `mcp__` prefix.
+//! process groups and confinement switches are rig's. every file tool is confined to the
+//! session's project, so a path outside it is refused. what is added on top is the
+//! sa-specific tools (`goal_done`, `todo`, `lsp`, `web_fetch`, `web_search`) and the connected
+//! mcp servers' tools behind their `mcp__` prefix.
 //!
-//! tools run without asking and without confinement: a path resolves wherever the process can
-//! reach. there is no permission system: no autonomy levels, no allowlist, no policy file, no
-//! approval prompts, and no path guard. the earlier design had all of those and each was
-//! removed because it was a second place to state what the checkpoint already protects.
+//! tools run without asking. the only guard is the project boundary: a session works inside
+//! one project directory under the sa dir, and no tool path escapes it.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -53,7 +52,7 @@ pub enum ToolError {
 }
 
 /// the rig-tools the registry runs, sharing the workspace and what `read` has shown so
-/// `edit` can tell whether a file changed since. no path is refused.
+/// `edit` can tell whether a file changed since. every path stays inside the workspace.
 struct RigTools {
     read: Read,
     write: Write,
@@ -66,8 +65,7 @@ struct RigTools {
 }
 
 impl RigTools {
-    /// the rig-tools bound to `workspace`. the paths a call names resolve against it; none
-    /// of them is refused for landing outside it.
+    /// the rig-tools bound to `workspace`, refusing any path outside it.
     fn new(workspace: &Path) -> Self {
         let local: Arc<dyn rig_tools::workspace::Workspace> = Arc::new(Local);
         let base = Some(workspace.to_path_buf());
@@ -76,40 +74,40 @@ impl RigTools {
             read: Read {
                 workspace: Arc::clone(&local),
                 base: base.clone(),
-                confine: false,
+                confine: true,
                 seen: seen.clone(),
             },
             write: Write {
                 workspace: Arc::clone(&local),
                 base: base.clone(),
-                confine: false,
+                confine: true,
                 seen: seen.clone(),
             },
             edit: Edit {
                 workspace: Arc::clone(&local),
                 base: base.clone(),
-                confine: false,
+                confine: true,
                 seen,
             },
             search: Search {
                 workspace: Arc::clone(&local),
                 base: base.clone(),
-                confine: false,
+                confine: true,
             },
             list: List {
                 workspace: Arc::clone(&local),
                 base: base.clone(),
-                confine: false,
+                confine: true,
             },
             delete: Delete {
                 workspace: Arc::clone(&local),
                 base: base.clone(),
-                confine: false,
+                confine: true,
             },
             move_: Move {
                 workspace: Arc::clone(&local),
                 base,
-                confine: false,
+                confine: true,
             },
             shell: Shell {
                 workspace: local,
@@ -117,7 +115,7 @@ impl RigTools {
                 live: None,
                 spill: None,
                 cut: None,
-                confine: false,
+                confine: true,
             },
         }
     }
@@ -587,12 +585,12 @@ impl Tool for LspTool {
     }
 }
 
-/// resolves a caller-supplied path against `workspace`, wherever it lands. rig's own
-/// resolution, so the lsp tool names a file the way every other tool does.
+/// resolves a caller-supplied path against `workspace` and refuses anything outside it.
+/// rig's own resolution, so the lsp tool names a file the way every other tool does.
 fn resolve_path(workspace: &Path, raw: &str) -> Result<PathBuf, ToolError> {
     let local: &dyn rig_tools::workspace::Workspace = &Local;
     local
-        .place(Some(workspace), false, raw)
+        .place(Some(workspace), true, raw)
         .map_err(|error| ToolError::Args(error.to_string()))
 }
 

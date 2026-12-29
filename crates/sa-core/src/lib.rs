@@ -14,6 +14,7 @@ pub mod manager;
 pub mod mcp;
 pub mod odb;
 pub mod peer;
+pub mod project;
 pub mod store;
 pub mod term;
 pub mod test_model;

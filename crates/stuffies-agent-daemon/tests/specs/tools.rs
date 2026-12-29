@@ -72,9 +72,9 @@ pub(crate) async fn a_link_is_read_through(world: &mut Spec) {
 
 pub(crate) fn it_is_read(world: &mut Spec) {
     assert!(
-        world.answered().contains("beyond"),
-        "not the file outside: {}",
-        world.answered()
+        world.refused().contains("outside"),
+        "an escape must be refused: {}",
+        world.refused()
     );
 }
 
@@ -99,10 +99,14 @@ pub(crate) async fn a_tool_writes_outside(world: &mut Spec) {
 }
 
 pub(crate) fn it_is_written(world: &mut Spec) {
-    world.answered();
-    assert_eq!(
-        std::fs::read_to_string(world.outside_dir().join("written")).expect("read outside"),
-        "no\n"
+    assert!(
+        world.refused().contains("outside"),
+        "an escape must be refused: {}",
+        world.refused()
+    );
+    assert!(
+        !world.outside_dir().join("written").exists(),
+        "nothing may be written outside the project"
     );
 }
 
@@ -569,7 +573,7 @@ async fn an_unknown_tool_is_a_failure_not_a_crash() {
     crate::tools::the_call_fails(&mut world);
 }
 
-/// A path outside the workspace is written
+/// A path outside the workspace is refused
 #[tokio::test(flavor = "multi_thread")]
 async fn a_path_outside_the_workspace_is_written() {
     let mut world = crate::world::Spec::default();
@@ -577,7 +581,7 @@ async fn a_path_outside_the_workspace_is_written() {
     crate::tools::it_is_written(&mut world);
 }
 
-/// A path outside the workspace is read
+/// A path outside the workspace is refused
 #[tokio::test(flavor = "multi_thread")]
 async fn a_path_outside_the_workspace_is_read() {
     let mut world = crate::world::Spec::default();
@@ -585,7 +589,7 @@ async fn a_path_outside_the_workspace_is_read() {
     crate::tools::it_is_read(&mut world);
 }
 
-/// A symlink pointing out is written through
+/// A symlink pointing out is refused
 #[tokio::test(flavor = "multi_thread")]
 async fn a_symlink_pointing_out_is_written_through() {
     let mut world = crate::world::Spec::default();

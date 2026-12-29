@@ -23,6 +23,11 @@ fn manager_with(dir: &std::path::Path, models: Vec<ModelInfo>) -> Arc<Manager> {
             lock_dir: dir.join("locks"),
             checkpoint_dir: dir.join("checkpoints"),
             spill_dir: dir.join("spill"),
+            projects_dir: dir
+                .parent()
+                .and_then(std::path::Path::parent)
+                .map_or_else(|| dir.to_path_buf(), std::path::Path::to_path_buf),
+            context_dir: dir.join("context"),
             turn_timeout_secs: 30,
             aux_budget_secs: 5,
             tool_timeout_secs: 600,
@@ -213,11 +218,23 @@ fn auxiliary_calls_take_the_least_effort_the_model_offers() {
     );
 }
 
+/// the context directory for a test workspace, under the manager's context root.
+fn project_context(dir: &std::path::Path) -> std::path::PathBuf {
+    let projects = dir
+        .parent()
+        .and_then(std::path::Path::parent)
+        .map_or_else(|| dir.to_path_buf(), std::path::Path::to_path_buf);
+    let project = sa_core::project::containing(&projects, dir).expect("project");
+    dir.join("context").join(project.group).join(project.name)
+}
+
 #[test]
 fn a_new_session_records_which_context_files_its_directory_provides() {
     let dir = tempfile::tempdir().expect("tempdir");
-    std::fs::write(dir.path().join("AGENTS.md"), "be brief").expect("write");
-    std::fs::write(dir.path().join("PERSONALITY.md"), "be dry").expect("write");
+    let context = project_context(dir.path());
+    std::fs::create_dir_all(&context).expect("dirs");
+    std::fs::write(context.join("AGENTS.md"), "be brief").expect("write");
+    std::fs::write(context.join("PERSONALITY.md"), "be dry").expect("write");
     let manager = manager(dir.path(), vec![model("big", Some(1_000_000), &[])]);
     let session = manager
         .create_session(dir.path().to_str().expect("utf8"), None, "test")
@@ -257,8 +274,23 @@ fn a_new_session_records_which_context_files_its_directory_provides() {
 fn changing_directory_records_the_context_for_the_new_one() {
     let first = tempfile::tempdir().expect("tempdir");
     let second = tempfile::tempdir().expect("tempdir");
-    std::fs::write(first.path().join("AGENTS.md"), "first").expect("write");
-    std::fs::write(second.path().join("RULES.md"), "second").expect("write");
+    let first_context = project_context(first.path());
+    let projects = first
+        .path()
+        .parent()
+        .and_then(std::path::Path::parent)
+        .map_or_else(|| first.path().to_path_buf(), std::path::Path::to_path_buf);
+    let second_project =
+        sa_core::project::containing(&projects, second.path()).expect("second project");
+    let second_context = first
+        .path()
+        .join("context")
+        .join(second_project.group)
+        .join(second_project.name);
+    std::fs::create_dir_all(&first_context).expect("dirs");
+    std::fs::create_dir_all(&second_context).expect("dirs");
+    std::fs::write(first_context.join("AGENTS.md"), "first").expect("write");
+    std::fs::write(second_context.join("RULES.md"), "second").expect("write");
     let manager = manager(first.path(), vec![model("big", Some(1_000_000), &[])]);
     let session = manager
         .create_session(first.path().to_str().expect("utf8"), None, "test")
@@ -479,6 +511,11 @@ fn manager_scripted(
             lock_dir: dir.join("locks"),
             checkpoint_dir: dir.join("checkpoints"),
             spill_dir: dir.join("spill"),
+            projects_dir: dir
+                .parent()
+                .and_then(std::path::Path::parent)
+                .map_or_else(|| dir.to_path_buf(), std::path::Path::to_path_buf),
+            context_dir: dir.join("context"),
             turn_timeout_secs: 30,
             aux_budget_secs: 5,
             tool_timeout_secs: 600,

@@ -12,7 +12,12 @@ refuses a public item without a doc comment.
 Build with `cargo build`, test with `cargo test`, and run the full gate with `./ci/gate.sh`.
 
 Configuration is daemon-local under `$XDG_CONFIG_HOME/stuffies-agent`; nothing is written into a
-workspace.
+workspace. Projects and their context live under `$SA_DIR`, which defaults to
+`$XDG_DATA_HOME/stuffies-agent`: `$SA_DIR/projects/<group>/<name>` is the only tree a session may
+work in, and `$SA_DIR/context/` holds global context, `$SA_DIR/context/<group>/` group context and
+`$SA_DIR/context/<group>/<name>/` project context, each with the same `skills/` layout. The file
+tools and the shell's working directory are confined to the session's project; a command run in
+the shell is not sandboxed.
 
 ## the build goal: lean on the modules we already depend on
 
@@ -76,10 +81,19 @@ answer leaves the window working locally and says so once. Every session either 
 about is a tab in the same strip, tagged with the host it is on (`1L` / `1R`, and the status
 bar names it), because that is what decides whose files the turn edits.
 
-`ctrl+g` moves the active tab to the other daemon, keeping its directory: the tab becomes a
-session on that host for the same path — the one already working there, or a new one — and
-its transcript is read from that host's own log. Nothing about the old host's history carries
-over, and the session it left behind stays where it was, still a tab if you go back.
+`ctrl+g` moves the active tab to the other daemon, keeping its project: the tab becomes a
+session on that host for the same `<group>/<name>` — the one already working there, or a new
+one — and its transcript is read from that host's own log. When the other host has no copy of
+that project the swap says so and offers that host's project list to choose from, including
+adding a project from a git url. Nothing about the old host's history carries over, and the
+session it left behind stays where it was, still a tab if you go back.
+
+`/project` lists the projects on the active tab's daemon, grouped by group (empty groups
+included), with an `Add New` row that first makes the operator pick a group from that daemon's
+group list, then takes a project name and an optional repository url; `/project <group>/<name>`
+switches directly and tab-completes like a directory would. In the project picker `d` deletes
+the selected project after the operator types its directory name to confirm; the daemon refuses
+while an active session still works in it. `/projects` prints the same grouped list as text.
 
 This is the ordinary way to use `sa` across machines, not an escape hatch, because the work
 stays on the daemon's host: the client attaches, shows the transcript and sends the prompt.

@@ -143,6 +143,9 @@ impl Dispatcher {
             "model.list" => self.model_list(),
             "model.select" => self.model_select(&params),
             "ping" => self.ping(),
+            "project.add" => self.project_add(&params),
+            "project.delete" => self.project_delete(&params),
+            "project.list" => self.project_list(),
             "session.attach" => self.session_attach(&params),
             "session.create" => self.session_create(conn, &params),
             "session.cwd" => self.session_cwd(&params),
@@ -535,6 +538,52 @@ impl Dispatcher {
             .stop_goal(&session_id, "user")
             .map_err(crate::manager::ManagerError::into_rpc)?;
         Ok(json!(status))
+    }
+
+    #[allow(clippy::unnecessary_wraps)]
+    fn project_list(&self) -> Result<Value, RpcError> {
+        let projects: Vec<Value> = self
+            .manager
+            .list_projects()
+            .into_iter()
+            .map(|project| {
+                json!({
+                    "group": project.group,
+                    "name": project.name,
+                    "path": project.path.display().to_string(),
+                    "key": project.key(),
+                })
+            })
+            .collect();
+        Ok(json!({
+            "projects": projects,
+            "groups": self.manager.project_groups(),
+        }))
+    }
+
+    fn project_delete(&self, params: &Value) -> Result<Value, RpcError> {
+        let group = string_field(params, "group")?;
+        let name = string_field(params, "name")?;
+        self.manager
+            .delete_project(&group, &name)
+            .map_err(|err| RpcError::new(code::INVALID_PARAMS, err.to_string()))?;
+        Ok(json!({"deleted": format!("{group}/{name}")}))
+    }
+
+    fn project_add(&self, params: &Value) -> Result<Value, RpcError> {
+        let group = string_field(params, "group")?;
+        let name = string_field(params, "name")?;
+        let url = params.get("url").and_then(Value::as_str);
+        let project = self
+            .manager
+            .add_project(&group, &name, url)
+            .map_err(|err| RpcError::new(code::INVALID_PARAMS, err.to_string()))?;
+        Ok(json!({
+            "group": project.group,
+            "name": project.name,
+            "path": project.path.display().to_string(),
+            "key": project.key(),
+        }))
     }
 
     #[allow(clippy::unnecessary_wraps)]

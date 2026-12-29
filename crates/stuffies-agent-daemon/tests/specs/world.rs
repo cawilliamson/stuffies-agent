@@ -138,6 +138,37 @@ impl Spec {
         self.store.as_ref().expect("store").path().to_path_buf()
     }
 
+    /// the projects root the scenario's workspace lives under.
+    pub fn projects_root(&self) -> PathBuf {
+        self.root()
+            .parent()
+            .and_then(std::path::Path::parent)
+            .map_or_else(|| self.root(), std::path::Path::to_path_buf)
+    }
+
+    /// the context root for this scenario.
+    pub fn context_root(&self) -> PathBuf {
+        self.root().join("context")
+    }
+
+    /// the context directory for the scenario's own project.
+    pub fn project_context_dir(&self) -> PathBuf {
+        let root = self.root();
+        let projects = self.projects_root();
+        let project = sa_core::project::containing(&projects, &root).expect("project");
+        self.context_root().join(project.group).join(project.name)
+    }
+
+    /// writes a context file for the scenario's project.
+    pub fn write_context(&mut self, path: &str, body: &str) {
+        self.ensure_dir();
+        let target = self.project_context_dir().join(path);
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent).expect("mkdir");
+        }
+        std::fs::write(&target, body).expect("write");
+    }
+
     pub fn state_dir(&self) -> PathBuf {
         self.state
             .as_ref()
@@ -236,6 +267,12 @@ impl Spec {
 
     /// a manager over the store at `dir`.
     fn manager_at(&mut self, dir: &std::path::Path) -> Arc<Manager> {
+        let workspace = self.ensure_dir();
+        let projects_dir = workspace
+            .parent()
+            .and_then(std::path::Path::parent)
+            .map_or_else(|| workspace.clone(), std::path::Path::to_path_buf);
+        let context_dir = workspace.join("context");
         let store = Store::open(&dir.join("sa.db")).expect("store");
         let scripted = Arc::new(ScriptedProvider::new(std::mem::take(&mut self.script)));
         let provider: Arc<dyn Provider> = if self.hang {
@@ -252,6 +289,8 @@ impl Spec {
                 lock_dir: dir.join("locks"),
                 checkpoint_dir: dir.join("checkpoints"),
                 spill_dir: dir.join("spill"),
+                projects_dir,
+                context_dir,
                 turn_timeout_secs: if self.turn_timeout_secs == 0 {
                     30
                 } else {

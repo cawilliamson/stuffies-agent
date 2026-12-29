@@ -44,6 +44,10 @@ pub struct Config {
     pub identity_path: PathBuf,
     /// the device keys admitted over tcp, one hex public key per line.
     pub allowlist_path: PathBuf,
+    /// the root every project and session lives under.
+    pub projects_dir: PathBuf,
+    /// the root context and skills are read from.
+    pub context_dir: PathBuf,
 }
 
 impl Config {
@@ -77,6 +81,8 @@ impl Config {
             listen: std::env::var("SA_LISTEN").ok().and_then(|v| v.parse().ok()),
             identity_path: sa_paths::identity_path(),
             allowlist_path: allowlist_path(),
+            projects_dir: sa_paths::projects_dir(),
+            context_dir: sa_paths::context_dir(),
         }
     }
 
@@ -96,6 +102,10 @@ impl Config {
             listen: None,
             identity_path: root.join("state").join("identity.key"),
             allowlist_path: root.join("config").join("authorized_devices"),
+            // tests work in their own temp directories rather than under the real projects
+            // root; the scenarios that check confinement set a root of their own.
+            projects_dir: PathBuf::from("/"),
+            context_dir: root.join("context"),
             state_dir,
         }
     }
@@ -370,6 +380,8 @@ async fn host(
             lock_dir: cfg.runtime_dir.join("locks"),
             checkpoint_dir: cfg.state_dir.join("checkpoints"),
             spill_dir: cfg.state_dir.join("spill"),
+            projects_dir: cfg.projects_dir.clone(),
+            context_dir: cfg.context_dir.clone(),
             turn_timeout_secs: cfg.turn_timeout_secs,
             tool_timeout_secs: cfg.tool_timeout_secs,
             aux_budget_secs: cfg.aux_budget_secs,

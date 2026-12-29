@@ -1,9 +1,11 @@
-//! pi-contexts parity: read from several roots, never write.
+//! context and skills are read from the sa dir's context roots, never written.
 #![allow(clippy::expect_used, clippy::panic)]
 
 use std::path::PathBuf;
 
-use sa_core::workspace::{context_files_in, skills_in, CONTEXT_FILES};
+use sa_core::workspace::{
+    context_files_in, context_listing_in, context_roots_in, skills_in, CONTEXT_FILES,
+};
 
 fn root(files: &[(&str, &str)]) -> tempfile::TempDir {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -123,7 +125,7 @@ fn the_listing_groups_by_root_and_sorts_files_and_skills() {
     std::fs::create_dir_all(root.join("skills/ponytail")).expect("dirs");
     std::fs::write(root.join("skills/ponytail/SKILL.md"), "# ponytail").expect("write");
 
-    let groups = sa_core::workspace::context_listing(root, None);
+    let groups = context_listing_in(&[root.to_path_buf()]);
     assert_eq!(groups.len(), 1, "one root provided everything: {groups:?}");
     assert_eq!(groups[0].root, root.display().to_string());
 
@@ -132,9 +134,7 @@ fn the_listing_groups_by_root_and_sorts_files_and_skills() {
         .iter()
         .filter_map(|file| file.path.rsplit('/').next().map(str::to_owned))
         .collect();
-    // plain path order, which is what "sorted" means for a list of paths.
     assert_eq!(names, ["AGENTS.md", "PERSONALITY.md", "SKILL.md"], "sorted");
-    // the count sits beside the file, and is a real estimate of what it adds.
     let agents = groups[0]
         .files
         .iter()
@@ -144,64 +144,57 @@ fn the_listing_groups_by_root_and_sorts_files_and_skills() {
 }
 
 #[test]
-fn context_applies_from_every_parent_directory_down_to_the_workspace() {
-    let home = tempfile::tempdir().expect("home");
-    let project = home.path().join("Projects");
-    let workspace = project.join("stuffies-agent");
-    std::fs::create_dir_all(&workspace).expect("dirs");
+fn a_projects_roots_are_global_then_group_then_project() {
+    let app = tempfile::tempdir().expect("app");
+    let projects = app.path().join("projects");
+    let context = app.path().join("context");
+    let project = projects.join("work").join("sa");
+    std::fs::create_dir_all(&project).expect("dirs");
+    std::fs::create_dir_all(&context).expect("dirs");
 
-    let scopes = sa_core::workspace::context_scopes_in(&workspace, home.path());
+    let roots = context_roots_in(&project, &projects, &context);
     assert_eq!(
-        scopes,
+        roots,
         [
-            std::fs::canonicalize(home.path()).expect("canonical"),
-            std::fs::canonicalize(&project).expect("canonical"),
-            std::fs::canonicalize(&workspace).expect("canonical"),
+            context.clone(),
+            context.join("work"),
+            context.join("work").join("sa"),
         ],
-        "home, then the project directory, then the workspace"
+        "global, group, project"
     );
 }
 
 #[test]
-fn a_parent_context_file_applies_to_everything_beneath_it() {
-    let home = tempfile::tempdir().expect("home");
-    let workspace = home.path().join("Projects/stuffies-agent");
-    std::fs::create_dir_all(&workspace).expect("dirs");
-    std::fs::write(home.path().join("AGENTS.md"), "home rules").expect("write");
-    std::fs::write(workspace.join("AGENTS.md"), "repo rules").expect("write");
+fn group_and_project_context_files_are_both_injected() {
+    let app = tempfile::tempdir().expect("app");
+    let projects = app.path().join("projects");
+    let context = app.path().join("context");
+    let project = projects.join("work").join("sa");
+    std::fs::create_dir_all(&project).expect("dirs");
+    std::fs::create_dir_all(context.join("work").join("sa")).expect("dirs");
+    std::fs::write(context.join("AGENTS.md"), "global").expect("write");
+    std::fs::write(context.join("work").join("AGENTS.md"), "group").expect("write");
+    std::fs::write(context.join("work").join("sa").join("AGENTS.md"), "project").expect("write");
 
-    let groups = sa_core::workspace::context_listing_in(&workspace, None, home.path());
-    assert_eq!(groups.len(), 2, "home and the workspace: {groups:?}");
-
-    let home_group = groups
+    let roots = context_roots_in(&project, &projects, &context);
+    let bodies: Vec<String> = roots
         .iter()
-        .find(|group| {
-            group.root
-                == std::fs::canonicalize(home.path())
-                    .expect("canonical")
-                    .display()
-                    .to_string()
-        })
-        .expect("the home scope");
-    assert!(
-        home_group
-            .files
-            .iter()
-            .any(|file| file.path.ends_with("AGENTS.md")),
-        "the parent's rules apply here too: {home_group:?}"
-    );
+        .flat_map(|root| context_files_in(std::slice::from_ref(root)))
+        .map(|file| file.body)
+        .collect();
+    assert_eq!(bodies, ["global", "group", "project"]);
+}
 
-    let workspace_group = groups
-        .iter()
-        .find(|group| group.root.ends_with("stuffies-agent"))
-        .expect("the workspace scope");
-    assert!(
-        workspace_group
-            .files
-            .iter()
-            .any(|file| file.path.ends_with("AGENTS.md")),
-        "a repository's own file is loaded when it is already there: {workspace_group:?}"
-    );
+#[test]
+fn a_directory_outside_projects_sees_only_global_context() {
+    let app = tempfile::tempdir().expect("app");
+    let projects = app.path().join("projects");
+    let context = app.path().join("context");
+    std::fs::create_dir_all(&projects).expect("dirs");
+    let elsewhere = tempfile::tempdir().expect("outside");
+
+    let roots = context_roots_in(elsewhere.path(), &projects, &context);
+    assert_eq!(roots, [context]);
 }
 
 #[test]

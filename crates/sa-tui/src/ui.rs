@@ -876,17 +876,10 @@ pub fn composer(frame: &mut Frame<'_>, area: Rect, app: &App) -> Option<(u16, u1
         );
     }
 
-    let mut rendered: Vec<Line<'static>> = lines
+    let rendered: Vec<Line<'static>> = lines
         .iter()
         .map(|line| Line::from(Span::styled(line.clone(), Style::default().fg(app::INK))))
         .collect();
-    // the rest of the completion, shown where it would land.
-    if let Some(ghost) = tab.suggestion() {
-        if let Some(last) = rendered.last_mut() {
-            last.push_span(Span::styled(ghost, Style::default().fg(app::FAINT)));
-        }
-    }
-
     frame.render_widget(
         Paragraph::new(rendered)
             .scroll((
@@ -959,7 +952,14 @@ pub fn picker(frame: &mut Frame<'_>, app: &App) {
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(app::ACCENT))
-        .title(Line::from(format!(" {} ", picker.title)).style(Style::default().fg(app::ACCENT)));
+        .title(Line::from(format!(" {} ", picker.title)).style(Style::default().fg(app::ACCENT)))
+        .title_bottom(
+            Line::from(match picker.kind {
+                app::PickerKind::Project => " enter select \u{00b7} d delete \u{00b7} esc close ",
+                _ => " enter select \u{00b7} esc close ",
+            })
+            .style(Style::default().fg(app::FAINT)),
+        );
     frame.render_widget(block, rect);
 
     let visible = usize::from(inner.height).max(1);
@@ -970,6 +970,10 @@ pub fn picker(frame: &mut Frame<'_>, app: &App) {
         .skip(offset)
         .take(visible)
         .map(|(index, item)| {
+            if item.id.is_empty() {
+                return Line::from(format!(" {}", item.label))
+                    .style(Style::default().fg(app::DIM).add_modifier(Modifier::BOLD));
+            }
             let chosen = index == picker.selected;
             let mark = if chosen { "\u{25b8} " } else { "  " };
             let style = if chosen {
@@ -1023,6 +1027,110 @@ pub fn confirm_prompt(frame: &mut Frame<'_>, app: &App) {
             Style::default().fg(app::FAINT),
         )),
     ];
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+/// draws the add-new-project form over the interface.
+pub fn project_form_panel(frame: &mut Frame<'_>, app: &App) {
+    let Some(form) = &app.project_form else {
+        return;
+    };
+    let screen = frame.area();
+    let width = screen
+        .width
+        .saturating_sub(8)
+        .clamp(28, 64)
+        .min(screen.width);
+    let height = 8.min(screen.height);
+    let rect = Rect {
+        x: screen.x + screen.width.saturating_sub(width) / 2,
+        y: screen.y + screen.height.saturating_sub(height) / 2,
+        width,
+        height,
+    };
+    frame.render_widget(Clear, rect);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(app::ACCENT))
+        .title(Line::from(" add new project ").style(Style::default().fg(app::ACCENT)));
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+
+    let field = |label: &str, value: &str, focused: bool| {
+        let mark = if focused { "\u{25b8} " } else { "  " };
+        let style = if focused {
+            Style::default().fg(app::ACCENT)
+        } else {
+            Style::default().fg(app::INK)
+        };
+        Line::from(format!("{mark}{label}: {value}")).style(style)
+    };
+    let mut lines = vec![
+        Line::from(format!("  group: {}", form.group)),
+        field("name", &form.name, form.field == 0),
+        field("git url (optional)", &form.url, form.field == 1),
+    ];
+    if let Some(error) = &form.error {
+        lines.push(Line::from(Span::styled(
+            error.clone(),
+            Style::default().fg(app::BAD),
+        )));
+    } else {
+        lines.push(Line::from(""));
+    }
+    lines.push(Line::from(Span::styled(
+        "tab next \u{00b7} enter add \u{00b7} esc cancel",
+        Style::default().fg(app::FAINT),
+    )));
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+/// draws the typed delete confirmation over the interface.
+pub fn delete_confirm_panel(frame: &mut Frame<'_>, app: &App) {
+    let Some(confirm) = &app.delete_confirm else {
+        return;
+    };
+    let screen = frame.area();
+    let width = screen
+        .width
+        .saturating_sub(8)
+        .clamp(28, 64)
+        .min(screen.width);
+    let height = 7.min(screen.height);
+    let rect = Rect {
+        x: screen.x + screen.width.saturating_sub(width) / 2,
+        y: screen.y + screen.height.saturating_sub(height) / 2,
+        width,
+        height,
+    };
+    frame.render_widget(Clear, rect);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(app::BAD))
+        .title(Line::from(" delete project ").style(Style::default().fg(app::BAD)));
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+    let mut lines = vec![
+        Line::from(format!("delete {} on this daemon?", confirm.key))
+            .style(Style::default().fg(app::INK)),
+        Line::from(format!("type {} to confirm:", confirm.name))
+            .style(Style::default().fg(app::DIM)),
+        Line::from(format!("\u{25b8} {}", confirm.typed)).style(Style::default().fg(app::ACCENT)),
+    ];
+    if let Some(error) = &confirm.error {
+        lines.push(Line::from(Span::styled(
+            error.clone(),
+            Style::default().fg(app::BAD),
+        )));
+    } else {
+        lines.push(Line::from(""));
+    }
+    lines.push(Line::from(Span::styled(
+        "enter confirm \u{00b7} esc cancel",
+        Style::default().fg(app::FAINT),
+    )));
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
@@ -1228,7 +1336,13 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) -> Option<(u16, u16)> {
     todo_panel(frame, screen.todo, app);
     // the choices for the argument being typed sit directly above the composer, where the
     // operator is looking.
-    suggestion_list(frame, screen.composer, "cwd", app.tab().cwd_suggestions());
+    let projects = app.project_keys(app.tab().daemon);
+    suggestion_list(
+        frame,
+        screen.composer,
+        "project",
+        app.tab().project_suggestions(&projects),
+    );
     let levels = app.effort_levels(app.tab());
     suggestion_list(
         frame,

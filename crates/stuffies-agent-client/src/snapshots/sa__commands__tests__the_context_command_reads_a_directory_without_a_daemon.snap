@@ -2,12 +2,13 @@
 source: crates/stuffies-agent-client/src/commands.rs
 expression: redacted
 ---
-roots, outermost scope first (each scope reads its deployed config, then the directory itself):
-  [CONFIG]
-  [TMP]
+context roots, global then group then project:
+  [TMP]/app/context
+  [TMP]/app/context/work
+  [TMP]/app/context/work/demo
 
 context files, outermost scope first:
-  AGENTS.md          [TMP]/AGENTS.md (8 bytes)
+  AGENTS.md          [TMP]/app/context/AGENTS.md (8 bytes)
 
 skills:
-  demo               [TMP]/skills/demo/SKILL.md — name: demo
+  demo               [TMP]/app/context/skills/demo/SKILL.md — name: demo

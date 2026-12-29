@@ -55,27 +55,6 @@ pub fn config_dir() -> PathBuf {
         .join("stuffies-agent")
 }
 
-fn home() -> PathBuf {
-    directories::BaseDirs::new()
-        .map_or_else(|| PathBuf::from("."), |dirs| dirs.home_dir().to_path_buf())
-}
-
-/// a stable directory name for a workspace path.
-///
-/// matches the scheme pi-contexts uses for `~/.pi/agent/projects/`, so one dotfiles module
-/// can deploy context for both agents from the same source tree.
-#[must_use]
-pub fn slug(path: &Path) -> String {
-    let raw = path.display().to_string();
-    raw.trim_start_matches('/').replace('/', "-")
-}
-
-/// per-workspace config directory, keyed by the workspace path.
-#[must_use]
-pub fn workspace_config_dir(workspace: &Path) -> PathBuf {
-    config_dir().join("workspaces").join(slug(workspace))
-}
-
 /// the context files pi-contexts deploys, in injection order.
 pub const CONTEXT_FILES: [&str; 4] = [
     "PERSONALITY.md",
@@ -95,74 +74,42 @@ pub struct ContextFile {
     pub body: String,
 }
 
-/// the directories context applies to, outermost first.
+/// the context roots that apply to a workspace: global, its group, then the project itself.
 ///
-/// every ancestor from home down to the workspace itself: a file in a parent directory
-/// applies to everything beneath it, the way pi-contexts layers a home context over a
-/// project one.
+/// the roots are `<context_root>`, `<context_root>/<group>` and
+/// `<context_root>/<group>/<name>`, so group-wide material layers over global material and a
+/// project's own layers over both. a directory outside the projects root sees only global.
 #[must_use]
-pub fn context_scopes(workspace: &Path) -> Vec<PathBuf> {
-    context_scopes_in(workspace, &home())
+pub fn context_roots(workspace: &Path) -> Vec<PathBuf> {
+    context_roots_in(
+        workspace,
+        &sa_paths::projects_dir(),
+        &sa_paths::context_dir(),
+    )
 }
 
-/// the same, against an explicit home. keeps tests free of process-global environment.
+/// the same, against explicit roots. keeps tests free of process-global environment.
 #[must_use]
-pub fn context_scopes_in(workspace: &Path, home: &Path) -> Vec<PathBuf> {
-    let workspace = std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
-    let home = std::fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
-    let mut chain: Vec<PathBuf> = workspace.ancestors().map(Path::to_path_buf).collect();
-    chain.reverse();
-    // a file above home belongs to the machine, not to this operator, so the chain starts
-    // at home when the workspace is inside it.
-    chain
-        .iter()
-        .position(|step| *step == home)
-        .map_or_else(|| vec![workspace], |at| chain.split_off(at))
-}
-
-/// the roots one scope is read from, highest precedence first: the deployed config for that
-/// directory, then the directory itself, where a repository may already carry its own.
-#[must_use]
-pub fn scope_roots(scope: &Path) -> Vec<PathBuf> {
-    vec![workspace_config_dir(scope), scope.to_path_buf()]
-}
-
-/// the roots context is read from, highest precedence first, for every scope in order.
-///
-/// nothing here is ever written to: the deployed config dir belongs to the operator, and
-/// the workspace and daemon directories are read-only as far as `sa` is concerned.
-#[must_use]
-pub fn context_roots(workspace: &Path, cwd: Option<&Path>) -> Vec<PathBuf> {
-    scopes_with(workspace, cwd)
-        .iter()
-        .flat_map(|scope| scope_roots(scope))
-        .collect()
-}
-
-/// the scopes that apply, with the client's own directory appended when it is elsewhere.
-#[must_use]
-fn scopes_with(workspace: &Path, cwd: Option<&Path>) -> Vec<PathBuf> {
-    scopes_with_in(workspace, cwd, &home())
-}
-
-fn scopes_with_in(workspace: &Path, cwd: Option<&Path>, home: &Path) -> Vec<PathBuf> {
-    let mut scopes = context_scopes_in(workspace, home);
-    if let Some(cwd) = cwd {
-        if cwd != workspace {
-            scopes.extend(context_scopes_in(cwd, home));
-        }
+pub fn context_roots_in(
+    workspace: &Path,
+    projects_root: &Path,
+    context_root: &Path,
+) -> Vec<PathBuf> {
+    let mut roots = vec![context_root.to_path_buf()];
+    if let Some(project) = crate::project::containing(projects_root, workspace) {
+        roots.push(context_root.join(&project.group));
+        roots.push(context_root.join(&project.group).join(&project.name));
     }
-    scopes.dedup();
-    scopes
+    roots
 }
 
 /// every context file that applies to a workspace, outermost scope first, so a parent's
 /// context is followed by the child's rather than replaced by it.
 #[must_use]
-pub fn context_files(workspace: &Path, cwd: Option<&Path>) -> Vec<ContextFile> {
-    scopes_with(workspace, cwd)
+pub fn context_files(workspace: &Path) -> Vec<ContextFile> {
+    context_roots(workspace)
         .iter()
-        .flat_map(|scope| context_files_in(&scope_roots(scope)))
+        .flat_map(|root| context_files_in(std::slice::from_ref(root)))
         .collect()
 }
 
@@ -231,35 +178,35 @@ pub struct SkillRef {
     pub summary: String,
 }
 
-/// the context a directory provides, grouped by the directory it applies to.
+/// the context a workspace provides, grouped by the root it came from.
 ///
-/// this is the shape the operator is shown at the start of a session. every scope
-/// contributes, so a parent's context is listed alongside the workspace's.
+/// this is the shape the operator is shown at the start of a session: global material, the
+/// group's and the project's, each under its own root.
 #[must_use]
-pub fn context_listing(workspace: &Path, cwd: Option<&Path>) -> Vec<ContextGroup> {
-    context_listing_in(workspace, cwd, &home())
+pub fn context_listing(workspace: &Path) -> Vec<ContextGroup> {
+    context_listing_in(&context_roots(workspace))
 }
 
-/// the same, against an explicit home. keeps tests free of process-global environment.
+/// the same, against explicit roots. keeps tests free of process-global environment.
 #[must_use]
-pub fn context_listing_in(workspace: &Path, cwd: Option<&Path>, home: &Path) -> Vec<ContextGroup> {
+pub fn context_listing_in(roots: &[PathBuf]) -> Vec<ContextGroup> {
     let mut groups = Vec::new();
-    for scope in scopes_with_in(workspace, cwd, home) {
-        let roots = scope_roots(&scope);
+    for root in roots {
+        let scope = [root.clone()];
         let mut files: Vec<ContextListing> = Vec::new();
-        for file in context_files_in(&roots) {
+        for file in context_files_in(&scope) {
             files.push(ContextListing {
-                relative: relative_to(&roots, &file.path),
-                provider: provider_of(&roots, &file.path),
+                relative: relative_to(&scope, &file.path),
+                provider: provider_of(&scope, &file.path),
                 path: file.path.display().to_string(),
                 tokens: crate::tokens::estimate_rounded(&file.body),
             });
         }
-        for skill in skills_in(&roots) {
+        for skill in skills_in(&scope) {
             let body = std::fs::read_to_string(&skill.path).unwrap_or_default();
             files.push(ContextListing {
-                relative: relative_to(&roots, &skill.path),
-                provider: provider_of(&roots, &skill.path),
+                relative: relative_to(&scope, &skill.path),
+                provider: provider_of(&scope, &skill.path),
                 path: skill.path.display().to_string(),
                 tokens: crate::tokens::estimate_rounded(&body),
             });
@@ -270,7 +217,7 @@ pub fn context_listing_in(workspace: &Path, cwd: Option<&Path>, home: &Path) -> 
         files.sort_by(|left, right| left.path.cmp(&right.path));
         files.dedup_by(|left, right| left.path == right.path);
         groups.push(ContextGroup {
-            root: scope.display().to_string(),
+            root: root.display().to_string(),
             files,
         });
     }
@@ -320,13 +267,13 @@ fn skill_summary(body: &str) -> String {
         .collect()
 }
 
-/// skill directories that apply to a workspace, in the same precedence order.
+/// skill directories that apply to a workspace, global then group then project.
 #[must_use]
-pub fn skills(workspace: &Path, cwd: Option<&Path>) -> Vec<SkillRef> {
+pub fn skills(workspace: &Path) -> Vec<SkillRef> {
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
-    for scope in scopes_with(workspace, cwd) {
-        for skill in skills_in(&scope_roots(&scope)) {
+    for root in context_roots(workspace) {
+        for skill in skills_in(std::slice::from_ref(&root)) {
             if seen.insert(skill.name.clone()) {
                 out.push(skill);
             }
@@ -372,16 +319,31 @@ pub fn skills_in(roots: &[PathBuf]) -> Vec<SkillRef> {
 
 /// persona and project context for a workspace, assembled for the system prompt.
 ///
-/// read only: files are read from the config dir, the workspace and the daemon's own
-/// directory, and never created or modified.
+/// read only: files are read from the context root and its group and project directories, and
+/// never created or modified.
 #[must_use]
-pub fn context(workspace: &Path, cwd: Option<&Path>) -> Option<String> {
-    let mut parts: Vec<String> = context_files(workspace, cwd)
+pub fn context(workspace: &Path) -> Option<String> {
+    context_for_roots(&context_roots(workspace))
+}
+
+/// the same, against explicit context roots.
+#[must_use]
+pub fn context_for_roots(roots: &[PathBuf]) -> Option<String> {
+    let mut parts: Vec<String> = context_files_in(roots)
         .into_iter()
         .map(|file| file.body)
         .collect();
 
-    let found = skills(workspace, cwd);
+    // a skill name resolves once: the outermost root that provides it wins.
+    let mut seen = std::collections::HashSet::new();
+    let mut found = Vec::new();
+    for root in roots {
+        for skill in skills_in(std::slice::from_ref(root)) {
+            if seen.insert(skill.name.clone()) {
+                found.push(skill);
+            }
+        }
+    }
     if !found.is_empty() {
         let mut listing = String::from(
             "Skills available in this workspace. Read the file when the task matches it:\n",
@@ -1580,22 +1542,6 @@ mod tests {
 
         let mode = std::fs::metadata(&path).expect("stat").permissions().mode();
         assert_eq!(mode & 0o777, 0o644, "the exec bit is gone");
-    }
-
-    #[test]
-    fn slug_matches_the_pi_contexts_scheme() {
-        // a table, because two hand-written assertions of one shape is the shape waiting to be
-        // copied a third time.
-        let cases = [
-            ("/home/chrisaw/.dotfiles", "home-chrisaw-.dotfiles"),
-            (
-                "/home/chrisaw/Projects/treble_restlessos",
-                "home-chrisaw-Projects-treble_restlessos",
-            ),
-        ];
-        for (path, expected) in cases {
-            assert_eq!(slug(Path::new(path)), expected, "{path}");
-        }
     }
 
     #[test]

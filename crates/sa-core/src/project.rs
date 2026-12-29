@@ -1,0 +1,275 @@
+//! projects under `<app_dir>/projects`: the only directories a session may work in.
+//!
+//! a project is two levels deep, `<group>/<name>`, so group-wide context and skills can be
+//! layered over global ones without every project repeating them.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+
+/// why a project operation failed.
+#[derive(Debug, thiserror::Error)]
+pub enum ProjectError {
+    /// the group or name is not a safe path component.
+    #[error("invalid project name {0:?}: use a plain directory name")]
+    InvalidName(String),
+    /// a directory with that group and name already exists.
+    #[error("project already exists: {0}")]
+    Exists(String),
+    /// the filesystem refused an operation.
+    #[error("io: {0}")]
+    Io(#[from] std::io::Error),
+    /// the clone failed.
+    #[error("clone failed: {0}")]
+    Clone(String),
+    /// active sessions still work in the project.
+    #[error("project is in use by {0} active session(s); close them first")]
+    InUse(usize),
+    /// no project exists at that group and name.
+    #[error("no such project: {0}")]
+    NotFound(String),
+}
+
+/// one project, as a group and a name under the projects root.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Project {
+    /// the group directory, e.g. `work`.
+    pub group: String,
+    /// the project directory, e.g. `stuffies-agent`.
+    pub name: String,
+    /// the project root on disk.
+    pub path: PathBuf,
+}
+
+impl Project {
+    /// the `group/name` key the interface and the wire use.
+    #[must_use]
+    pub fn key(&self) -> String {
+        format!("{}/{}", self.group, self.name)
+    }
+
+    /// the display name, which is the project's own directory name.
+    #[must_use]
+    pub fn label(&self) -> &str {
+        &self.name
+    }
+}
+
+/// whether `part` is a plain directory name with no traversal.
+fn valid_component(part: &str) -> bool {
+    !part.is_empty()
+        && part != "."
+        && part != ".."
+        && !part
+            .chars()
+            .any(|c| c == '/' || c == '\\' || c == '\0' || c.is_control())
+}
+
+/// parses a `group/name` key. rejects anything that is not exactly two safe components.
+pub fn parse_key(key: &str) -> Result<(String, String), ProjectError> {
+    let mut parts = key.split('/');
+    let (Some(group), Some(name), None) = (parts.next(), parts.next(), parts.next()) else {
+        return Err(ProjectError::InvalidName(key.to_owned()));
+    };
+    if !valid_component(group) {
+        return Err(ProjectError::InvalidName(group.to_owned()));
+    }
+    if !valid_component(name) {
+        return Err(ProjectError::InvalidName(name.to_owned()));
+    }
+    Ok((group.to_owned(), name.to_owned()))
+}
+
+/// the directory a project lives at.
+#[must_use]
+pub fn project_path(root: &Path, group: &str, name: &str) -> PathBuf {
+    root.join(group).join(name)
+}
+
+/// every group directory under `root`, sorted. includes groups with no projects.
+#[must_use]
+pub fn groups(root: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = entries
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|group| valid_component(group))
+        .collect();
+    out.sort();
+    out
+}
+
+/// every project under `root`, groups and names sorted.
+#[must_use]
+pub fn list(root: &Path) -> Vec<Project> {
+    let Ok(groups) = std::fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for group_entry in groups.flatten() {
+        if !group_entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let group = group_entry.file_name().to_string_lossy().into_owned();
+        if !valid_component(&group) {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(group_entry.path()) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !valid_component(&name) {
+                continue;
+            }
+            out.push(Project {
+                group: group.clone(),
+                name,
+                path: entry.path(),
+            });
+        }
+    }
+    out.sort_by(|left, right| (&left.group, &left.name).cmp(&(&right.group, &right.name)));
+    out
+}
+
+/// the project a directory belongs to, when it is under `root/<group>/<name>`.
+#[must_use]
+pub fn containing(root: &Path, directory: &Path) -> Option<Project> {
+    let root = std::fs::canonicalize(root).ok()?;
+    let directory = std::fs::canonicalize(directory).ok()?;
+    let relative = directory.strip_prefix(&root).ok()?;
+    let mut parts = relative.components();
+    let group = parts.next()?.as_os_str().to_str()?.to_owned();
+    let name = parts.next()?.as_os_str().to_str()?.to_owned();
+    if !valid_component(&group) || !valid_component(&name) {
+        return None;
+    }
+    let path = root.join(&group).join(&name);
+    Some(Project { group, name, path })
+}
+
+/// creates a project directory, cloning `url` into it when one is given.
+///
+/// # Errors
+///
+/// invalid names, an existing directory, or a clone that failed. a clone that fails leaves
+/// no partial project behind.
+pub fn create(
+    root: &Path,
+    group: &str,
+    name: &str,
+    url: Option<&str>,
+) -> Result<Project, ProjectError> {
+    if !valid_component(group) {
+        return Err(ProjectError::InvalidName(group.to_owned()));
+    }
+    if !valid_component(name) {
+        return Err(ProjectError::InvalidName(name.to_owned()));
+    }
+    let path = project_path(root, group, name);
+    if path.exists() {
+        return Err(ProjectError::Exists(path.display().to_string()));
+    }
+    std::fs::create_dir_all(root.join(group))?;
+    let url = url.map(str::trim).filter(|url| !url.is_empty());
+    if let Some(url) = url {
+        if let Err(err) = clone(url, &path) {
+            let _ = std::fs::remove_dir_all(&path);
+            return Err(err);
+        }
+    } else {
+        std::fs::create_dir_all(&path)?;
+    }
+    Ok(Project {
+        group: group.to_owned(),
+        name: name.to_owned(),
+        path,
+    })
+}
+
+/// removes a project directory.
+///
+/// # Errors
+///
+/// an invalid name, a missing project, or a filesystem error.
+pub fn delete(root: &Path, group: &str, name: &str) -> Result<(), ProjectError> {
+    if !valid_component(group) {
+        return Err(ProjectError::InvalidName(group.to_owned()));
+    }
+    if !valid_component(name) {
+        return Err(ProjectError::InvalidName(name.to_owned()));
+    }
+    let path = project_path(root, group, name);
+    if !path.is_dir() {
+        return Err(ProjectError::NotFound(format!("{group}/{name}")));
+    }
+    std::fs::remove_dir_all(&path)?;
+    Ok(())
+}
+
+/// clones `url` into `path` with gix, blocking the calling thread.
+fn clone(url: &str, path: &Path) -> Result<(), ProjectError> {
+    let mut prepare =
+        gix::prepare_clone(url, path).map_err(|err| ProjectError::Clone(err.to_string()))?;
+    let interrupt = AtomicBool::new(false);
+    let (mut checkout, _) = prepare
+        .fetch_then_checkout(gix::progress::Discard, &interrupt)
+        .map_err(|err| ProjectError::Clone(err.to_string()))?;
+    checkout
+        .main_worktree(gix::progress::Discard, &interrupt)
+        .map_err(|err| ProjectError::Clone(err.to_string()))?;
+    Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_key_is_exactly_two_safe_components() {
+        assert_eq!(
+            parse_key("work/sa").expect("valid"),
+            ("work".to_owned(), "sa".to_owned())
+        );
+        for bad in ["", "work", "work/", "/name", "a/b/c", "../x", "work/.."] {
+            assert!(parse_key(bad).is_err(), "{bad:?} must be refused");
+        }
+    }
+
+    #[test]
+    fn groups_lists_every_group_even_when_empty() {
+        let root = tempfile::tempdir().expect("tempdir");
+        create(root.path(), "work", "a", None).expect("create");
+        std::fs::create_dir_all(root.path().join("home")).expect("dirs");
+        assert_eq!(groups(root.path()), ["home", "work"]);
+    }
+
+    #[test]
+    fn deleting_removes_the_project_directory() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let project = create(root.path(), "work", "a", None).expect("create");
+        delete(root.path(), "work", "a").expect("delete");
+        assert!(!project.path.exists(), "the directory is gone");
+        assert!(matches!(
+            delete(root.path(), "work", "a"),
+            Err(ProjectError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn listing_is_sorted_by_group_then_name() {
+        let root = tempfile::tempdir().expect("tempdir");
+        for (group, name) in [("work", "z"), ("work", "a"), ("home", "b")] {
+            create(root.path(), group, name, None).expect("create");
+        }
+        let keys: Vec<String> = list(root.path()).iter().map(Project::key).collect();
+        assert_eq!(keys, ["home/b", "work/a", "work/z"]);
+    }
+}

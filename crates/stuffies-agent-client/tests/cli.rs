@@ -8,6 +8,14 @@ use std::time::{Duration, Instant};
 
 const CLIENT: &str = env!("CARGO_BIN_EXE_sa");
 
+/// a client process with the ambient remote-daemon settings cleared, so the tests speak to
+/// the daemon they started over its unix socket.
+fn client() -> Command {
+    let mut command = Command::new(CLIENT);
+    command.env_remove("SA_REMOTE").env_remove("SA_DAEMON_KEY");
+    command
+}
+
 /// the daemon is its own binary now, and cargo names it beside the client.
 fn daemon_bin() -> PathBuf {
     std::path::Path::new(CLIENT).with_file_name(format!(
@@ -19,7 +27,7 @@ fn daemon_bin() -> PathBuf {
 struct Daemon {
     child: Child,
     socket: PathBuf,
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
 }
 
 impl Daemon {
@@ -35,10 +43,13 @@ impl Daemon {
         let token = dir.path().join("token");
         std::fs::write(&token, "test-token").expect("write token");
         let child = Command::new(daemon_bin())
+            .env_remove("SA_REMOTE")
+            .env_remove("SA_DAEMON_KEY")
             .env("SA_SOCKET", &socket)
             .env("XDG_RUNTIME_DIR", dir.path())
             .env("XDG_CONFIG_HOME", dir.path().join("config"))
             .env("SA_STATE_DIR", dir.path().join("state"))
+            .env("SA_DIR", dir.path().join("app"))
             .env("SA_TOKEN_FILE", &token)
             // a closed port, so a turn fails on the connection rather than the internet.
             .env("OPENAI_API_ENDPOINT", "http://127.0.0.1:1/v1")
@@ -51,15 +62,18 @@ impl Daemon {
         let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline {
             if socket.exists() {
-                return Self {
-                    child,
-                    socket,
-                    _dir: dir,
-                };
+                return Self { child, socket, dir };
             }
             std::thread::sleep(Duration::from_millis(20));
         }
         panic!("daemon socket never appeared at {}", socket.display());
+    }
+}
+
+impl Daemon {
+    /// the sa directory the daemon was given, where its projects live.
+    fn app_dir(&self) -> PathBuf {
+        self.dir.path().join("app")
     }
 }
 
@@ -78,7 +92,7 @@ fn hello_line() -> String {
 /// `sa --version` names the package version and the commit the binary was built from.
 #[test]
 fn version_names_the_build_commit() {
-    let out = Command::new(CLIENT)
+    let out = client()
         .arg("--version")
         .output()
         .expect("run sa --version");
@@ -103,7 +117,7 @@ fn version_names_the_build_commit() {
 fn ping_cli_reports_version() {
     let daemon = Daemon::start();
 
-    let out = Command::new(CLIENT)
+    let out = client()
         .arg("ping")
         .env("SA_SOCKET", &daemon.socket)
         .output()
@@ -126,7 +140,7 @@ fn ping_cli_fails_when_the_daemon_is_absent() {
     let dir = tempfile::tempdir().expect("tempdir");
     let missing = dir.path().join("nope.sock");
 
-    let out = Command::new(CLIENT)
+    let out = client()
         .arg("ping")
         .env("SA_SOCKET", &missing)
         .output()
@@ -141,7 +155,7 @@ fn ping_cli_fails_when_the_daemon_is_absent() {
 fn stdio_proxy_serves_ping() {
     let daemon = Daemon::start();
 
-    let mut child = Command::new(CLIENT)
+    let mut child = client()
         .args(["rpc", "--stdio"])
         .env("SA_SOCKET", &daemon.socket)
         .stdin(Stdio::piped())
@@ -179,7 +193,7 @@ fn stdio_proxy_serves_ping() {
 fn stdio_proxy_relays_errors_verbatim() {
     let daemon = Daemon::start();
 
-    let mut child = Command::new(CLIENT)
+    let mut child = client()
         .args(["rpc", "--stdio"])
         .env("SA_SOCKET", &daemon.socket)
         .stdin(Stdio::piped())
@@ -211,7 +225,7 @@ fn stdio_proxy_exits_nonzero_when_daemon_absent() {
     let dir = tempfile::tempdir().expect("tempdir");
     let missing = dir.path().join("nope.sock");
 
-    let status = Command::new(CLIENT)
+    let status = client()
         .args(["rpc", "--stdio"])
         .env("SA_SOCKET", &missing)
         .stdin(Stdio::null())
@@ -229,7 +243,7 @@ fn no_subcommand_attaches_to_the_most_recent_session() {
 
     // stdin is not a terminal here, so attach falls back to line mode; with no input it
     // attaches, prints the banner, then exits on EOF.
-    let out = Command::new(CLIENT)
+    let out = client()
         .env("SA_SOCKET", &daemon.socket)
         .stdin(Stdio::null())
         .output()
@@ -259,7 +273,7 @@ fn attached_id(stdout: &str) -> String {
 
 /// runs `sa` in the daemon's world with a closed stdin, and returns its stdout.
 fn sa(daemon: &Daemon, work: &std::path::Path, args: &[&str]) -> String {
-    let out = Command::new(CLIENT)
+    let out = client()
         .args(args)
         .env("SA_SOCKET", &daemon.socket)
         .current_dir(work)
@@ -277,10 +291,7 @@ fn sa(daemon: &Daemon, work: &std::path::Path, args: &[&str]) -> String {
 /// every subcommand the requirement names is one the binary offers.
 #[test]
 fn every_subcommand_is_a_client_except_daemon() {
-    let out = Command::new(CLIENT)
-        .arg("--help")
-        .output()
-        .expect("run sa --help");
+    let out = client().arg("--help").output().expect("run sa --help");
     assert!(out.status.success(), "sa --help failed");
     let stdout = String::from_utf8_lossy(&out.stdout);
     for command in [
@@ -297,10 +308,15 @@ fn every_subcommand_is_a_client_except_daemon() {
 #[test]
 fn context_is_inspectable_before_a_session_exists() {
     let work = tempfile::tempdir().expect("workdir");
-    std::fs::write(work.path().join("AGENTS.md"), "be brief").expect("write");
-    let out = Command::new(CLIENT)
-        .args(["context", "--dir", work.path().to_str().expect("utf8")])
+    let app = work.path().join("app");
+    let project = app.join("projects/work/demo");
+    std::fs::create_dir_all(&project).expect("dirs");
+    std::fs::create_dir_all(app.join("context/work/demo")).expect("dirs");
+    std::fs::write(app.join("context/work/demo/AGENTS.md"), "be brief").expect("write");
+    let out = client()
+        .args(["context", "--dir", project.to_str().expect("utf8")])
         .current_dir(work.path())
+        .env("SA_DIR", &app)
         .env("XDG_CONFIG_HOME", work.path().join("config"))
         .output()
         .expect("run sa context");
@@ -325,14 +341,9 @@ fn sessions_are_listed_with_their_state() {
     assert!(stdout.contains(&id), "{stdout}");
     assert!(stdout.contains("active"), "{stdout}");
     assert!(stdout.contains("STATE"), "{stdout}");
-    let title = work
-        .path()
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
     assert!(
-        stdout.contains(&title),
-        "the title is the directory: {stdout}"
+        stdout.contains("default"),
+        "the title names the project directory: {stdout}"
     );
 }
 
@@ -351,7 +362,7 @@ fn a_new_session_is_explicit() {
 #[test]
 fn an_unknown_session_id_is_refused() {
     let daemon = Daemon::start();
-    let out = Command::new(CLIENT)
+    let out = client()
         .args(["attach", "--session", "nope"])
         .env("SA_SOCKET", &daemon.socket)
         .stdin(Stdio::null())
@@ -396,10 +407,13 @@ fn first_run_needs_no_setup() {
     let socket = runtime.join("stuffies-agent").join("daemon.sock");
 
     let mut child = Command::new(daemon_bin())
+        .env_remove("SA_REMOTE")
+        .env_remove("SA_DAEMON_KEY")
         .env("XDG_RUNTIME_DIR", &runtime)
         .env_remove("SA_SOCKET")
         .env("SA_STATE_DIR", &state)
         .env("XDG_CONFIG_HOME", dir.path().join("config"))
+        .env("SA_DIR", dir.path().join("app"))
         .env("SA_TOKEN_FILE", &token)
         .env("OPENAI_API_ENDPOINT", "http://127.0.0.1:1/v1")
         .env_remove("OPENAI_API_TOKEN")
@@ -489,7 +503,7 @@ fn run_cli_exits_nonzero_when_the_turn_fails() {
     let daemon = Daemon::start();
     let work = tempfile::tempdir().expect("workdir");
 
-    let out = Command::new(CLIENT)
+    let out = client()
         .args(["run", "-p", "hello"])
         .env("SA_SOCKET", &daemon.socket)
         .current_dir(work.path())
@@ -511,10 +525,13 @@ fn run_cli_exits_nonzero_when_the_turn_fails() {
 #[test]
 fn opening_sa_where_a_session_runs_returns_to_that_session() {
     let daemon = Daemon::start();
-    let work = tempfile::tempdir().expect("workdir");
+    let first_project = daemon.app_dir().join("projects/work/one");
+    let second_project = daemon.app_dir().join("projects/work/two");
+    std::fs::create_dir_all(&first_project).expect("dirs");
+    std::fs::create_dir_all(&second_project).expect("dirs");
 
     let run = |dir: &std::path::Path| {
-        let out = Command::new(CLIENT)
+        let out = client()
             .env("SA_SOCKET", &daemon.socket)
             .current_dir(dir)
             .stdin(Stdio::null())
@@ -523,7 +540,7 @@ fn opening_sa_where_a_session_runs_returns_to_that_session() {
         String::from_utf8_lossy(&out.stdout).into_owned()
     };
 
-    let first = run(work.path());
+    let first = run(&first_project);
     let id = first
         .split("attached to ")
         .nth(1)
@@ -532,17 +549,16 @@ fn opening_sa_where_a_session_runs_returns_to_that_session() {
         .to_owned();
     assert!(!id.is_empty(), "expected a session id, got: {first}");
 
-    let second = run(work.path());
+    let second = run(&first_project);
     assert!(
         second.contains(&id),
         "the directory already had session {id}, got: {second}"
     );
 
-    // and a different directory gets its own session rather than that one.
-    let elsewhere = tempfile::tempdir().expect("other dir");
-    let third = run(elsewhere.path());
+    // and a different project gets its own session rather than that one.
+    let third = run(&second_project);
     assert!(
         !third.contains(&id),
-        "a new directory must not reuse {id}: {third}"
+        "a new project must not reuse {id}: {third}"
     );
 }

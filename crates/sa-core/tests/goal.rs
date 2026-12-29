@@ -67,6 +67,11 @@ fn manager(dir: &std::path::Path, provider: &Arc<GatedProvider>) -> Arc<Manager>
             lock_dir: dir.join("locks"),
             checkpoint_dir: dir.join("checkpoints"),
             spill_dir: dir.join("spill"),
+            projects_dir: dir
+                .parent()
+                .and_then(std::path::Path::parent)
+                .map_or_else(|| dir.to_path_buf(), std::path::Path::to_path_buf),
+            context_dir: dir.join("context"),
             turn_timeout_secs: 30,
             aux_budget_secs: 5,
             tool_timeout_secs: 600,
