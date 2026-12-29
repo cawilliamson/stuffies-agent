@@ -1919,6 +1919,8 @@ impl ProjectItem {
 /// optional git url.
 #[derive(Debug, Clone, Default)]
 pub struct ProjectForm {
+    /// the daemon the project lives on.
+    pub daemon: Daemon,
     /// the group the project belongs to, chosen from the group list.
     pub group: String,
     /// the project directory name.
@@ -1934,6 +1936,8 @@ pub struct ProjectForm {
 /// the create-group form: just the new group's directory name.
 #[derive(Debug, Clone, Default)]
 pub struct GroupForm {
+    /// the daemon the group is created on.
+    pub daemon: Daemon,
     /// the group name being created.
     pub name: String,
     /// why the last enter did not submit.
@@ -1960,6 +1964,8 @@ pub struct CloneProgress {
 /// the typed confirmation before a project or group is deleted.
 #[derive(Debug, Clone)]
 pub struct DeleteConfirm {
+    /// the daemon the project or group lives on.
+    pub daemon: Daemon,
     /// the `group/name` or group being deleted.
     pub key: String,
     /// the directory name the operator must type to confirm.
@@ -2040,16 +2046,16 @@ pub enum Action {
     CloseTab,
     /// jump straight to a tab by index.
     SwitchTab(usize),
-    /// move the active tab to the other daemon, keeping its directory.
-    SwapDaemon,
     /// the operator chose a session to resume.
     ResumePicked(String),
     /// the operator chose a reasoning effort level.
     EffortPicked(String),
-    /// the operator chose a project, as `group/name`.
-    ProjectPicked(String),
+    /// the operator chose a project, as `group/name`, on a daemon.
+    ProjectPicked(Daemon, String),
     /// the operator submitted the add-new-project form.
     ProjectAdd {
+        /// the daemon the project lives on.
+        daemon: Daemon,
         /// the group the project belongs to.
         group: String,
         /// the project directory name.
@@ -2058,11 +2064,11 @@ pub enum Action {
         url: String,
     },
     /// the operator confirmed deleting a project, as `group/name`.
-    ProjectDelete(String),
+    ProjectDelete(Daemon, String),
     /// the operator submitted the create-group form.
-    GroupAdd(String),
+    GroupAdd(Daemon, String),
     /// the operator confirmed deleting a group.
-    GroupDelete(String),
+    GroupDelete(Daemon, String),
     /// keystrokes for the open terminal.
     TermInput(Vec<u8>),
     /// leave the open terminal, stopping its shell.
@@ -2095,10 +2101,10 @@ pub struct App {
     pub clone: Option<CloneProgress>,
     /// the group whose project list the picker is showing.
     pub pending_group: Option<String>,
+    /// the daemon the group/project picker is working on.
+    pub pending_daemon: Option<Daemon>,
     /// the typed delete confirmation, when it is up.
     pub delete_confirm: Option<DeleteConfirm>,
-    /// the daemon a project picker is choosing a swap target for, when it came from ctrl+g.
-    pub pending_swap: Option<Daemon>,
     /// each daemon's projects, as last listed, for completion.
     pub projects: std::collections::HashMap<Daemon, Vec<ProjectItem>>,
     /// each daemon's project groups, including empty groups.
@@ -2153,7 +2159,7 @@ impl App {
             clone: None,
             delete_confirm: None,
             pending_group: None,
-            pending_swap: None,
+            pending_daemon: None,
             projects: std::collections::HashMap::new(),
             project_groups: std::collections::HashMap::new(),
             confirm: None,
@@ -2363,42 +2369,49 @@ impl App {
             .unwrap_or_default()
     }
 
-    /// opens the group picker for `daemon`: every group plus a create-group row.
-    pub fn open_group_picker(&mut self, daemon: Daemon, pending_swap: Option<Daemon>) {
-        let mut groups = self
-            .project_groups
-            .get(&daemon)
-            .cloned()
-            .unwrap_or_default();
-        for project in self.projects.get(&daemon).cloned().unwrap_or_default() {
-            if !groups.contains(&project.group) {
-                groups.push(project.group);
+    /// opens the group picker across every attached daemon, grouped by host, with a
+    /// create-group row under each host.
+    pub fn open_group_picker(&mut self) {
+        let mut items: Vec<PickerItem> = Vec::new();
+        let daemons = if self.daemons.is_empty() {
+            vec![Daemon::Local]
+        } else {
+            self.daemons.clone()
+        };
+        for daemon in daemons {
+            items.push(PickerItem {
+                id: String::new(),
+                label: format!("{}:", daemon.name()),
+            });
+            let mut groups = self
+                .project_groups
+                .get(&daemon)
+                .cloned()
+                .unwrap_or_default();
+            for project in self.projects.get(&daemon).cloned().unwrap_or_default() {
+                if !groups.contains(&project.group) {
+                    groups.push(project.group);
+                }
             }
+            groups.sort();
+            for group in groups {
+                items.push(PickerItem {
+                    id: format!("{}/{}", daemon.tag(), group),
+                    label: format!("  {group}"),
+                });
+            }
+            items.push(PickerItem {
+                id: format!("{}/__new__", daemon.tag()),
+                label: "  + create group".to_owned(),
+            });
         }
-        groups.sort();
-        let mut items: Vec<PickerItem> = groups
-            .into_iter()
-            .map(|group| PickerItem {
-                id: group.clone(),
-                label: group,
-            })
-            .collect();
-        items.push(PickerItem {
-            id: "__newgroup__".to_owned(),
-            label: "+ create group".to_owned(),
-        });
-        self.pending_swap = pending_swap;
         self.pending_group = None;
-        self.open_picker(PickerKind::Group, "group", items);
+        self.pending_daemon = None;
+        self.open_picker(PickerKind::Group, "groups", items);
     }
 
     /// opens the project picker for one group on `daemon`, with an add-new row.
-    pub fn open_project_picker(
-        &mut self,
-        daemon: Daemon,
-        pending_swap: Option<Daemon>,
-        group: &str,
-    ) {
+    pub fn open_project_picker(&mut self, daemon: Daemon, group: &str) {
         let mut items: Vec<PickerItem> = self
             .projects
             .get(&daemon)
@@ -2415,9 +2428,13 @@ impl App {
             id: "__add__".to_owned(),
             label: "+ add new project".to_owned(),
         });
-        self.pending_swap = pending_swap;
+        self.pending_daemon = Some(daemon);
         self.pending_group = Some(group.to_owned());
-        self.open_picker(PickerKind::Project, format!("project · {group}"), items);
+        self.open_picker(
+            PickerKind::Project,
+            format!("projects · {} · {group}", daemon.name()),
+            items,
+        );
     }
 
     /// opens a picker over the interface, replacing any that is already up.
@@ -2522,7 +2539,9 @@ impl App {
             PickerKind::Resume => Action::ResumePicked(id),
             PickerKind::Effort => Action::EffortPicked(id),
             PickerKind::Project if id == "__add__" => {
+                let daemon = self.pending_daemon.unwrap_or_else(|| self.tab().daemon);
                 self.project_form = Some(ProjectForm {
+                    daemon,
                     group: self.pending_group.clone().unwrap_or_default(),
                     field: 0,
                     ..ProjectForm::default()
@@ -2530,16 +2549,23 @@ impl App {
                 self.touch();
                 Action::None
             }
-            PickerKind::Project => Action::ProjectPicked(id),
-            PickerKind::Group if id == "__newgroup__" => {
-                self.group_form = Some(GroupForm::default());
-                self.touch();
-                Action::None
+            PickerKind::Project => {
+                let daemon = self.pending_daemon.unwrap_or_else(|| self.tab().daemon);
+                Action::ProjectPicked(daemon, id)
             }
             PickerKind::Group => {
-                let daemon = self.pending_swap.unwrap_or_else(|| self.tab().daemon);
-                let pending = self.pending_swap;
-                self.open_project_picker(daemon, pending, &id);
+                let Some((daemon, rest)) = parse_host_id(&id) else {
+                    return Action::None;
+                };
+                if rest == "__new__" {
+                    self.group_form = Some(GroupForm {
+                        daemon,
+                        ..GroupForm::default()
+                    });
+                    self.touch();
+                } else {
+                    self.open_project_picker(daemon, &rest);
+                }
                 Action::None
             }
         })
@@ -2706,8 +2732,26 @@ impl App {
                         matches!(picker.kind, PickerKind::Group | PickerKind::Project)
                     }) =>
             {
+                let daemon = self
+                    .picker
+                    .as_ref()
+                    .and_then(|picker| {
+                        if picker.kind == PickerKind::Group {
+                            picker
+                                .items
+                                .get(picker.selected)
+                                .and_then(|item| parse_host_id(&item.id))
+                                .map(|(daemon, _)| daemon)
+                        } else {
+                            self.pending_daemon
+                        }
+                    })
+                    .unwrap_or_else(|| self.tab().daemon);
                 self.picker = None;
-                self.group_form = Some(GroupForm::default());
+                self.group_form = Some(GroupForm {
+                    daemon,
+                    ..GroupForm::default()
+                });
                 self.touch();
                 Action::None
             }
@@ -2719,17 +2763,27 @@ impl App {
             {
                 let chosen = self.picker.as_ref().and_then(|picker| {
                     let item = picker.items.get(picker.selected)?;
-                    (!item.id.is_empty() && item.id != "__add__" && item.id != "__newgroup__")
-                        .then(|| (picker.kind, item.id.clone()))
+                    if item.id.is_empty() || item.id == "__add__" {
+                        return None;
+                    }
+                    Some((picker.kind, item.id.clone()))
                 });
-                if let Some((kind, key)) = chosen {
-                    let is_group = kind == PickerKind::Group;
-                    let name = if is_group {
-                        key.clone()
+                if let Some((kind, raw)) = chosen {
+                    let (daemon, key, name, is_group) = if kind == PickerKind::Group {
+                        let Some((daemon, group)) = parse_host_id(&raw) else {
+                            return Action::None;
+                        };
+                        if group == "__new__" {
+                            return Action::None;
+                        }
+                        (daemon, group.clone(), group, true)
                     } else {
-                        key.rsplit('/').next().unwrap_or_default().to_owned()
+                        let daemon = self.pending_daemon.unwrap_or_else(|| self.tab().daemon);
+                        let name = raw.rsplit('/').next().unwrap_or_default().to_owned();
+                        (daemon, raw, name, false)
                     };
                     self.delete_confirm = Some(DeleteConfirm {
+                        daemon,
                         key,
                         name,
                         is_group,
@@ -2742,8 +2796,8 @@ impl App {
             }
             KeyCode::Esc => {
                 self.picker = None;
-                self.pending_swap = None;
                 self.pending_group = None;
+                self.pending_daemon = None;
                 self.project_form = None;
                 self.group_form = None;
                 self.delete_confirm = None;
@@ -2762,7 +2816,8 @@ impl App {
         match key.code {
             KeyCode::Esc => {
                 self.project_form = None;
-                self.pending_swap = None;
+                self.pending_group = None;
+                self.pending_daemon = None;
                 self.touch();
                 Action::None
             }
@@ -2802,10 +2857,16 @@ impl App {
                     self.touch();
                     return Action::None;
                 }
+                let daemon = form.daemon;
                 let group = form.group.clone();
                 self.project_form = None;
                 self.touch();
-                Action::ProjectAdd { group, name, url }
+                Action::ProjectAdd {
+                    daemon,
+                    group,
+                    name,
+                    url,
+                }
             }
             _ => Action::None,
         }
@@ -2819,9 +2880,7 @@ impl App {
         match key.code {
             KeyCode::Esc => {
                 self.group_form = None;
-                let daemon = self.pending_swap.unwrap_or_else(|| self.tab().daemon);
-                let pending = self.pending_swap;
-                self.open_group_picker(daemon, pending);
+                self.open_group_picker();
                 Action::None
             }
             KeyCode::Backspace => {
@@ -2843,9 +2902,10 @@ impl App {
                     self.touch();
                     return Action::None;
                 }
+                let daemon = form.daemon;
                 self.group_form = None;
                 self.touch();
-                Action::GroupAdd(name)
+                Action::GroupAdd(daemon, name)
             }
             _ => Action::None,
         }
@@ -2880,15 +2940,16 @@ impl App {
                     self.touch();
                     return Action::None;
                 }
+                let daemon = confirm.daemon;
                 let key = confirm.key.clone();
                 let is_group = confirm.is_group;
                 self.delete_confirm = None;
                 self.picker = None;
                 self.touch();
                 if is_group {
-                    Action::GroupDelete(key)
+                    Action::GroupDelete(daemon, key)
                 } else {
-                    Action::ProjectDelete(key)
+                    Action::ProjectDelete(daemon, key)
                 }
             }
             _ => Action::None,
@@ -3063,10 +3124,6 @@ impl App {
                 KeyCode::Char('c' | 'd') => Action::Quit,
                 // plain ctrl+n / ctrl+w, with the shifted forms accepted as aliases.
                 KeyCode::Char('n' | 'N' | 't' | 'T') => Action::NewTab,
-                // swaps the tab between the local and the remote daemon. ctrl+h would be the
-                // memory-friendly key, but 0x08 is what a terminal sends for backspace, so on
-                // anything without the kitty keyboard protocol it eats the key next to enter.
-                KeyCode::Char('g' | 'G') => Action::SwapDaemon,
                 KeyCode::Char('-' | 'z') => {
                     self.tab_mut().undo();
                     Action::None
@@ -4056,6 +4113,17 @@ impl Completion {
     fn typed(&self, name: &str) -> String {
         format!("{}{name}", self.shown_dir)
     }
+}
+
+/// parses a `<host-tag>/<group>` picker id into the daemon it belongs to and the group.
+fn parse_host_id(id: &str) -> Option<(Daemon, String)> {
+    let (tag, rest) = id.split_once('/')?;
+    let daemon = match tag {
+        "L" => Daemon::Local,
+        "R" => Daemon::Remote,
+        _ => return None,
+    };
+    Some((daemon, rest.to_owned()))
 }
 
 /// the previous selectable row, skipping group headings.

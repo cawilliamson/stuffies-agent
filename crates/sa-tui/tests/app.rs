@@ -2188,15 +2188,6 @@ fn a_strip_keeps_the_other_daemon_s_tabs() {
 }
 
 #[test]
-fn ctrl_g_swaps_the_tab_to_the_other_daemon() {
-    let mut app = App::new("s", "m");
-    assert_eq!(app.on_key(ctrl('g')), Action::SwapDaemon);
-    assert_eq!(app.tab().daemon, Daemon::Local);
-    assert_eq!(Daemon::Local.other(), Daemon::Remote);
-    assert_eq!(Daemon::Remote.other(), Daemon::Local);
-}
-
-#[test]
 fn the_strip_and_bar_name_the_daemon_a_tab_is_on() {
     let mut app = App::new("s", "m");
     app.tab_mut().cwd = "/work/local-thing".to_owned();
@@ -2219,7 +2210,6 @@ fn the_strip_and_bar_name_the_daemon_a_tab_is_on() {
         screen.contains(" remote "),
         "the bar names the active tab's daemon:\n{screen}"
     );
-    assert!(screen.contains("ctrl+g daemon"), "{screen}");
 }
 
 #[test]
@@ -3651,7 +3641,7 @@ fn the_group_picker_lists_groups_and_create_group_then_projects() {
         }],
         vec!["empty".to_owned(), "work".to_owned()],
     );
-    app.open_group_picker(Daemon::Local, None);
+    app.open_group_picker();
     let shown = screen(&mut app, 100, 20);
     assert!(shown.contains("work"), "{shown}");
     assert!(shown.contains("empty"), "empty groups are listed: {shown}");
@@ -3672,7 +3662,7 @@ fn the_group_picker_lists_groups_and_create_group_then_projects() {
 #[test]
 fn an_empty_group_list_still_offers_create_group() {
     let mut app = App::new("session-abcdef", "m");
-    app.open_group_picker(Daemon::Local, None);
+    app.open_group_picker();
     let shown = screen(&mut app, 100, 20);
     assert!(shown.contains("+ create group"), "{shown}");
     assert_eq!(app.on_key(key(KeyCode::Enter)), Action::None);
@@ -3682,14 +3672,14 @@ fn an_empty_group_list_still_offers_create_group() {
     }
     assert_eq!(
         app.on_key(key(KeyCode::Enter)),
-        Action::GroupAdd("newgroup".to_owned())
+        Action::GroupAdd(Daemon::Local, "newgroup".to_owned())
     );
 }
 
 #[test]
 fn pressing_c_or_choosing_create_group_shows_the_form() {
     let mut app = App::new("session-abcdef", "m");
-    app.open_group_picker(Daemon::Local, None);
+    app.open_group_picker();
     // the shortcut opens the form and the form is drawn, not silently set.
     assert_eq!(app.on_key(key(KeyCode::Char('c'))), Action::None);
     assert!(app.group_form.is_some());
@@ -3712,7 +3702,7 @@ fn deleting_a_group_asks_for_its_name() {
         }],
         vec!["empty".to_owned(), "work".to_owned()],
     );
-    app.open_group_picker(Daemon::Local, None);
+    app.open_group_picker();
     // the first row is the empty group.
     assert_eq!(app.on_key(key(KeyCode::Char('d'))), Action::None);
     let confirm = app.delete_confirm.as_ref().expect("the confirmation opens");
@@ -3724,9 +3714,50 @@ fn deleting_a_group_asks_for_its_name() {
     }
     assert_eq!(
         app.on_key(key(KeyCode::Enter)),
-        Action::GroupDelete("empty".to_owned())
+        Action::GroupDelete(Daemon::Local, "empty".to_owned())
     );
     assert!(app.delete_confirm.is_none());
+}
+
+#[test]
+fn the_group_picker_lists_each_hosts_groups_separately() {
+    let mut app = App::new("session-abcdef", "m");
+    app.daemons = vec![Daemon::Local, Daemon::Remote];
+    app.set_projects(
+        Daemon::Local,
+        vec![ProjectItem {
+            group: "work".to_owned(),
+            name: "blah".to_owned(),
+            path: "/projects/work/blah".to_owned(),
+        }],
+        vec!["work".to_owned()],
+    );
+    app.set_projects(
+        Daemon::Remote,
+        vec![ProjectItem {
+            group: "work".to_owned(),
+            name: "cheese".to_owned(),
+            path: "/projects/work/cheese".to_owned(),
+        }],
+        vec!["work".to_owned(), "tamberine".to_owned()],
+    );
+    app.open_group_picker();
+    let shown = screen(&mut app, 100, 24);
+    assert!(shown.contains("local:"), "{shown}");
+    assert!(shown.contains("remote:"), "{shown}");
+    assert!(shown.contains("tamberine"), "{shown}");
+
+    // choose the remote work group: only remote projects are offered.
+    // rows: heading local, work, +create, heading remote, tamberine, work, +create
+    assert_eq!(app.on_key(key(KeyCode::Down)), Action::None);
+    assert_eq!(app.on_key(key(KeyCode::Down)), Action::None);
+    assert_eq!(app.on_key(key(KeyCode::Down)), Action::None);
+    assert_eq!(app.on_key(key(KeyCode::Enter)), Action::None);
+    let projects_shown = screen(&mut app, 100, 24);
+    assert!(projects_shown.contains("cheese"), "{projects_shown}");
+    assert!(!projects_shown.contains("blah"), "{projects_shown}");
+    assert_eq!(app.pending_daemon, Some(Daemon::Remote));
+    assert_eq!(app.pending_group.as_deref(), Some("work"));
 }
 
 #[test]
@@ -3754,7 +3785,7 @@ fn the_clone_progress_screen_is_drawn_while_a_clone_runs() {
 fn the_add_project_form_returns_the_group_name_and_url() {
     let mut app = App::new("session-abcdef", "m");
     app.set_projects(Daemon::Local, Vec::new(), vec!["work".to_owned()]);
-    app.open_group_picker(Daemon::Local, None);
+    app.open_group_picker();
     // work is the first row; choosing it shows the empty project list with add-new.
     assert_eq!(app.on_key(key(KeyCode::Enter)), Action::None);
     assert_eq!(app.on_key(key(KeyCode::Enter)), Action::None);
@@ -3774,6 +3805,7 @@ fn the_add_project_form_returns_the_group_name_and_url() {
     assert_eq!(
         app.on_key(key(KeyCode::Enter)),
         Action::ProjectAdd {
+            daemon: Daemon::Local,
             group: "work".to_owned(),
             name: "newproj".to_owned(),
             url: "https://example/repo".to_owned(),
@@ -3793,7 +3825,7 @@ fn deleting_a_project_asks_for_its_name() {
         }],
         vec!["work".to_owned()],
     );
-    app.open_project_picker(Daemon::Local, None, "work");
+    app.open_project_picker(Daemon::Local, "work");
     assert_eq!(app.on_key(key(KeyCode::Char('d'))), Action::None);
     let confirm = app.delete_confirm.as_ref().expect("the confirmation opens");
     assert_eq!(confirm.key, "work/alpha");
@@ -3816,7 +3848,7 @@ fn deleting_a_project_asks_for_its_name() {
     }
     assert_eq!(
         app.on_key(key(KeyCode::Enter)),
-        Action::ProjectDelete("work/alpha".to_owned())
+        Action::ProjectDelete(Daemon::Local, "work/alpha".to_owned())
     );
     assert!(app.delete_confirm.is_none());
 }

@@ -81,12 +81,10 @@ answer leaves the window working locally and says so once. Every session either 
 about is a tab in the same strip, tagged with the host it is on (`1L` / `1R`, and the status
 bar names it), because that is what decides whose files the turn edits.
 
-`ctrl+g` moves the active tab to the other daemon, keeping its project: the tab becomes a
-session on that host for the same `<group>/<name>` — the one already working there, or a new
-one — and its transcript is read from that host's own log. When the other host has no copy of
-that project the swap says so and offers that host's project list to choose from, including
-adding a project from a git url. Nothing about the old host's history carries over, and the
-session it left behind stays where it was, still a tab if you go back.
+`/project` lists every attached daemon's groups under its host heading, so the same group
+name on local and remote is chosen with the host it belongs to. Selecting a group shows the
+projects from that group on that host; choosing a project opens it in the current tab when it
+is empty, or a new tab when the tab already has a conversation.
 
 `/project` opens the active tab's daemon's group list, with a `<Create Group>` row even when
 the list is empty (pressing `c` does the same). Picking a group shows that group's projects with

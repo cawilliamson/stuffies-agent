@@ -807,10 +807,6 @@ pub fn status_bar(app: &App, width: u16) -> Line<'static> {
     } else {
         " \u{2191}\u{2193} history \u{00b7} ctrl+t new \u{00b7} ctrl+w close \u{00b7} ctrl+1..9 jump"
     });
-    // swapping hosts is only a key when there is another host to swap to.
-    if app.multi_daemon() {
-        hint.push_str(" \u{00b7} ctrl+g daemon");
-    }
     // the shortcut is only offered while there is a tail to open, so it never claims a key
     // that would do nothing.
     if tab

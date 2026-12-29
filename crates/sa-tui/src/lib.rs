@@ -553,7 +553,7 @@ enum Flow {
     Quit,
 }
 
-/// the project and daemon-swap actions, which all speak to a daemon about projects.
+/// the project actions, which all speak to a daemon about projects.
 #[allow(clippy::future_not_send)]
 async fn apply_project_action(
     daemons: &mut Daemons,
@@ -562,90 +562,60 @@ async fn apply_project_action(
     action: Action,
 ) -> Result<Flow, String> {
     match action {
-        Action::SwapDaemon => {
-            let target = app.tab().daemon.other();
-            let reason = daemons.remote_error().map(str::to_owned);
-            if let Some(client) = daemons.client(target) {
-                swap_daemon(client, app, fallback_model, target).await;
-            } else {
-                let why = reason.unwrap_or_else(|| {
-                    "no remote daemon: set SA_REMOTE and SA_DAEMON_KEY".to_owned()
-                });
-                app.tab_mut().push(app::Role::Error, why);
+        Action::ProjectPicked(daemon, key) => {
+            let path = app
+                .projects
+                .get(&daemon)
+                .and_then(|projects| projects.iter().find(|project| project.key() == key))
+                .map(|project| project.path.clone());
+            if let (Some(client), Some(path)) = (daemons.client(daemon), path) {
+                enter_project(client, app, fallback_model, daemon, &key, &path).await;
             }
         }
-        Action::ProjectPicked(key) => {
-            let pending = app.pending_swap.take();
-            if let Some(target) = pending {
-                let path = app
-                    .projects
-                    .get(&target)
-                    .and_then(|projects| projects.iter().find(|project| project.key() == key))
-                    .map(|project| project.path.clone());
-                if let (Some(client), Some(path)) = (daemons.client(target), path) {
-                    swap_to_project(client, app, fallback_model, target, &path).await;
-                }
-            } else {
-                let which = app.tab().daemon;
-                let path = app
-                    .projects
-                    .get(&which)
-                    .and_then(|projects| projects.iter().find(|project| project.key() == key))
-                    .map(|project| project.path.clone());
-                if let (Some(client), Some(path)) = (daemons.client(which), path) {
-                    enter_project(client, app, fallback_model, which, &key, &path).await;
-                }
-            }
-        }
-        Action::GroupAdd(group) => {
-            let which = app.pending_swap.unwrap_or_else(|| app.tab().daemon);
-            let Some(client) = daemons.client(which) else {
+        Action::GroupAdd(daemon, group) => {
+            let Some(client) = daemons.client(daemon) else {
                 return Ok(Flow::Skip);
             };
             match rpc(client, "project.group.add", json!({"group": group})).await {
                 Ok(_) => {
                     if let Ok((projects, groups)) = list_projects(client).await {
-                        app.set_projects(which, projects, groups);
+                        app.set_projects(daemon, projects, groups);
                     }
                     app.tab_mut()
                         .push(app::Role::System, format!("group created: {group}"));
-                    let pending = app.pending_swap;
-                    app.open_project_picker(which, pending, &group);
+                    app.open_project_picker(daemon, &group);
                 }
                 Err(err) => {
                     app.tab_mut().push(app::Role::Error, err.clone());
                     app.group_form = Some(app::GroupForm {
+                        daemon,
                         name: group,
                         error: Some(err),
                     });
                 }
             }
         }
-        Action::GroupDelete(group) => {
-            let which = app.pending_swap.unwrap_or_else(|| app.tab().daemon);
-            let Some(client) = daemons.client(which) else {
+        Action::GroupDelete(daemon, group) => {
+            let Some(client) = daemons.client(daemon) else {
                 return Ok(Flow::Skip);
             };
             match rpc(client, "project.group.delete", json!({"group": group})).await {
                 Ok(_) => {
                     if let Ok((projects, groups)) = list_projects(client).await {
-                        app.set_projects(which, projects, groups);
+                        app.set_projects(daemon, projects, groups);
                     }
                     app.tab_mut()
                         .push(app::Role::System, format!("group deleted: {group}"));
-                    let pending = app.pending_swap;
-                    app.open_group_picker(which, pending);
+                    app.open_group_picker();
                 }
                 Err(err) => {
                     app.tab_mut().push(app::Role::Error, err);
-                    let pending = app.pending_swap;
-                    app.open_group_picker(which, pending);
+                    app.open_group_picker();
                 }
             }
         }
-        Action::ProjectDelete(key) => {
-            let which = app.pending_swap.unwrap_or_else(|| app.tab().daemon);
-            let Some(client) = daemons.client(which) else {
+        Action::ProjectDelete(daemon, key) => {
+            let Some(client) = daemons.client(daemon) else {
                 return Ok(Flow::Skip);
             };
             let (group, name) = key
@@ -660,23 +630,25 @@ async fn apply_project_action(
             {
                 Ok(_) => {
                     if let Ok((projects, groups)) = list_projects(client).await {
-                        app.set_projects(which, projects, groups);
+                        app.set_projects(daemon, projects, groups);
                     }
                     app.tab_mut()
                         .push(app::Role::System, format!("project deleted: {key}"));
-                    let pending = app.pending_swap;
-                    app.open_project_picker(which, pending, group);
+                    app.open_project_picker(daemon, group);
                 }
                 Err(err) => {
                     app.tab_mut().push(app::Role::Error, err);
-                    let pending = app.pending_swap;
-                    app.open_project_picker(which, pending, group);
+                    app.open_project_picker(daemon, group);
                 }
             }
         }
-        Action::ProjectAdd { group, name, url } => {
-            let which = app.pending_swap.unwrap_or_else(|| app.tab().daemon);
-            let Some(client) = daemons.client(which) else {
+        Action::ProjectAdd {
+            daemon,
+            group,
+            name,
+            url,
+        } => {
+            let Some(client) = daemons.client(daemon) else {
                 return Ok(Flow::Skip);
             };
             let trimmed = url.trim().to_owned();
@@ -704,6 +676,7 @@ async fn apply_project_action(
                     Err(err) => {
                         app.tab_mut().push(app::Role::Error, err.clone());
                         app.project_form = Some(app::ProjectForm {
+                            daemon,
                             group,
                             name,
                             url,
@@ -719,24 +692,20 @@ async fn apply_project_action(
                     let key = added["key"].as_str().unwrap_or_default().to_owned();
                     let path = added["path"].as_str().unwrap_or_default().to_owned();
                     if let Ok((projects, groups)) = list_projects(client).await {
-                        app.set_projects(which, projects, groups);
+                        app.set_projects(daemon, projects, groups);
                     }
-                    if app.pending_swap.take().is_some() {
-                        swap_to_project(client, app, fallback_model, which, &path).await;
-                    } else {
-                        enter_project(client, app, fallback_model, which, &key, &path).await;
-                    }
+                    enter_project(client, app, fallback_model, daemon, &key, &path).await;
                 }
                 Err(err) => {
                     app.tab_mut().push(app::Role::Error, err);
                     app.project_form = Some(app::ProjectForm {
+                        daemon,
                         group,
                         name,
                         url,
                         field: 0,
                         error: None,
                     });
-                    app.pending_swap = None;
                 }
             }
         }
@@ -815,12 +784,11 @@ async fn apply_action(
 ) -> Result<Flow, String> {
     if matches!(
         &action,
-        Action::SwapDaemon
-            | Action::ProjectPicked(_)
+        Action::ProjectPicked(..)
             | Action::ProjectAdd { .. }
-            | Action::ProjectDelete(_)
-            | Action::GroupAdd(_)
-            | Action::GroupDelete(_)
+            | Action::ProjectDelete(..)
+            | Action::GroupAdd(..)
+            | Action::GroupDelete(..)
     ) {
         return apply_project_action(daemons, app, fallback_model, action).await;
     }
@@ -843,12 +811,11 @@ async fn apply_action(
         Action::SwitchTab(index) => app.switch_tab(index),
         // every rpc below goes to the daemon the active tab is attached to: that tab's
         // files, its shell and its turn belong to that host and no other.
-        Action::SwapDaemon
-        | Action::ProjectPicked(_)
+        Action::ProjectPicked(..)
         | Action::ProjectAdd { .. }
-        | Action::ProjectDelete(_)
-        | Action::GroupAdd(_)
-        | Action::GroupDelete(_) => {
+        | Action::ProjectDelete(..)
+        | Action::GroupAdd(..)
+        | Action::GroupDelete(..) => {
             unreachable!("project actions are handled above");
         }
         Action::Cancel
@@ -932,6 +899,11 @@ async fn apply_action(
             }
         }
         Action::Command(command) => {
+            if command.trim() == "/project" {
+                refresh_all_projects(daemons, app).await;
+                app.open_group_picker();
+                return Ok(Flow::Continue);
+            }
             let which = app.tab().daemon;
             let Some(client) = daemons.client(which) else {
                 return Ok(Flow::Skip);
@@ -1004,6 +976,21 @@ async fn model_catalog(client: &mut Client) -> Vec<(String, app::ServedModel)> {
         .unwrap_or_default()
 }
 
+/// refreshes every attached daemon's projects and groups, so the group picker can show
+/// both hosts.
+#[allow(clippy::future_not_send)]
+async fn refresh_all_projects(daemons: &mut Daemons, app: &mut App) {
+    let attached = app.daemons.clone();
+    for which in attached {
+        let Some(client) = daemons.client(which) else {
+            continue;
+        };
+        if let Ok((projects, groups)) = list_projects(client).await {
+            app.set_projects(which, projects, groups);
+        }
+    }
+}
+
 /// the projects and groups one daemon reported.
 async fn list_projects(
     client: &mut Client,
@@ -1036,14 +1023,6 @@ async fn list_projects(
     Ok((projects, groups))
 }
 
-/// the `group/name` a working directory names, as the last two path components.
-fn project_key_of(cwd: &str) -> Option<String> {
-    let path = std::path::Path::new(cwd);
-    let name = path.file_name()?.to_str()?;
-    let group = path.parent()?.file_name()?.to_str()?;
-    Some(format!("{group}/{name}"))
-}
-
 /// changes the active tab to a project on its own daemon.
 #[allow(clippy::future_not_send)]
 async fn set_project(client: &mut Client, app: &mut App, daemon: Daemon, key: &str, path: &str) {
@@ -1071,8 +1050,9 @@ async fn set_project(client: &mut Client, app: &mut App, daemon: Daemon, key: &s
     }
 }
 
-/// enters a project from the picker: an empty tab is repointed, a tab that already has a
-/// conversation gets a new tab for the chosen project so its work is not lost.
+/// enters a project from the picker: an empty tab is repointed (or replaced when the
+/// project is on the other daemon), a tab that already has a conversation gets a new tab
+/// for the chosen project so its work is not lost.
 #[allow(clippy::future_not_send)]
 async fn enter_project(
     client: &mut Client,
@@ -1083,7 +1063,11 @@ async fn enter_project(
     path: &str,
 ) {
     if !app.tab().has_content() {
-        set_project(client, app, daemon, key, path).await;
+        if app.tab().daemon == daemon {
+            set_project(client, app, daemon, key, path).await;
+        } else {
+            replace_active_tab_with_project(client, app, fallback_model, daemon, path).await;
+        }
         return;
     }
     match create_session(client, path).await {
@@ -1264,48 +1248,14 @@ async fn sync_tabs(
     Ok(())
 }
 
-/// moves the active tab to the other daemon. the same project must exist there: when it
-/// does the tab moves onto it, and when it does not the operator is told and offered the
-/// other host's projects to choose from.
+/// replaces the active tab with a session on `path` on `daemon`: reusing the session already
+/// working there or making a fresh one.
 #[allow(clippy::future_not_send)]
-async fn swap_daemon(client: &mut Client, app: &mut App, fallback_model: &str, target: Daemon) {
-    let (projects, groups) = match list_projects(client).await {
-        Ok(listed) => listed,
-        Err(err) => {
-            app.tab_mut()
-                .push(app::Role::Error, format!("{}: {err}", target.name()));
-            return;
-        }
-    };
-    app.set_projects(target, projects.clone(), groups);
-    let Some(key) = project_key_of(&tab_cwd(app)) else {
-        app.tab_mut().push(
-            app::Role::Error,
-            format!("{}: this session is not in a project", target.name()),
-        );
-        app.open_group_picker(target, Some(target));
-        return;
-    };
-    if let Some(project) = projects.iter().find(|project| project.key() == key) {
-        let path = project.path.clone();
-        swap_to_project(client, app, fallback_model, target, &path).await;
-    } else {
-        app.tab_mut().push(
-            app::Role::Error,
-            format!("{} has no copy of {key} — choose a project", target.name()),
-        );
-        app.open_group_picker(target, Some(target));
-    }
-}
-
-/// moves the active tab to `path` on the other daemon, reusing a session that already works
-/// there or making a fresh one.
-#[allow(clippy::future_not_send)]
-async fn swap_to_project(
+async fn replace_active_tab_with_project(
     client: &mut Client,
     app: &mut App,
     fallback_model: &str,
-    target: Daemon,
+    daemon: Daemon,
     path: &str,
 ) {
     let cwd = path.to_owned();
@@ -1313,7 +1263,7 @@ async fn swap_to_project(
         Ok(rows) => rows,
         Err(err) => {
             app.tab_mut()
-                .push(app::Role::Error, format!("{}: {err}", target.name()));
+                .push(app::Role::Error, format!("{}: {err}", daemon.name()));
             return;
         }
     };
@@ -1339,7 +1289,7 @@ async fn swap_to_project(
     if let Some(index) = app
         .tabs
         .iter()
-        .position(|tab| tab.daemon == target && tab.session == id)
+        .position(|tab| tab.daemon == daemon && tab.session == id)
     {
         app.switch_tab(index);
         return;
@@ -1347,9 +1297,9 @@ async fn swap_to_project(
     let index = app.active.min(app.tabs.len().saturating_sub(1));
     let model = tab_model(&row, fallback_model);
     app.tabs[index] = app::Tab::new(id, model);
-    app.tabs[index].daemon = target;
+    app.tabs[index].daemon = daemon;
     app.touch();
-    open_tab(client, app, &row, fallback_model, target).await;
+    open_tab(client, app, &row, fallback_model, daemon).await;
 }
 
 /// the directory the active tab works in.
@@ -1856,206 +1806,6 @@ mod daemon_tests {
     // the mock daemon is a task beside the client, so the runtime must be able to run both:
     // a single-threaded one never schedules the server while the client is busy writing.
     #[tokio::test(flavor = "multi_thread")]
-    async fn ctrl_g_moves_the_tab_to_the_remote_daemon() {
-        let local_replies = vec![
-            (
-                "model.list",
-                json!([{"id": "m", "context_limit": 1_000_000}]),
-            ),
-            (
-                "session.list",
-                json!([session_row("s1", "/projects/work/sa")]),
-            ),
-            (
-                "project.list",
-                json!({"projects": [{"group": "work", "name": "sa", "path": "/projects/work/sa"}]}),
-            ),
-            ("events.replay", json!({"events": []})),
-            ("events.subscribe", json!({"subscription_id": 1})),
-        ];
-        let (local, local_server) = daemon(local_replies);
-        // the other host has the same project but no session in it yet, so the swap makes one.
-        let (remote, remote_server) = daemon(vec![
-            (
-                "model.list",
-                json!([{"id": "m", "context_limit": 1_000_000}]),
-            ),
-            (
-                "project.list",
-                json!({"projects": [{"group": "work", "name": "sa", "path": "/projects/work/sa"}]}),
-            ),
-            ("session.list", json!([])),
-            ("session.create", json!({"session_id": "r1"})),
-            ("events.replay", json!({"events": []})),
-            ("events.subscribe", json!({"subscription_id": 1})),
-        ]);
-        let mut daemons = Daemons::local(local).with_remote(remote);
-        let backend = ratatui::backend::TestBackend::new(100, 24);
-        let mut terminal = Terminal::new(backend).expect("terminal");
-
-        let swap = Event::Key(crossterm::event::KeyEvent::new(
-            crossterm::event::KeyCode::Char('g'),
-            crossterm::event::KeyModifiers::CONTROL,
-        ));
-        let quit = Event::Key(crossterm::event::KeyEvent::new(
-            crossterm::event::KeyCode::Char('c'),
-            crossterm::event::KeyModifiers::CONTROL,
-        ));
-        run_with(
-            &mut daemons,
-            Some("s1".to_owned()),
-            false,
-            &mut terminal,
-            keys(vec![swap, quit]),
-        )
-        .await
-        .expect("run");
-
-        let screen: String = terminal
-            .backend()
-            .buffer()
-            .content()
-            .iter()
-            .map(ratatui::buffer::Cell::symbol)
-            .collect();
-        assert!(screen.contains("1R"), "the tab is on remote now:\n{screen}");
-        assert!(screen.contains(" remote "), "{screen}");
-
-        drop(daemons);
-        let remote_seen = remote_server.await.expect("remote");
-        assert!(
-            remote_seen
-                .iter()
-                .any(|r| r["method"] == "session.create"
-                    && r["params"]["cwd"] == "/projects/work/sa"),
-            "the other host got a session for the same project: {remote_seen:?}"
-        );
-        assert!(
-            remote_seen
-                .iter()
-                .any(|r| r["method"] == "events.subscribe"),
-            "its history is subscribed: {remote_seen:?}"
-        );
-        let local_seen = local_server.await.expect("local");
-        assert!(
-            !local_seen.iter().any(|r| r["method"] == "session.create"),
-            "the local daemon was left alone: {local_seen:?}"
-        );
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn ctrl_g_without_the_project_offers_the_other_daemon_s_projects() {
-        let local_replies = vec![
-            (
-                "model.list",
-                json!([{"id": "m", "context_limit": 1_000_000}]),
-            ),
-            (
-                "session.list",
-                json!([session_row("s1", "/projects/work/sa")]),
-            ),
-            (
-                "project.list",
-                json!({"projects": [{"group": "work", "name": "sa", "path": "/projects/work/sa"}]}),
-            ),
-            ("events.replay", json!({"events": []})),
-            ("events.subscribe", json!({"subscription_id": 1})),
-        ];
-        let (local, _local_server) = daemon(local_replies);
-        let (remote, _remote_server) = daemon(vec![
-            (
-                "model.list",
-                json!([{"id": "m", "context_limit": 1_000_000}]),
-            ),
-            (
-                "project.list",
-                json!({"projects": [{"group": "home", "name": "other", "path": "/projects/home/other"}]}),
-            ),
-            ("session.list", json!([])),
-            ("events.replay", json!({"events": []})),
-            ("events.subscribe", json!({"subscription_id": 1})),
-        ]);
-        let mut daemons = Daemons::local(local).with_remote(remote);
-        let backend = ratatui::backend::TestBackend::new(100, 24);
-        let mut terminal = Terminal::new(backend).expect("terminal");
-
-        let swap = Event::Key(crossterm::event::KeyEvent::new(
-            crossterm::event::KeyCode::Char('g'),
-            crossterm::event::KeyModifiers::CONTROL,
-        ));
-        let quit = Event::Key(crossterm::event::KeyEvent::new(
-            crossterm::event::KeyCode::Char('c'),
-            crossterm::event::KeyModifiers::CONTROL,
-        ));
-        run_with(
-            &mut daemons,
-            Some("s1".to_owned()),
-            false,
-            &mut terminal,
-            keys(vec![swap, quit]),
-        )
-        .await
-        .expect("run");
-
-        let screen: String = terminal
-            .backend()
-            .buffer()
-            .content()
-            .iter()
-            .map(ratatui::buffer::Cell::symbol)
-            .collect();
-        assert!(
-            screen.contains("remote has"),
-            "the missing project is announced in the transcript:\n{screen}"
-        );
-        assert!(
-            screen.contains("+ create group"),
-            "the other host's group picker is offered:\n{screen}"
-        );
-        assert!(
-            screen.contains("home"),
-            "its group is listed before the projects:\n{screen}"
-        );
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_swap_with_no_remote_says_so() {
-        let (client, _server) = daemon(startup_replies());
-        let backend = ratatui::backend::TestBackend::new(100, 24);
-        let mut terminal = Terminal::new(backend).expect("terminal");
-
-        let swap = Event::Key(crossterm::event::KeyEvent::new(
-            crossterm::event::KeyCode::Char('g'),
-            crossterm::event::KeyModifiers::CONTROL,
-        ));
-        let quit = Event::Key(crossterm::event::KeyEvent::new(
-            crossterm::event::KeyCode::Char('c'),
-            crossterm::event::KeyModifiers::CONTROL,
-        ));
-        run_with(
-            &mut Daemons::local(client),
-            Some("s1".to_owned()),
-            false,
-            &mut terminal,
-            keys(vec![swap, quit]),
-        )
-        .await
-        .expect("run");
-
-        let screen: String = terminal
-            .backend()
-            .buffer()
-            .content()
-            .iter()
-            .map(ratatui::buffer::Cell::symbol)
-            .collect();
-        assert!(
-            screen.contains("no remote daemon"),
-            "the key says why it did nothing:\n{screen}"
-        );
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
     async fn slash_term_sends_keystrokes_to_the_daemon_s_shell() {
         let mut replies = startup_replies();
         replies.push(("term.open", json!({"term_id": "term-1"})));
@@ -2354,6 +2104,68 @@ mod daemon_tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn project_command_lists_both_hosts_groups() {
+        let local = vec![
+            (
+                "model.list",
+                json!([{"id": "m", "context_limit": 1_000_000}]),
+            ),
+            (
+                "session.list",
+                json!([session_row("s1", "/projects/work/blah")]),
+            ),
+            (
+                "project.list",
+                json!({"projects": [{"group": "work", "name": "blah", "path": "/projects/work/blah"}], "groups": ["work"]}),
+            ),
+            ("events.replay", json!({"events": []})),
+            ("events.subscribe", json!({"subscription_id": 1})),
+        ];
+        let (local, _local_server) = daemon(local);
+        let remote = vec![
+            (
+                "model.list",
+                json!([{"id": "m", "context_limit": 1_000_000}]),
+            ),
+            ("session.list", json!([])),
+            (
+                "project.list",
+                json!({"projects": [{"group": "work", "name": "cheese", "path": "/projects/work/cheese"}], "groups": ["tamberine", "work"]}),
+            ),
+            ("events.replay", json!({"events": []})),
+            ("events.subscribe", json!({"subscription_id": 1})),
+        ];
+        let (remote, _remote_server) = daemon(remote);
+        let mut daemons = Daemons::local(local).with_remote(remote);
+        let backend = ratatui::backend::TestBackend::new(100, 24);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+
+        let mut stream = typed("/project");
+        stream.push(press(crossterm::event::KeyCode::Enter));
+        run_with(
+            &mut daemons,
+            Some("s1".to_owned()),
+            false,
+            &mut terminal,
+            keys(stream),
+        )
+        .await
+        .expect("run");
+
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(ratatui::buffer::Cell::symbol)
+            .collect();
+        assert!(screen.contains("local:"), "{screen}");
+        assert!(screen.contains("remote:"), "{screen}");
+        assert!(screen.contains("tamberine"), "{screen}");
+        assert!(screen.contains("+ create group"), "{screen}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn project_command_switches_the_tab_to_a_project() {
         let mut replies = startup_replies();
         replies.push((
@@ -2637,7 +2449,7 @@ async fn project_command(
         return Ok(());
     }
     if arg.is_empty() {
-        app.open_group_picker(daemon, None);
+        app.open_group_picker();
         return Ok(());
     }
     let chosen = app
@@ -3095,11 +2907,7 @@ async fn apply_frame(
                 }
                 app.tab_mut()
                     .push(app::Role::System, format!("project cloned: {key}"));
-                if app.pending_swap.take().is_some() {
-                    swap_to_project(client, app, fallback_model, from, &path).await;
-                } else {
-                    enter_project(client, app, fallback_model, from, &key, &path).await;
-                }
+                enter_project(client, app, fallback_model, from, &key, &path).await;
                 app.touch();
             }
         }
@@ -3112,6 +2920,7 @@ async fn apply_frame(
                     .to_owned();
                 app.tab_mut().push(app::Role::Error, error.clone());
                 app.project_form = Some(app::ProjectForm {
+                    daemon: from,
                     group: clone.group,
                     name: clone.name,
                     url: clone.url,
