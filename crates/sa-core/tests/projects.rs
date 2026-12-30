@@ -129,6 +129,22 @@ fn deleting_a_project_refuses_while_a_session_works_in_it() {
 }
 
 #[test]
+fn a_context_group_with_no_projects_is_still_listed() {
+    let app = app_dir();
+    let root = app.path().join("projects");
+    std::fs::create_dir_all(app.path().join("context/work")).expect("context dir");
+    std::fs::create_dir_all(app.path().join("context/_global")).expect("global dir");
+    project::create(&root, "personal", "one", None).expect("create");
+    let keys = manager(app.path()).list_projects();
+    assert_eq!(keys.len(), 1);
+    assert_eq!(
+        manager(app.path()).project_groups(),
+        ["personal", "work"],
+        "context groups are offered too, but _global is not a group"
+    );
+}
+
+#[test]
 fn adding_an_existing_project_is_refused() {
     let app = app_dir();
     let root = app.path().join("projects");

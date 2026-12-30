@@ -666,10 +666,19 @@ impl Manager {
         crate::project::list(&self.config.projects_dir)
     }
 
-    /// every project group on this host, sorted, including empty groups.
+    /// every project group on this host, sorted, including empty groups. groups from the
+    /// context tree count too, so a group with context but no project yet is still offered.
     #[must_use]
     pub fn project_groups(&self) -> Vec<String> {
-        crate::project::groups(&self.config.projects_dir)
+        let mut groups = crate::project::groups(&self.config.projects_dir);
+        groups.extend(
+            crate::project::groups(&self.config.context_dir)
+                .into_iter()
+                .filter(|group| group != "_global"),
+        );
+        groups.sort();
+        groups.dedup();
+        groups
     }
 
     /// creates a project, cloning `url` when one is given.
