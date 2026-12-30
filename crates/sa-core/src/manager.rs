@@ -732,6 +732,26 @@ impl Manager {
         job_id
     }
 
+    /// fetches the project's upstream and fast-forwards to it when the worktree is clean.
+    ///
+    /// # Errors
+    ///
+    /// an invalid or missing project, or a git/io failure while updating.
+    pub fn update_project(
+        &self,
+        group: &str,
+        name: &str,
+    ) -> Result<crate::project::Update, crate::project::ProjectError> {
+        crate::project::parse_key(&format!("{group}/{name}"))?;
+        let path = crate::project::project_path(&self.config.projects_dir, group, name);
+        if !path.is_dir() {
+            return Err(crate::project::ProjectError::NotFound(format!(
+                "{group}/{name}"
+            )));
+        }
+        crate::project::update(&path)
+    }
+
     /// creates an empty project group directory on this host.
     pub fn add_group(&self, group: &str) -> Result<(), crate::project::ProjectError> {
         crate::project::create_group(&self.config.projects_dir, group)

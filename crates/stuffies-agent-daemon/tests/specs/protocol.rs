@@ -532,7 +532,7 @@ async fn a_silent_connection_is_closed() {
 /// lsp.list            mcp.list             model.effort model.list           model.select
 /// ping project.add     project.clone       project.delete       project.group.add
 /// project.group.delete project.list
-/// project.list
+/// project.list        project.update
 /// session.attach
 /// session.create      session.cwd          session.delete
 /// session.list        session.rename       session.restore session.usage        term.close
@@ -560,7 +560,7 @@ async fn a_dropped_method_is_an_unknown_method() {
 /// lsp.list            mcp.list             model.effort model.list           model.select
 /// ping project.add     project.clone       project.delete       project.group.add
 /// project.group.delete project.list
-/// project.list
+/// project.list        project.update
 /// session.attach
 /// session.create      session.cwd          session.delete
 /// session.list        session.rename       session.restore session.usage        term.close

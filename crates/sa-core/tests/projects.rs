@@ -166,6 +166,171 @@ fn adding_an_existing_project_is_refused() {
     assert!(project::create(&root, "work", "../sa", None).is_err());
 }
 
+fn git_repo() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let git = |args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir.path())
+            .status()
+            .expect("git");
+        assert!(status.success(), "git {args:?} failed");
+    };
+    git(&["init", "-q", "-b", "main"]);
+    git(&["config", "user.email", "spec@test"]);
+    git(&["config", "user.name", "spec"]);
+    dir
+}
+
+fn commit_all(dir: &std::path::Path, message: &str) -> String {
+    for args in [&["add", "-A"][..], &["commit", "-qm", message][..]] {
+        let status = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .status()
+            .expect("git");
+        assert!(status.success(), "git {args:?} failed");
+    }
+    let output = std::process::Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(dir)
+        .output()
+        .expect("git");
+    String::from_utf8(output.stdout)
+        .expect("utf8")
+        .trim()
+        .to_owned()
+}
+
+fn cloned_project() -> (tempfile::TempDir, tempfile::TempDir, std::path::PathBuf) {
+    let source = git_repo();
+    std::fs::write(source.path().join("file.txt"), "one\n").expect("write");
+    std::fs::write(source.path().join("old.txt"), "old\n").expect("write");
+    commit_all(source.path(), "one");
+    let app = app_dir();
+    let root = app.path().join("projects");
+    let project = project::create(
+        &root,
+        "work",
+        "demo",
+        Some(source.path().to_str().expect("utf8")),
+    )
+    .expect("clone");
+    (source, app, project.path)
+}
+
+#[test]
+fn update_fast_forwards_a_clean_project() {
+    let (source, _app, path) = cloned_project();
+    std::fs::write(source.path().join("file.txt"), "two\n").expect("write");
+    std::fs::write(source.path().join("new.txt"), "new\n").expect("write");
+    std::fs::remove_file(source.path().join("old.txt")).expect("remove");
+    let latest = commit_all(source.path(), "two");
+
+    let outcome = project::update(&path).expect("update");
+    assert!(
+        matches!(outcome, project::Update::Updated { .. }),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(path.join("file.txt")).expect("read"),
+        "two\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(path.join("new.txt")).expect("read"),
+        "new\n"
+    );
+    assert!(
+        !path.join("old.txt").exists(),
+        "deleted upstream file is removed"
+    );
+    let head = std::process::Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(&path)
+        .output()
+        .expect("git");
+    assert_eq!(String::from_utf8(head.stdout).expect("utf8").trim(), latest);
+    assert!(matches!(
+        project::update(&path).expect("second update"),
+        project::Update::UpToDate
+    ));
+}
+
+#[test]
+fn update_leaves_a_dirty_worktree_alone() {
+    let (source, _app, path) = cloned_project();
+    std::fs::write(source.path().join("file.txt"), "upstream\n").expect("write");
+    let latest = commit_all(source.path(), "upstream");
+    std::fs::write(path.join("file.txt"), "local change\n").expect("write");
+
+    let outcome = project::update(&path).expect("update");
+    assert_eq!(outcome, project::Update::Dirty);
+    assert_eq!(
+        std::fs::read_to_string(path.join("file.txt")).expect("read"),
+        "local change\n",
+        "pending local changes are never overwritten"
+    );
+    let head = std::process::Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(&path)
+        .output()
+        .expect("git");
+    assert_ne!(String::from_utf8(head.stdout).expect("utf8").trim(), latest);
+
+    // an untracked file also makes the project dirty, so it cannot be trampled by a checkout.
+    std::fs::write(path.join("file.txt"), "one\n").expect("restore");
+    std::fs::write(path.join("notes.txt"), "mine\n").expect("untracked");
+    assert_eq!(
+        project::update(&path).expect("update"),
+        project::Update::Dirty
+    );
+    assert_eq!(
+        std::fs::read_to_string(path.join("notes.txt")).expect("read"),
+        "mine\n"
+    );
+}
+
+#[test]
+fn update_refuses_to_rewrite_a_diverged_branch() {
+    let (source, _app, path) = cloned_project();
+    std::fs::write(source.path().join("file.txt"), "upstream\n").expect("write");
+    commit_all(source.path(), "upstream");
+
+    for args in [
+        &["config", "user.email", "spec@test"][..],
+        &["config", "user.name", "spec"][..],
+    ] {
+        let status = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&path)
+            .status()
+            .expect("git");
+        assert!(status.success());
+    }
+    std::fs::write(path.join("file.txt"), "local\n").expect("write");
+    commit_all(&path, "local");
+
+    assert_eq!(
+        project::update(&path).expect("update"),
+        project::Update::Diverged
+    );
+    assert_eq!(
+        std::fs::read_to_string(path.join("file.txt")).expect("read"),
+        "local\n"
+    );
+}
+
+#[test]
+fn update_ignores_a_plain_directory() {
+    let app = app_dir();
+    let root = app.path().join("projects");
+    let project = project::create(&root, "work", "plain", None).expect("create");
+    assert_eq!(
+        project::update(&project.path).expect("update"),
+        project::Update::NotRepository
+    );
+}
+
 #[test]
 fn a_project_can_be_cloned_from_a_repository() {
     let source = tempfile::tempdir().expect("source");

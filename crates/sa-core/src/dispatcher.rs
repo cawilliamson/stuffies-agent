@@ -162,6 +162,7 @@ impl Dispatcher {
             "project.group.add" => self.project_group_add(&params),
             "project.group.delete" => self.project_group_delete(&params),
             "project.list" => self.project_list(),
+            "project.update" => self.project_update(&params),
             "session.attach" => self.session_attach(&params),
             "session.create" => self.session_create(conn, &params),
             "session.cwd" => self.session_cwd(&params),
@@ -579,6 +580,26 @@ impl Dispatcher {
             "projects": projects,
             "groups": self.manager.project_groups(),
         }))
+    }
+
+    fn project_update(&self, params: &Value) -> Result<Value, RpcError> {
+        let group = string_field(params, "group")?;
+        let name = string_field(params, "name")?;
+        let update = self
+            .manager
+            .update_project(&group, &name)
+            .map_err(|err| RpcError::new(code::INVALID_PARAMS, err.to_string()))?;
+        Ok(match update {
+            crate::project::Update::NotRepository => json!({"status": "not_repository"}),
+            crate::project::Update::UpToDate => json!({"status": "up_to_date"}),
+            crate::project::Update::Dirty => json!({"status": "dirty"}),
+            crate::project::Update::Diverged => json!({"status": "diverged"}),
+            crate::project::Update::NoUpstream => json!({"status": "no_upstream"}),
+            crate::project::Update::Detached => json!({"status": "detached"}),
+            crate::project::Update::Updated { from, to } => {
+                json!({"status": "updated", "from": from, "to": to})
+            }
+        })
     }
 
     fn project_group_delete(&self, params: &Value) -> Result<Value, RpcError> {

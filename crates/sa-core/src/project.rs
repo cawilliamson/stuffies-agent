@@ -24,6 +24,9 @@ pub enum ProjectError {
     /// active sessions still work in the project.
     #[error("project is in use by {0} active session(s); close them first")]
     InUse(usize),
+    /// updating the project from its upstream failed.
+    #[error("update failed: {0}")]
+    Sync(String),
     /// no project exists at that group and name.
     #[error("no such project: {0}")]
     NotFound(String),
@@ -296,6 +299,199 @@ pub fn delete(root: &Path, group: &str, name: &str) -> Result<(), ProjectError> 
     }
     std::fs::remove_dir_all(&path)?;
     Ok(())
+}
+
+/// what happened when a project was checked for the latest upstream commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Update {
+    /// the project is not a git repository, so there is nothing to pull.
+    NotRepository,
+    /// the branch already points at the latest upstream commit.
+    UpToDate,
+    /// the worktree had uncommitted or untracked changes, so nothing was changed.
+    Dirty,
+    /// the branch and upstream diverged, so a fast-forward was not possible.
+    Diverged,
+    /// the branch has no upstream tracking branch to pull from.
+    NoUpstream,
+    /// HEAD is detached or unborn, so there is no branch to update.
+    Detached,
+    /// the branch was fast-forwarded to the latest upstream commit.
+    Updated {
+        /// the commit the branch pointed at before.
+        from: String,
+        /// the commit the branch points at now.
+        to: String,
+    },
+}
+
+/// fetches the project's upstream branch and fast-forwards to it when the worktree is clean.
+///
+/// pending local changes always win: a dirty worktree is left untouched. a diverged branch
+/// or a detached head is also left untouched. failures to reach the remote are returned as
+/// errors so the interface can say why the update did not happen.
+///
+/// # Errors
+///
+/// filesystem or git failures reading the repository, fetching, checking out or moving the
+/// branch.
+pub fn update(path: &Path) -> Result<Update, ProjectError> {
+    use gix::bstr::ByteSlice as _;
+    use gix::remote::Direction;
+
+    let sync = |err: gix::Error| ProjectError::Sync(err.to_string());
+    if !path.join(".git").exists() {
+        return Ok(Update::NotRepository);
+    }
+    let mut repo = gix::open(path).map_err(sync)?;
+    {
+        repo.committer_or_set_generic_fallback().map_err(sync)?;
+    }
+    let head = repo.head().map_err(sync)?;
+    if head.is_detached() || head.is_unborn() {
+        return Ok(Update::Detached);
+    }
+    let Some(branch_name) = head.referent_name().map(ToOwned::to_owned) else {
+        return Ok(Update::Detached);
+    };
+    let Some(tracking) = repo
+        .branch_remote_tracking_ref_name(branch_name.as_ref(), Direction::Fetch)
+        .transpose()
+        .map_err(sync)?
+    else {
+        return Ok(Update::NoUpstream);
+    };
+    let Some(remote_name) = repo.branch_remote_name(branch_name.shorten(), Direction::Fetch) else {
+        return Ok(Update::NoUpstream);
+    };
+    let remote = repo.find_remote(remote_name.as_bstr()).map_err(sync)?;
+
+    // uncommitted or untracked work in the project blocks the update before any fetch: a
+    // clean checkout is the only one we will replace.
+    {
+        let mut status = repo
+            .status(gix::progress::Discard)
+            .map_err(sync)?
+            .into_iter(std::iter::empty::<gix::bstr::BString>())
+            .map_err(sync)?;
+        if let Some(item) = status.next() {
+            item.map_err(sync)?;
+            return Ok(Update::Dirty);
+        }
+    }
+
+    let connection = remote.connect(Direction::Fetch).map_err(sync)?;
+    let prepare = connection
+        .prepare_fetch(
+            gix::progress::Discard,
+            gix::remote::ref_map::Options::default(),
+        )
+        .map_err(sync)?;
+    let interrupt = AtomicBool::new(false);
+    prepare
+        .receive(gix::progress::Discard, &interrupt)
+        .map_err(sync)?;
+
+    let current = repo.head_id().map_err(sync)?.detach();
+    let target = repo
+        .find_reference(&tracking)
+        .map_err(sync)?
+        .peel_to_id()
+        .map_err(sync)?
+        .detach();
+    if current == target {
+        return Ok(Update::UpToDate);
+    }
+    if !repo.is_ancestor(current, target).map_err(sync)? {
+        // the local branch already contains the upstream tip, or the two have diverged.
+        // either way there is nothing safe to fast-forward to.
+        return Ok(if repo.is_ancestor(target, current).map_err(sync)? {
+            Update::UpToDate
+        } else {
+            Update::Diverged
+        });
+    }
+    let workdir = repo
+        .workdir()
+        .ok_or_else(|| ProjectError::Sync("repository has no worktree".to_owned()))?
+        .to_path_buf();
+
+    let target_tree = repo
+        .find_commit(target)
+        .map_err(sync)?
+        .tree_id()
+        .map_err(sync)?
+        .detach();
+    let mut new_index = repo.index_from_tree(&target_tree).map_err(sync)?;
+    let old_index = repo.index_or_empty().map_err(sync)?;
+    let kept: std::collections::HashSet<Vec<u8>> = new_index
+        .entries()
+        .iter()
+        .map(|entry| entry.path(&new_index).as_bytes().to_vec())
+        .collect();
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+        for entry in old_index.entries() {
+            let path = entry.path(&old_index);
+            if kept.contains(path.as_bytes()) {
+                continue;
+            }
+            let file = workdir.join(std::ffi::OsStr::from_bytes(path.as_bytes()));
+            match std::fs::remove_file(&file) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(ProjectError::Io(err)),
+            }
+            let mut parent = file.parent();
+            while let Some(dir) = parent {
+                if dir == workdir || std::fs::remove_dir(dir).is_err() {
+                    break;
+                }
+                parent = dir.parent();
+            }
+        }
+    }
+
+    let mut options = repo
+        .checkout_options(gix::worktree::stack::state::attributes::Source::IdMapping)
+        .map_err(sync)?;
+    options.destination_is_initially_empty = false;
+    options.overwrite_existing = true;
+    let progress = gix::progress::Discard;
+    let outcome = gix_worktree_state::checkout(
+        &mut new_index,
+        &workdir,
+        repo.objects
+            .clone()
+            .into_arc()
+            .map_err(|err| ProjectError::Sync(err.to_string()))?,
+        &progress,
+        &progress,
+        &interrupt,
+        options,
+    )
+    .map_err(sync)?;
+    if !outcome.errors.is_empty() {
+        return Err(ProjectError::Sync(format!(
+            "checkout left {} path(s) unwritten",
+            outcome.errors.len()
+        )));
+    }
+    new_index
+        .write(
+            gix::index::write::Options::default(),
+            gix_fs::SharedPermissions::default(),
+        )
+        .map_err(sync)?;
+    repo.find_reference(&branch_name)
+        .map_err(sync)?
+        .set_target_id(target, "pull: fast-forward")
+        .map_err(sync)?;
+
+    Ok(Update::Updated {
+        from: current.to_string(),
+        to: target.to_string(),
+    })
 }
 
 /// clones `url` into `path` with gix, reporting the stage as it moves through fetch and

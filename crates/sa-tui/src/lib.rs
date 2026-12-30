@@ -1123,9 +1123,43 @@ async fn list_projects(
     Ok((projects, groups))
 }
 
+/// fast-forwards the project to its latest upstream commit when it can, returning the
+/// notice the operator should see when anything worth saying happened.
+///
+/// the daemon skips the update when local changes are pending, so this never overwrites
+/// work in progress; a failure is reported without blocking the switch into the project.
+#[allow(clippy::future_not_send)]
+async fn sync_project(client: &mut Client, key: &str) -> Option<String> {
+    let (group, name) = key.split_once('/').unwrap_or((key, key));
+    let update = match client
+        .call("project.update", json!({"group": group, "name": name}))
+        .await
+    {
+        Ok(update) => update,
+        Err(err) => return Some(format!("project: {key} update failed: {err}")),
+    };
+    match update["status"].as_str() {
+        Some("updated") => {
+            let from = update["from"].as_str().unwrap_or_default();
+            let to = update["to"].as_str().unwrap_or_default();
+            Some(format!(
+                "project: {key} updated {}..{}",
+                app::short_id(from),
+                app::short_id(to)
+            ))
+        }
+        Some("dirty") => Some(format!("project: {key} not updated: uncommitted changes")),
+        Some("diverged") => Some(format!(
+            "project: {key} not updated: branch has diverged from upstream"
+        )),
+        _ => None,
+    }
+}
+
 /// changes the active tab to a project on its own daemon.
 #[allow(clippy::future_not_send)]
 async fn set_project(client: &mut Client, app: &mut App, daemon: Daemon, key: &str, path: &str) {
+    let update = sync_project(client, key).await;
     let sid = app.tab().session.clone();
     match rpc(
         client,
@@ -1145,6 +1179,9 @@ async fn set_project(client: &mut Client, app: &mut App, daemon: Daemon, key: &s
             app.touch();
             app.tab_mut()
                 .push(app::Role::System, format!("project: {key}"));
+            if let Some(notice) = update {
+                app.tab_mut().push(app::Role::System, notice);
+            }
         }
         Err(err) => app.tab_mut().push(app::Role::Error, err),
     }
@@ -1166,10 +1203,11 @@ async fn enter_project(
         if app.tab().daemon == daemon {
             set_project(client, app, daemon, key, path).await;
         } else {
-            replace_active_tab_with_project(client, app, fallback_model, daemon, path).await;
+            replace_active_tab_with_project(client, app, fallback_model, daemon, key, path).await;
         }
         return;
     }
+    let update = sync_project(client, key).await;
     match create_session(client, path).await {
         Ok(id) => {
             if let Err(err) = sync_tabs(client, app, fallback_model, path, daemon).await {
@@ -1180,6 +1218,9 @@ async fn enter_project(
                 app.switch_tab(index);
                 app.tab_mut()
                     .push(app::Role::System, format!("project: {key}"));
+                if let Some(notice) = update {
+                    app.tab_mut().push(app::Role::System, notice);
+                }
             }
         }
         Err(err) => app.tab_mut().push(app::Role::Error, err),
@@ -1356,8 +1397,10 @@ async fn replace_active_tab_with_project(
     app: &mut App,
     fallback_model: &str,
     daemon: Daemon,
+    key: &str,
     path: &str,
 ) {
+    let update = sync_project(client, key).await;
     let cwd = path.to_owned();
     let rows = match list_sessions(client).await {
         Ok(rows) => rows,
@@ -1392,6 +1435,9 @@ async fn replace_active_tab_with_project(
         .position(|tab| tab.daemon == daemon && tab.session == id)
     {
         app.switch_tab(index);
+        if let Some(notice) = update {
+            app.tab_mut().push(app::Role::System, notice);
+        }
         return;
     }
     let index = app.active.min(app.tabs.len().saturating_sub(1));
@@ -1400,6 +1446,9 @@ async fn replace_active_tab_with_project(
     app.tabs[index].daemon = daemon;
     app.touch();
     open_tab(client, app, &row, fallback_model, daemon).await;
+    if let Some(notice) = update {
+        app.tab_mut().push(app::Role::System, notice);
+    }
 }
 
 /// the directory the active tab works in.
