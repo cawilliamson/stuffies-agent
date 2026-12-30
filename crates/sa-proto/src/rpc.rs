@@ -156,6 +156,9 @@ pub struct HelloResult {
     /// the commit the daemon was built from.
     #[serde(default)]
     pub build_rev: String,
+    /// identifies this daemon process, so a window can refuse to attach to one daemon twice.
+    #[serde(default)]
+    pub instance_id: String,
 }
 
 /// `ping` result. `uptime_seconds` is monotonic daemon uptime, not wall clock.

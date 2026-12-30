@@ -91,6 +91,8 @@ pub struct Client {
     /// some other call is in flight.
     unmatched: std::collections::BTreeMap<i64, serde_json::Value>,
     timeout: std::time::Duration,
+    /// the daemon process this client is attached to, filled in by `handshake`.
+    instance_id: String,
 }
 
 impl Client {
@@ -124,6 +126,7 @@ impl Client {
             queued: std::collections::VecDeque::new(),
             unmatched: std::collections::BTreeMap::new(),
             timeout: CALL_TIMEOUT,
+            instance_id: String::new(),
         }
     }
 
@@ -163,7 +166,14 @@ impl Client {
                 DAEMON_VERSION
             )));
         }
+        self.instance_id = result.instance_id.clone();
         Ok(result)
+    }
+
+    /// the daemon process this client handshook with, or `""` before `handshake`.
+    #[must_use]
+    pub fn instance_id(&self) -> &str {
+        &self.instance_id
     }
 
     /// sends a request and waits for its response, queueing notifications that arrive in

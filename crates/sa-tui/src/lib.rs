@@ -46,9 +46,23 @@ impl Daemons {
         }
     }
 
-    /// adds the daemon on the other host.
+    /// adds the daemon on the other host, refusing a second connection to the same daemon.
+    ///
+    /// every event a daemon emits is delivered once per subscribed connection. attaching the
+    /// same daemon as both local and remote would therefore apply each delta twice, which is
+    /// how a transcript starts saying everything twice. the handshake gives each daemon
+    /// process an instance id, so this cannot slip through as a misconfigured `SA_REMOTE`
+    /// or `SA_SOCKET`.
     #[must_use]
     pub fn with_remote(mut self, client: Client) -> Self {
+        let local = self.local.instance_id();
+        let remote = client.instance_id();
+        if !local.is_empty() && local == remote {
+            self.remote_error = Some(format!(
+                "remote daemon at the configured address is the same daemon as local (instance {local})"
+            ));
+            return self;
+        }
         self.remote = Some(client);
         self.remote_error = None;
         self
@@ -2105,6 +2119,44 @@ mod daemon_tests {
 
         drop(client);
         let _ = server.await.expect("server");
+    }
+
+    async fn handshaken(instance_id: &str) -> Client {
+        let (mut client, _server) = daemon(vec![(
+            "hello",
+            json!({
+                "protocol": sa_proto::rpc::PROTOCOL_VERSION,
+                "version": "0.1.0",
+                "build_rev": sa_proto::BUILD_REV,
+                "instance_id": instance_id,
+            }),
+        )]);
+        client.handshake("test").await.expect("handshake");
+        client
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_same_daemon_cannot_be_both_local_and_remote() {
+        let local = handshaken("daemon-a").await;
+        let remote = handshaken("daemon-a").await;
+        let daemons = Daemons::local(local).with_remote(remote);
+        assert!(
+            daemons.attached() == vec![Daemon::Local],
+            "the duplicate remote is not attached"
+        );
+        let error = daemons
+            .remote_error()
+            .expect("an error explains the refusal");
+        assert!(error.contains("same"), "{error}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn distinct_daemons_attach_as_local_and_remote() {
+        let local = handshaken("daemon-a").await;
+        let remote = handshaken("daemon-b").await;
+        let daemons = Daemons::local(local).with_remote(remote);
+        assert_eq!(daemons.attached(), vec![Daemon::Local, Daemon::Remote]);
+        assert!(daemons.remote_error().is_none());
     }
 
     #[tokio::test(flavor = "multi_thread")]

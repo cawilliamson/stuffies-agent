@@ -4,8 +4,9 @@
 //! here, and adding a method must not require touching a transport. that is what keeps a unix
 //! socket, a stdio proxy, an in-process pair and an HTTP carrier from drifting apart.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use sa_proto::error::{code, RpcError};
 use sa_proto::rpc::{
@@ -58,9 +59,20 @@ impl ConnState {
     }
 }
 
+/// unique per process start, even when two daemons start in the same nanosecond.
+fn new_instance_id() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+    format!("{}-{nanos}-{seq}", std::process::id())
+}
+
 /// the one place every protocol method is implemented.
 pub struct Dispatcher {
     started: Instant,
+    instance_id: String,
     manager: Arc<Manager>,
     /// the shells open on this daemon, one per connection that asked for one.
     terms: Arc<term::Hub>,
@@ -72,6 +84,7 @@ impl Dispatcher {
     pub fn new(manager: Arc<Manager>) -> Self {
         Self {
             started: Instant::now(),
+            instance_id: new_instance_id(),
             terms: Arc::new(term::Hub::new(Arc::clone(&manager))),
             manager,
         }
@@ -121,7 +134,7 @@ impl Dispatcher {
                     format!("first message must be hello, got {}", req.method),
                 ));
             }
-            return Self::hello(conn, req.params);
+            return self.hello(conn, req.params);
         }
 
         let params = req.params.unwrap_or(Value::Null);
@@ -136,7 +149,7 @@ impl Dispatcher {
             "goal.set" => self.goal_set(&params),
             "goal.status" => self.goal_status(&params),
             "goal.stop" => self.goal_stop(&params),
-            "hello" => Self::hello(conn, Some(params)),
+            "hello" => self.hello(conn, Some(params)),
             "lsp.list" => self.lsp_list(),
             "mcp.list" => self.mcp_list(),
             "model.effort" => self.model_effort(&params),
@@ -173,7 +186,7 @@ impl Dispatcher {
         }
     }
 
-    fn hello(conn: &mut ConnState, params: Option<Value>) -> Result<Value, RpcError> {
+    fn hello(&self, conn: &mut ConnState, params: Option<Value>) -> Result<Value, RpcError> {
         let params: HelloParams = params
             .map(serde_json::from_value)
             .transpose()
@@ -197,6 +210,7 @@ impl Dispatcher {
             protocol: PROTOCOL_VERSION,
             version: DAEMON_VERSION.to_owned(),
             build_rev: sa_proto::BUILD_REV.to_owned(),
+            instance_id: self.instance_id.clone(),
         }))
     }
 
