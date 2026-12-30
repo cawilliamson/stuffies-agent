@@ -567,6 +567,74 @@ enum Flow {
     Quit,
 }
 
+/// removes every tab working in the deleted project on `daemon`, keeping a surviving tab
+/// active where possible. leaves the strip empty when the deleted project held every tab,
+/// which is the caller's cue to start a fresh session.
+fn close_deleted_project_tabs(app: &mut app::App, daemon: Daemon, key: &str) {
+    let affected: Vec<usize> = app
+        .tabs
+        .iter()
+        .enumerate()
+        .filter(|(_, tab)| tab.daemon == daemon && app::project_label(&tab.cwd) == key)
+        .map(|(index, _)| index)
+        .collect();
+    if affected.is_empty() {
+        return;
+    }
+    let active = app.active;
+    let active_removed = affected.contains(&active);
+    let removed_before = affected.iter().filter(|&&index| index < active).count();
+    for index in affected.into_iter().rev() {
+        app.tabs.remove(index);
+    }
+    if !app.tabs.is_empty() {
+        app.active = if active_removed {
+            active
+                .saturating_sub(removed_before)
+                .min(app.tabs.len() - 1)
+        } else {
+            active.saturating_sub(removed_before)
+        };
+    }
+    app.touch();
+}
+
+/// starts a fresh session on `daemon` after deleting the last project its window was showing:
+/// the first remaining project, or a new `personal/default` when the host has none.
+#[allow(clippy::future_not_send)]
+async fn fresh_session_after_delete(
+    client: &mut Client,
+    app: &mut app::App,
+    fallback_model: &str,
+    daemon: Daemon,
+) -> Result<(), String> {
+    let (projects, groups) = list_projects(client).await?;
+    app.set_projects(daemon, projects.clone(), groups);
+    let cwd = if let Some(path) = projects.first().map(|project| project.path.clone()) {
+        path
+    } else {
+        let added = rpc(
+            client,
+            "project.add",
+            json!({"group": "personal", "name": "default"}),
+        )
+        .await?;
+        added["path"].as_str().unwrap_or_default().to_owned()
+    };
+    let id = create_session(client, &cwd).await?;
+    let row = json!({"id": id, "cwd": cwd, "state": "active"});
+    let model = tab_model(&row, fallback_model);
+    if app.tabs.is_empty() {
+        app.add_tab(id, model);
+        app.tabs[0].daemon = daemon;
+    } else {
+        app.replace_active(id, model);
+        app.tab_mut().daemon = daemon;
+    }
+    open_tab(client, app, &row, fallback_model, daemon).await;
+    Ok(())
+}
+
 /// the project actions, which all speak to a daemon about projects.
 #[allow(clippy::future_not_send)]
 async fn apply_project_action(
@@ -646,9 +714,21 @@ async fn apply_project_action(
                     if let Ok((projects, groups)) = list_projects(client).await {
                         app.set_projects(daemon, projects, groups);
                     }
-                    app.tab_mut()
-                        .push(app::Role::System, format!("project deleted: {key}"));
-                    app.open_project_picker(daemon, group);
+                    close_deleted_project_tabs(app, daemon, &key);
+                    if app.tabs.is_empty() {
+                        if let Err(err) =
+                            fresh_session_after_delete(client, app, fallback_model, daemon).await
+                        {
+                            app.add_tab(String::new(), fallback_model.to_owned());
+                            app.tab_mut().daemon = daemon;
+                            app.tab_mut().push(app::Role::Error, err);
+                        }
+                    }
+                    if !app.tabs.is_empty() {
+                        app.tab_mut()
+                            .push(app::Role::System, format!("project deleted: {key}"));
+                    }
+                    app.open_group_picker();
                 }
                 Err(err) => {
                     app.tab_mut().push(app::Role::Error, err);
@@ -1024,6 +1104,8 @@ async fn list_projects(
                         group: project["group"].as_str()?.to_owned(),
                         name: project["name"].as_str()?.to_owned(),
                         path: project["path"].as_str()?.to_owned(),
+                        files: project["files"].as_u64().unwrap_or(0),
+                        folders: project["folders"].as_u64().unwrap_or(0),
                     })
                 })
                 .collect()
@@ -2160,6 +2242,113 @@ mod daemon_tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn projects_command_names_the_host_and_shows_counts() {
+        let (mut client, _server) = daemon(vec![(
+            "project.list",
+            json!({
+                "projects": [
+                    {
+                        "group": "work",
+                        "name": "sa",
+                        "path": "/projects/work/sa",
+                        "files": 2,
+                        "folders": 1
+                    }
+                ],
+                "groups": ["empty", "work"]
+            }),
+        )]);
+        let mut app = App::new("s1", "m");
+        project_command(&mut client, &mut app, "/projects", "", Daemon::Local)
+            .await
+            .expect("projects");
+        let text = &app.tab().transcript.last().expect("answer").text;
+        assert!(text.starts_with("projects on local:"), "{text}");
+        assert!(text.contains("empty (0 projects):"), "{text}");
+        assert!(text.contains("work (1 project):"), "{text}");
+        assert!(text.contains("sa (2 files, 1 folder)"), "{text}");
+    }
+
+    fn deleting_project_replies() -> (Client, tokio::task::JoinHandle<Vec<Value>>) {
+        daemon(vec![
+            ("project.delete", json!({"deleted": "work/one"})),
+            (
+                "project.list",
+                json!({
+                    "projects": [
+                        {"group": "work", "name": "two", "path": "/projects/work/two", "files": 1, "folders": 1}
+                    ],
+                    "groups": ["work"]
+                }),
+            ),
+            ("session.create", json!({"session_id": "fresh"})),
+            ("events.replay", json!({"events": []})),
+            ("events.subscribe", json!({"subscription_id": 1})),
+        ])
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn deleting_the_active_projects_tab_closes_it() {
+        let (client, _server) = deleting_project_replies();
+        let mut daemons = Daemons::local(client);
+        let mut app = App::new("s1", "m");
+        app.tabs[0].daemon = Daemon::Local;
+        app.tabs[0].cwd = "/projects/work/one".to_owned();
+        app.tab_mut().hydrated = true;
+        app.add_tab("s2", "m");
+        app.tabs[1].daemon = Daemon::Local;
+        app.tabs[1].cwd = "/projects/work/two".to_owned();
+        app.tabs[1].hydrated = true;
+        app.active = 0;
+
+        apply_project_action(
+            &mut daemons,
+            &mut app,
+            "m",
+            Action::ProjectDelete(Daemon::Local, "work/one".to_owned()),
+        )
+        .await
+        .expect("delete");
+
+        let sessions: Vec<&str> = app.tabs.iter().map(|tab| tab.session.as_str()).collect();
+        assert_eq!(sessions, ["s2"], "the deleted project's tab closes");
+        assert_eq!(
+            app.picker.as_ref().map(|picker| picker.kind),
+            Some(app::PickerKind::Group),
+            "the picker returns to host selection"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn deleting_the_last_tab_starts_a_fresh_session_on_the_host() {
+        let (client, _server) = deleting_project_replies();
+        let mut daemons = Daemons::local(client);
+        let mut app = App::new("s1", "m");
+        app.tabs[0].daemon = Daemon::Local;
+        app.tabs[0].cwd = "/projects/work/one".to_owned();
+        app.tab_mut().hydrated = true;
+        app.daemons = vec![Daemon::Local];
+
+        apply_project_action(
+            &mut daemons,
+            &mut app,
+            "m",
+            Action::ProjectDelete(Daemon::Local, "work/one".to_owned()),
+        )
+        .await
+        .expect("delete");
+
+        assert_eq!(app.tabs.len(), 1, "a fresh tab replaces the last one");
+        assert_eq!(app.tab().session, "fresh");
+        assert_eq!(app.tab().cwd, "/projects/work/two");
+        assert_eq!(
+            app.picker.as_ref().map(|picker| picker.kind),
+            Some(app::PickerKind::Group),
+            "the picker returns to host selection"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn project_command_lists_both_hosts_groups() {
         let local = vec![
             (
@@ -2493,15 +2682,22 @@ async fn project_command(
         let groups = app.project_groups.get(&daemon).cloned().unwrap_or_default();
         let mut rows = Vec::new();
         for group in groups {
-            rows.push(format!("{group}:"));
-            for project in projects.iter().filter(|project| project.group == group) {
-                rows.push(format!("  {}", project.name));
+            let members: Vec<_> = projects
+                .iter()
+                .filter(|project| project.group == group)
+                .collect();
+            rows.push(format!("{}:", app::group_summary(&group, members.len())));
+            for project in members {
+                rows.push(format!("  {}", project.summary()));
             }
         }
-        app.tab_mut().push(
-            app::Role::System,
-            answer("no projects on this daemon", &rows),
-        );
+        let heading = format!("projects on {}:", daemon.name());
+        let message = if rows.is_empty() {
+            format!("{heading} none")
+        } else {
+            format!("{heading}\n{}", rows.join("\n"))
+        };
+        app.tab_mut().push(app::Role::System, message);
         return Ok(());
     }
     if arg.is_empty() {

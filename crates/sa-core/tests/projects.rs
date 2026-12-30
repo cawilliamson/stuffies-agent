@@ -105,7 +105,7 @@ fn listing_projects_is_grouped_and_sorted() {
 }
 
 #[test]
-fn deleting_a_project_refuses_while_a_session_works_in_it() {
+fn deleting_a_project_closes_its_sessions() {
     let app = app_dir();
     let root = app.path().join("projects");
     let manager = manager(app.path());
@@ -115,21 +115,19 @@ fn deleting_a_project_refuses_while_a_session_works_in_it() {
         .expect("create")
         .session_id;
 
-    let refused = manager
-        .delete_project("work", "sa")
-        .expect_err("in use by an active session");
-    assert!(refused.to_string().contains("in use"), "{refused}");
-    assert!(project.path.exists(), "the directory is kept");
-
-    manager.delete_session(&session).expect("delete session");
     manager
         .delete_project("work", "sa")
-        .expect("delete project");
+        .expect("delete project while its session is open");
     assert!(!project.path.exists());
+    let live = manager.list_sessions(false).expect("sessions");
+    assert!(
+        live.iter().all(|row| row.id != session),
+        "the project's sessions are retired with it"
+    );
 }
 
 #[test]
-fn a_context_group_with_no_projects_is_still_listed() {
+fn context_groups_are_not_project_groups() {
     let app = app_dir();
     let root = app.path().join("projects");
     std::fs::create_dir_all(app.path().join("context/work")).expect("context dir");
@@ -139,9 +137,22 @@ fn a_context_group_with_no_projects_is_still_listed() {
     assert_eq!(keys.len(), 1);
     assert_eq!(
         manager(app.path()).project_groups(),
-        ["personal", "work"],
-        "context groups are offered too, but _global is not a group"
+        ["personal"],
+        "a context directory does not conjure a group on a host with no such project group"
     );
+}
+
+#[test]
+fn project_entry_counts_skip_git() {
+    let app = app_dir();
+    let root = app.path().join("projects");
+    let project = project::create(&root, "work", "sa", None).expect("create");
+    std::fs::create_dir_all(project.path.join("src")).expect("src");
+    std::fs::create_dir_all(project.path.join(".git")).expect("git");
+    std::fs::write(project.path.join("README.md"), "hello\n").expect("write");
+    std::fs::write(project.path.join("src/lib.rs"), "pub fn hi() {}\n").expect("write");
+    std::fs::write(project.path.join(".git/HEAD"), "ref: refs/heads/main\n").expect("write");
+    assert_eq!(project::count_entries(&project.path), (2, 1));
 }
 
 #[test]

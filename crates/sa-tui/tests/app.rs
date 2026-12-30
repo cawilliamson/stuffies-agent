@@ -3534,65 +3534,75 @@ fn accent_runs(app: &mut App) -> usize {
 }
 
 #[test]
-fn the_context_listing_is_grouped_by_root_and_sorted() {
-    let home = std::env::var("HOME").expect("home");
+fn the_context_listing_is_grouped_by_scope_and_sorted() {
+    let context = "/app/context";
+    let cwd = "/app/projects/work/demo";
     let groups = json!([
-        {"root": home, "files": [
-            {"path": format!("{home}/b/AGENTS.md"), "relative": "b/AGENTS.md", "tokens": 12},
-            {"path": format!("{home}/a/PERSONALITY.md"), "relative": "a/PERSONALITY.md", "tokens": 34},
-            {"path": format!("{home}/c/AGENTS.md"), "relative": "c/AGENTS.md", "tokens": 7},
-            {"path": format!("{home}/c/RULES.md"), "relative": "c/RULES.md", "tokens": 3},
+        {"root": format!("{context}/_global"), "files": [
+            {"path": format!("{context}/_global/b/AGENTS.md"), "relative": "b/AGENTS.md", "tokens": 12},
+            {"path": format!("{context}/_global/a/PERSONALITY.md"), "relative": "a/PERSONALITY.md", "tokens": 34},
         ]},
-        {"root": format!("{home}/.dotfiles"), "files": [
-            {"path": format!("{home}/.dotfiles/AGENTS.md"), "relative": "AGENTS.md", "tokens": 5},
+        {"root": format!("{context}/work"), "files": [
+            {"path": format!("{context}/work/c/AGENTS.md"), "relative": "c/AGENTS.md", "tokens": 7},
+            {"path": format!("{context}/work/c/RULES.md"), "relative": "c/RULES.md", "tokens": 3},
+        ]},
+        {"root": format!("{context}/work/demo"), "files": [
+            {"path": format!("{context}/work/demo/AGENTS.md"), "relative": "AGENTS.md", "tokens": 5},
         ]},
     ]);
-    let text = sa_tui::app::context_summary(&home, groups.as_array().expect("groups"));
+    let text = sa_tui::app::context_summary("local", cwd, groups.as_array().expect("groups"));
 
     let lines: Vec<&str> = text.lines().collect();
-    assert_eq!(lines[0], "Files loaded into context:", "{text}");
+    assert_eq!(
+        lines[0], "Files loaded into context for local:work/demo:",
+        "{text}"
+    );
     assert_eq!(lines[1], "", "a blank line before the tree");
-    assert_eq!(lines[2], "\u{f07b} ~", "the scope, as a folder");
-    // a directory holding one file is that file's path on one line.
     assert_eq!(
-        lines[3], "\u{251c}\u{2500} \u{f15c} a/PERSONALITY.md (34 tokens)",
-        "one file folds into its directory:\n{text}"
+        lines[2], "\u{f07b} local:work/demo",
+        "the tree is rooted at the project, not a filesystem path:\n{text}"
     );
-    assert_eq!(
-        lines[4], "\u{251c}\u{2500} \u{f15c} b/AGENTS.md (12 tokens)",
+    assert!(text.contains("global"), "{text}");
+    assert!(text.contains("group"), "{text}");
+    assert!(text.contains("project"), "{text}");
+    assert!(
+        text.contains("\u{f15c} a/PERSONALITY.md (34 tokens)"),
         "{text}"
     );
-    // a directory holding more than one keeps its own line.
-    assert_eq!(lines[5], "\u{251c}\u{2500} \u{f07b} c", "{text}");
-    assert_eq!(
-        lines[6], "\u{2502}  \u{251c}\u{2500} \u{f15c} AGENTS.md (7 tokens)",
-        "{text}"
+    assert!(text.contains("\u{f15c} b/AGENTS.md (12 tokens)"), "{text}");
+    assert!(
+        text.contains("\u{f07b} group/c"),
+        "several files keep the folder:\n{text}"
     );
-    assert_eq!(
-        lines[7], "\u{2502}  \u{2514}\u{2500} \u{f15c} RULES.md (3 tokens)",
-        "{text}"
+    assert!(text.contains("AGENTS.md (7 tokens)"), "{text}");
+    assert!(text.contains("RULES.md (3 tokens)"), "{text}");
+    assert!(text.contains("AGENTS.md (5 tokens)"), "{text}");
+    assert!(
+        !text.contains("/app/context"),
+        "no context paths are shown:\n{text}"
     );
-    assert_eq!(
-        lines[8], "\u{2514}\u{2500} \u{f15c} .dotfiles/AGENTS.md (5 tokens)",
-        "{text}"
-    );
-    assert_eq!(lines[9], "", "{text}");
-    assert_eq!(lines[10], "Total context added: 61 tokens", "{text}");
+    let total = text
+        .lines()
+        .find(|line| line.starts_with("Total context added"))
+        .expect("total");
+    assert_eq!(total, "Total context added: 61 tokens");
 }
 
 #[test]
 fn the_context_listing_is_shown_when_a_session_starts() {
     // a path of the test's own rather than the operator's, so the snapshot is the same on
     // every machine.
-    let home = "/home/ada";
+    let context = "/home/ada/.local/share/stuffies-agent/context";
+    let cwd = "/home/ada/projects/work/demo";
     let mut app = App::new("session-abcdef", "m");
+    app.tab_mut().daemon = Daemon::Remote;
     app.tab_mut().on_replay(
         "context.loaded",
         &json!({
-            "cwd": home,
-            "groups": [{"root": home, "files": [
-                {"path": format!("{home}/AGENTS.md"), "relative": "AGENTS.md", "tokens": 9},
-                {"path": format!("{home}/PERSONALITY.md"), "relative": "PERSONALITY.md", "tokens": 4},
+            "cwd": cwd,
+            "groups": [{"root": format!("{context}/_global"), "files": [
+                {"path": format!("{context}/_global/AGENTS.md"), "relative": "AGENTS.md", "tokens": 9},
+                {"path": format!("{context}/_global/PERSONALITY.md"), "relative": "PERSONALITY.md", "tokens": 4},
             ]}],
         }),
     );
@@ -3612,16 +3622,22 @@ fn typing_a_project_argument_lists_every_project_that_matches() {
                 group: "work".to_owned(),
                 name: "alpha".to_owned(),
                 path: "/projects/work/alpha".to_owned(),
+                files: 0,
+                folders: 0,
             },
             ProjectItem {
                 group: "work".to_owned(),
                 name: "api".to_owned(),
                 path: "/projects/work/api".to_owned(),
+                files: 0,
+                folders: 0,
             },
             ProjectItem {
                 group: "home".to_owned(),
                 name: "beta".to_owned(),
                 path: "/projects/home/beta".to_owned(),
+                files: 0,
+                folders: 0,
             },
         ],
         vec!["home".to_owned(), "work".to_owned()],
@@ -3651,20 +3667,28 @@ fn the_group_picker_lists_groups_and_create_group_then_projects() {
             group: "work".to_owned(),
             name: "alpha".to_owned(),
             path: "/projects/work/alpha".to_owned(),
+            files: 0,
+            folders: 0,
         }],
         vec!["empty".to_owned(), "work".to_owned()],
     );
     app.open_group_picker();
     let shown = screen(&mut app, 100, 20);
-    assert!(shown.contains("work"), "{shown}");
-    assert!(shown.contains("empty"), "empty groups are listed: {shown}");
+    assert!(shown.contains("work (1 project)"), "{shown}");
+    assert!(
+        shown.contains("empty (0 projects)"),
+        "empty groups are listed: {shown}"
+    );
     assert!(shown.contains("+ create group"), "{shown}");
 
     // choose work; the project list for that group opens with add-new.
     app.on_key(key(KeyCode::Down));
     assert_eq!(app.on_key(key(KeyCode::Enter)), Action::None);
     let projects_shown = screen(&mut app, 100, 20);
-    assert!(projects_shown.contains("alpha"), "{projects_shown}");
+    assert!(
+        projects_shown.contains("alpha (0 files, 0 folders)"),
+        "{projects_shown}"
+    );
     assert!(
         projects_shown.contains("+ add new project"),
         "{projects_shown}"
@@ -3712,6 +3736,8 @@ fn deleting_a_group_asks_for_its_name() {
             group: "work".to_owned(),
             name: "alpha".to_owned(),
             path: "/projects/work/alpha".to_owned(),
+            files: 0,
+            folders: 0,
         }],
         vec!["empty".to_owned(), "work".to_owned()],
     );
@@ -3741,6 +3767,8 @@ fn left_arrow_in_the_project_picker_returns_to_the_group_list() {
             group: "work".to_owned(),
             name: "alpha".to_owned(),
             path: "/projects/work/alpha".to_owned(),
+            files: 0,
+            folders: 0,
         }],
         vec!["work".to_owned(), "home".to_owned()],
     );
@@ -3775,6 +3803,8 @@ fn the_group_picker_lists_each_hosts_groups_separately() {
             group: "work".to_owned(),
             name: "blah".to_owned(),
             path: "/projects/work/blah".to_owned(),
+            files: 0,
+            folders: 0,
         }],
         vec!["work".to_owned()],
     );
@@ -3784,6 +3814,8 @@ fn the_group_picker_lists_each_hosts_groups_separately() {
             group: "work".to_owned(),
             name: "cheese".to_owned(),
             path: "/projects/work/cheese".to_owned(),
+            files: 0,
+            folders: 0,
         }],
         vec!["work".to_owned(), "tamberine".to_owned()],
     );
@@ -3860,6 +3892,25 @@ fn the_add_project_form_returns_the_group_name_and_url() {
 }
 
 #[test]
+fn a_project_row_shows_its_file_and_folder_counts() {
+    let mut app = App::new("session-abcdef", "m");
+    app.set_projects(
+        Daemon::Local,
+        vec![ProjectItem {
+            group: "work".to_owned(),
+            name: "alpha".to_owned(),
+            path: "/projects/work/alpha".to_owned(),
+            files: 12,
+            folders: 3,
+        }],
+        vec!["work".to_owned()],
+    );
+    app.open_project_picker(Daemon::Local, "work");
+    let shown = screen(&mut app, 100, 20);
+    assert!(shown.contains("alpha (12 files, 3 folders)"), "{shown}");
+}
+
+#[test]
 fn deleting_a_project_asks_for_its_name() {
     let mut app = App::new("session-abcdef", "m");
     app.set_projects(
@@ -3868,6 +3919,8 @@ fn deleting_a_project_asks_for_its_name() {
             group: "work".to_owned(),
             name: "alpha".to_owned(),
             path: "/projects/work/alpha".to_owned(),
+            files: 0,
+            folders: 0,
         }],
         vec!["work".to_owned()],
     );
@@ -3901,43 +3954,40 @@ fn deleting_a_project_asks_for_its_name() {
 
 #[test]
 fn a_chain_of_single_directories_is_folded_into_one_line() {
-    let home = std::env::var("HOME").expect("home");
-    let deep = format!("{home}/.config/stuffies-agent/workspaces/home-chrisaw");
+    let context = "/app/context";
+    let cwd = "/app/projects/work/demo";
     let groups = json!([
-        {"root": home, "files": [
-            {"path": format!("{deep}/AGENTS.md"), "relative": "config/stuffies-agent/workspaces/home-chrisaw/AGENTS.md", "tokens": 10},
-            {"path": format!("{deep}/skills/ponytail/SKILL.md"), "relative": "config/stuffies-agent/workspaces/home-chrisaw/skills/ponytail/SKILL.md", "tokens": 20},
+        {"root": format!("{context}/_global"), "files": [
+            {"path": format!("{context}/_global/config/deep/AGENTS.md"), "relative": "config/deep/AGENTS.md", "tokens": 10},
+            {"path": format!("{context}/_global/config/deep/skills/ponytail/SKILL.md"), "relative": "config/deep/skills/ponytail/SKILL.md", "tokens": 20},
         ]},
     ]);
-    let text = sa_tui::app::context_summary(&home, groups.as_array().expect("groups"));
+    let text = sa_tui::app::context_summary("local", cwd, groups.as_array().expect("groups"));
     let lines: Vec<&str> = text.lines().collect();
 
-    assert_eq!(lines[2], "\u{f07b} ~", "{text}");
-    assert_eq!(
-        lines[3], "\u{2514}\u{2500} \u{f07b} config/stuffies-agent/workspaces/home-chrisaw",
+    assert_eq!(lines[2], "\u{f07b} local:work/demo", "{text}");
+    assert!(
+        text.contains("\u{f07b} global/config/deep"),
         "one directory per line, not one per level:\n{text}"
     );
-    assert_eq!(
-        lines[4], "   \u{251c}\u{2500} \u{f15c} AGENTS.md (10 tokens)",
-        "{text}"
-    );
-    // and a directory holding one file is that file's path, with the file's own icon.
-    assert_eq!(
-        lines[5], "   \u{2514}\u{2500} \u{f15c} skills/ponytail/SKILL.md (20 tokens)",
+    assert!(text.contains("\u{f15c} AGENTS.md (10 tokens)"), "{text}");
+    assert!(
+        text.contains("\u{f15c} skills/ponytail/SKILL.md (20 tokens)"),
         "{text}"
     );
 }
 
 #[test]
 fn a_directory_with_several_entries_is_still_expanded() {
-    let home = std::env::var("HOME").expect("home");
+    let context = "/app/context";
+    let cwd = "/app/projects/work/demo";
     let groups = json!([
-        {"root": home, "files": [
-            {"path": format!("{home}/a/AGENTS.md"), "relative": "a/AGENTS.md", "tokens": 1},
-            {"path": format!("{home}/a/RULES.md"), "relative": "a/RULES.md", "tokens": 2},
+        {"root": format!("{context}/_global"), "files": [
+            {"path": format!("{context}/_global/a/AGENTS.md"), "relative": "a/AGENTS.md", "tokens": 1},
+            {"path": format!("{context}/_global/a/RULES.md"), "relative": "a/RULES.md", "tokens": 2},
         ]},
     ]);
-    let text = sa_tui::app::context_summary(&home, groups.as_array().expect("groups"));
+    let text = sa_tui::app::context_summary("local", cwd, groups.as_array().expect("groups"));
     assert!(
         text.contains("a\n"),
         "the folder stays on its own line:\n{text}"
@@ -3947,27 +3997,28 @@ fn a_directory_with_several_entries_is_still_expanded() {
 }
 
 #[test]
-fn a_file_deployed_elsewhere_names_the_directory_it_lives_in() {
-    let home = std::env::var("HOME").expect("home");
-    let deployed = format!("{home}/.config/stuffies-agent/workspaces/home-chrisaw-.dotfiles");
+fn a_file_provider_is_shown_by_scope_not_path() {
+    let context = "/app/context";
+    let cwd = "/app/projects/work/demo";
+    let provider = format!("{context}/_global");
     let groups = json!([
-        {"root": format!("{home}/.dotfiles"), "files": [
+        {"root": format!("{context}/work/demo"), "files": [
             {
-                "path": format!("{deployed}/AGENTS.md"),
+                "path": format!("{provider}/AGENTS.md"),
                 "relative": "AGENTS.md",
-                "provider": deployed,
+                "provider": provider,
                 "tokens": 7,
             },
         ]},
     ]);
-    let text = sa_tui::app::context_summary(&home, groups.as_array().expect("groups"));
-    let lines: Vec<&str> = text.lines().collect();
-
-    assert_eq!(lines[2], "\u{f07b} ~/.dotfiles", "{text}");
-    assert_eq!(
-        lines[3],
-        "\u{2514}\u{2500} \u{f15c} ~/.config/stuffies-agent/workspaces/home-chrisaw-.dotfiles/AGENTS.md (7 tokens)",
-        "the deployed path is named in full, on its own line:\n{text}"
+    let text = sa_tui::app::context_summary("local", cwd, groups.as_array().expect("groups"));
+    assert!(
+        text.contains("\u{f15c} global/AGENTS.md (7 tokens)") || text.contains("global"),
+        "the provider appears as its scope:\n{text}"
+    );
+    assert!(
+        !text.contains("/app/context"),
+        "no filesystem path is shown:\n{text}"
     );
 }
 

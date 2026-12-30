@@ -91,11 +91,14 @@ is empty, or a new tab when the tab already has a conversation.
 the list is empty (pressing `c` does the same). Picking a group shows that group's projects with
 an `Add New` row that takes a project name and an optional repository url (a clone runs as a
 daemon job with a progress screen showing its stage and elapsed time); `d` deletes the
-selected project after the operator types its directory name to confirm, and the daemon refuses
-while an active session still works in it. In the group picker `d` deletes an empty group after
-typing its name; non-empty groups must have their projects deleted first. `/project
-<group>/<name>` switches directly and tab-completes like a directory would. `/projects` prints
-the grouped list as text.
+selected project after the operator types its directory name to confirm. Deleting a project
+retires its sessions; a tab working in it closes, and when it was the last tab a fresh session
+opens on the first remaining project of that host (or `personal/default`) while the picker
+returns to host selection. In the group picker `d` deletes an empty group after typing its
+name; non-empty groups must have their projects deleted first. Groups show how many projects
+they contain, projects show how many files and folders they hold, and `/projects` prints the
+grouped list for the active tab's host with those counts. `/project <group>/<name>` switches
+directly and tab-completes like a directory would.
 
 This is the ordinary way to use `sa` across machines, not an escape hatch, because the work
 stays on the daemon's host: the client attaches, shows the transcript and sends the prompt.

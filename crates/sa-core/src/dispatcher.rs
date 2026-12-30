@@ -564,11 +564,14 @@ impl Dispatcher {
             .list_projects()
             .into_iter()
             .map(|project| {
+                let (files, folders) = crate::project::count_entries(&project.path);
                 json!({
                     "group": project.group,
                     "name": project.name,
                     "path": project.path.display().to_string(),
                     "key": project.key(),
+                    "files": files,
+                    "folders": folders,
                 })
             })
             .collect();

@@ -20,116 +20,74 @@ const RATE_WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
 const FLASH_DURATION: std::time::Duration = std::time::Duration::from_millis(2400);
 const FLASH_PHASE: std::time::Duration = std::time::Duration::from_millis(400);
 
-/// the context a session was given, as one tree: the directories it inherits from, and the
-/// files that hang off each of them.
+/// the context a session was given, as one tree rooted at the project it applies to.
+///
+/// the tree names the project as `<host>:<group>/<project>` and groups its files by the
+/// scope that supplied them (`global`, `group`, `project`). no filesystem paths are shown:
+/// the operator cares which project loaded a file, not where the daemon stores it.
 #[must_use]
-pub fn context_summary(cwd: &str, groups: &[Value]) -> String {
-    let home = std::env::var("HOME").unwrap_or_default();
-    let app_dir = std::env::var_os("SA_DIR").map_or_else(
-        || {
-            directories::BaseDirs::new().map_or_else(std::path::PathBuf::new, |dirs| {
-                dirs.data_dir().join("stuffies-agent")
-            })
-        },
-        std::path::PathBuf::from,
-    );
-    let short = |path: &str| -> String {
-        if let Ok(rest) = std::path::Path::new(path).strip_prefix(&app_dir) {
-            let rest = rest.display().to_string();
-            if !rest.is_empty() {
-                return rest;
-            }
-        }
-        match path.strip_prefix(&home) {
-            Some(rest) if !home.is_empty() => format!("~{rest}"),
-            _ => path.to_owned(),
-        }
-    };
+pub fn context_summary(host: &str, cwd: &str, groups: &[Value]) -> String {
     let project = project_label(cwd);
     let label = if project.is_empty() {
-        short(cwd)
+        host.to_owned()
     } else {
-        project
+        format!("{host}:{project}")
     };
     if groups.is_empty() {
         return format!("context: nothing loaded for {label}");
     }
-
-    let mut root: Option<ContextNode> = None;
-    let mut cursor: Vec<usize> = Vec::new();
-    let mut total = 0_u64;
-    let mut previous_root = String::new();
-
-    for (index, group) in groups.iter().enumerate() {
-        let group_root = group["root"].as_str().unwrap_or_default().to_owned();
-        if index == 0 {
-            root = Some(ContextNode {
-                label: short(&group_root),
-                tokens: None,
-                children: Vec::new(),
-                fixed: false,
-            });
-            cursor = Vec::new();
-        } else {
-            // a deeper scope hangs off the one before it, named by the part that is new.
-            let relative = group_root
-                .strip_prefix(&previous_root)
-                .map_or_else(|| group_root.clone(), str::to_owned);
-            for component in relative.split('/').filter(|part| !part.is_empty()) {
-                let Some(tree) = root.as_mut() else {
-                    break;
-                };
-                let children = &mut node_at(tree, &cursor).children;
-                children.push(ContextNode {
-                    label: component.to_owned(),
-                    tokens: None,
-                    children: Vec::new(),
-                    fixed: false,
-                });
-                cursor.push(children.len() - 1);
-            }
+    let (group_name, project_name) = project
+        .split_once('/')
+        .map_or((project.as_str(), ""), |(group, name)| (group, name));
+    let scope_of = |path: &str| -> Option<&'static str> {
+        if path.is_empty() {
+            return None;
         }
-        previous_root = group_root.clone();
+        if path.ends_with("/_global") {
+            return Some("global");
+        }
+        if !project_name.is_empty() && path.ends_with(&format!("/{group_name}/{project_name}")) {
+            return Some("project");
+        }
+        if !group_name.is_empty() && path.ends_with(&format!("/{group_name}")) {
+            return Some("group");
+        }
+        None
+    };
 
-        // each file is placed by its path below the root that provided it, so a deployed
-        // file is not shown inside a directory it does not live in.
-        // each file is placed under the directory that provided it, so a deployed file is
-        // shown where it really lives rather than inside the directory it applies to.
-        let mut files: Vec<(String, u64)> = group["files"]
+    let mut root = ContextNode {
+        label,
+        tokens: None,
+        children: Vec::new(),
+        fixed: false,
+    };
+    let mut total = 0_u64;
+    for group in groups {
+        let group_root = group["root"].as_str().unwrap_or_default();
+        let group_scope = scope_of(group_root);
+        let files: Vec<(&Value, String, u64)> = group["files"]
             .as_array()
             .map(|files| {
                 files
                     .iter()
                     .filter_map(|file| {
-                        let relative = match file["relative"].as_str() {
-                            Some(relative) => relative.to_owned(),
-                            None => short(file["path"].as_str()?),
-                        };
-                        let provider = file["provider"].as_str().map(short).unwrap_or_default();
-                        let placed = if provider.is_empty() || provider == short(&group_root) {
-                            relative
-                        } else {
-                            format!("{provider}\u{0}{relative}")
-                        };
-                        Some((placed, file["tokens"].as_u64()?))
+                        let relative = file["relative"]
+                            .as_str()
+                            .or_else(|| file["path"].as_str())
+                            .map(str::to_owned)?;
+                        let tokens = file["tokens"].as_u64()?;
+                        Some((file, relative, tokens))
                     })
                     .collect()
             })
             .unwrap_or_default();
-        files.sort();
-        for (file, tokens) in files {
+        let mut files = files;
+        files.sort_by(|left, right| left.1.cmp(&right.1));
+        for (file, relative, tokens) in files {
             total += tokens;
-            let Some(tree) = root.as_mut() else {
-                break;
-            };
-            // the path below the scope becomes directories, so every folder that holds a
-            // loaded file is its own branch rather than being folded into one long line.
-            // a file deployed elsewhere names the directory it really lives in, and that
-            // directory keeps its own line rather than being folded into the scope.
-            let (provider, relative) = match file.split_once('\u{0}') {
-                Some((provider, relative)) => (Some(provider), relative),
-                None => (None, file.as_str()),
-            };
+            let provider_scope = file["provider"].as_str().and_then(scope_of);
+            let scope = provider_scope.or(group_scope);
+            let mut path = scope_cursor(&mut root, scope);
             let mut parts: Vec<&str> = relative
                 .split('/')
                 .filter(|part| !part.is_empty())
@@ -137,25 +95,10 @@ pub fn context_summary(cwd: &str, groups: &[Value]) -> String {
             let Some(name) = parts.pop() else {
                 continue;
             };
-            let mut path = cursor.clone();
-            if let Some(provider) = provider {
-                let children = &mut node_at(tree, &path).children;
-                let existing = children.iter().position(|node| node.label == provider);
-                let index = existing.unwrap_or_else(|| {
-                    children.push(ContextNode {
-                        label: provider.to_owned(),
-                        tokens: None,
-                        children: Vec::new(),
-                        fixed: true,
-                    });
-                    children.len() - 1
-                });
-                path.push(index);
-            }
             for part in parts {
-                let children = &mut node_at(tree, &path).children;
-                let existing = children.iter().position(|node| node.label == part);
-                let index = existing.unwrap_or_else(|| {
+                let children = &mut node_at(&mut root, &path).children;
+                let index = children.iter().position(|node| node.label == part);
+                let index = index.unwrap_or_else(|| {
                     children.push(ContextNode {
                         label: part.to_owned(),
                         tokens: None,
@@ -166,7 +109,7 @@ pub fn context_summary(cwd: &str, groups: &[Value]) -> String {
                 });
                 path.push(index);
             }
-            node_at(tree, &path).children.push(ContextNode {
+            node_at(&mut root, &path).children.push(ContextNode {
                 label: name.to_owned(),
                 tokens: Some(tokens),
                 children: Vec::new(),
@@ -175,20 +118,40 @@ pub fn context_summary(cwd: &str, groups: &[Value]) -> String {
         }
     }
 
-    let mut lines = vec!["Files loaded into context:".to_owned(), String::new()];
-    if let Some(mut root) = root {
-        root.children = root.children.into_iter().map(collapse).collect();
-        // termtree draws the guides; the glyphs are set to the ones this listing has
-        // always used, so the shape is unchanged.
-        let drawn = context_tree(&root).with_glyphs(LISTING_GLYPHS).to_string();
-        lines.extend(drawn.trim_end().split('\n').map(str::to_owned));
-    }
+    let mut lines = vec![
+        format!("Files loaded into context for {}:", root.label),
+        String::new(),
+    ];
+    root.children = root.children.into_iter().map(collapse).collect();
+    let drawn = context_tree(&root).with_glyphs(LISTING_GLYPHS).to_string();
+    lines.extend(drawn.trim_end().split('\n').map(str::to_owned));
     lines.push(String::new());
     lines.push(format!(
         "Total context added: {} tokens",
         with_thousands(total)
     ));
     lines.join("\n")
+}
+
+/// the branch under the project root for one context scope, created on first use.
+fn scope_cursor(root: &mut ContextNode, scope: Option<&str>) -> Vec<usize> {
+    let Some(scope) = scope else {
+        return Vec::new();
+    };
+    let children = &mut root.children;
+    let index = children
+        .iter()
+        .position(|node| node.label == scope && node.tokens.is_none())
+        .unwrap_or_else(|| {
+            children.push(ContextNode {
+                label: scope.to_owned(),
+                tokens: None,
+                children: Vec::new(),
+                fixed: true,
+            });
+            children.len() - 1
+        });
+    vec![index]
 }
 
 /// one line of the context tree: a directory, or a file with what it costs.
@@ -1354,7 +1317,10 @@ impl Tab {
             "context.loaded" => {
                 let cwd = payload["cwd"].as_str().unwrap_or_default();
                 let groups = payload["groups"].as_array().cloned().unwrap_or_default();
-                self.push(Role::System, context_summary(cwd, &groups));
+                self.push(
+                    Role::System,
+                    context_summary(self.daemon.name(), cwd, &groups),
+                );
             }
             "llm.completed" => {
                 if live {
@@ -1905,6 +1871,10 @@ pub struct ProjectItem {
     pub name: String,
     /// where the project lives on its daemon's host.
     pub path: String,
+    /// how many regular files the project holds, excluding `.git`.
+    pub files: u64,
+    /// how many directories the project holds, excluding `.git`.
+    pub folders: u64,
 }
 
 impl ProjectItem {
@@ -1913,6 +1883,28 @@ impl ProjectItem {
     pub fn key(&self) -> String {
         format!("{}/{}", self.group, self.name)
     }
+
+    /// the row the picker and `/projects` show, with its counts.
+    #[must_use]
+    pub fn summary(&self) -> String {
+        format!(
+            "{} ({} file{}, {} folder{})",
+            self.name,
+            self.files,
+            if self.files == 1 { "" } else { "s" },
+            self.folders,
+            if self.folders == 1 { "" } else { "s" }
+        )
+    }
+}
+
+/// a group row with how many projects it contains.
+#[must_use]
+pub fn group_summary(group: &str, count: usize) -> String {
+    format!(
+        "{group} ({count} project{})",
+        if count == 1 { "" } else { "s" }
+    )
 }
 
 /// the add-new-project form: a group chosen from the daemon's list, a project name and an
@@ -2385,21 +2377,27 @@ impl App {
                 id: String::new(),
                 label: format!("{}:", daemon.name()),
             });
+            let projects = self.projects.get(&daemon).cloned().unwrap_or_default();
             let mut groups = self
                 .project_groups
                 .get(&daemon)
                 .cloned()
                 .unwrap_or_default();
-            for project in self.projects.get(&daemon).cloned().unwrap_or_default() {
+            for project in &projects {
                 if !groups.contains(&project.group) {
-                    groups.push(project.group);
+                    groups.push(project.group.clone());
                 }
             }
             groups.sort();
+            groups.dedup();
             for group in groups {
+                let count = projects
+                    .iter()
+                    .filter(|project| project.group == group)
+                    .count();
                 items.push(PickerItem {
                     id: format!("{}/{}", daemon.tag(), group),
-                    label: format!("  {group}"),
+                    label: format!("  {}", group_summary(&group, count)),
                 });
             }
             items.push(PickerItem {
@@ -2423,7 +2421,7 @@ impl App {
             .filter(|project| project.group == group)
             .map(|project| PickerItem {
                 id: project.key(),
-                label: project.name,
+                label: project.summary(),
             })
             .collect();
         items.push(PickerItem {

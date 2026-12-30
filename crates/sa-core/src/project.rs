@@ -141,6 +141,32 @@ pub fn list(root: &Path) -> Vec<Project> {
     out
 }
 
+/// counts regular files and directories below `root`, skipping `.git`.
+///
+/// this is what the project picker shows: a rough sense of how much is in a project without
+/// walking git's own object store. hidden entries count, ignored build output does not.
+#[must_use]
+pub fn count_entries(root: &Path) -> (u64, u64) {
+    let walk = ignore::WalkBuilder::new(root)
+        .standard_filters(false)
+        .hidden(false)
+        .filter_entry(|entry| entry.file_name() != ".git")
+        .build();
+    let mut files = 0_u64;
+    let mut folders = 0_u64;
+    for entry in walk.flatten() {
+        if entry.depth() == 0 {
+            continue;
+        }
+        if entry.file_type().is_some_and(|kind| kind.is_dir()) {
+            folders += 1;
+        } else {
+            files += 1;
+        }
+    }
+    (files, folders)
+}
+
 /// the project a directory belongs to, when it is under `root/<group>/<name>`.
 #[must_use]
 pub fn containing(root: &Path, directory: &Path) -> Option<Project> {

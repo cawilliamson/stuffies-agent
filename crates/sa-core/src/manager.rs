@@ -666,19 +666,10 @@ impl Manager {
         crate::project::list(&self.config.projects_dir)
     }
 
-    /// every project group on this host, sorted, including empty groups. groups from the
-    /// context tree count too, so a group with context but no project yet is still offered.
+    /// every project group on this host, sorted, including empty groups.
     #[must_use]
     pub fn project_groups(&self) -> Vec<String> {
-        let mut groups = crate::project::groups(&self.config.projects_dir);
-        groups.extend(
-            crate::project::groups(&self.config.context_dir)
-                .into_iter()
-                .filter(|group| group != "_global"),
-        );
-        groups.sort();
-        groups.dedup();
-        groups
+        crate::project::groups(&self.config.projects_dir)
     }
 
     /// creates a project, cloning `url` when one is given.
@@ -767,30 +758,50 @@ impl Manager {
         crate::project::delete_group(&self.config.projects_dir, group)
     }
 
-    /// deletes a project directory, refusing while an active session works in it.
+    /// deletes a project directory and retires any sessions that worked in it.
+    ///
+    /// a session in the project is closed with it, so deleting the project the active tab is
+    /// looking at is not refused. a turn in flight still blocks deletion until it stops.
     pub fn delete_project(
         &self,
         group: &str,
         name: &str,
     ) -> Result<(), crate::project::ProjectError> {
         let key = format!("{group}/{name}");
-        let path = crate::project::project_path(&self.config.projects_dir, group, name);
         let root = std::fs::canonicalize(&self.config.projects_dir)
             .unwrap_or_else(|_| self.config.projects_dir.clone());
+        let path = crate::project::project_path(&root, group, name);
         let path = std::fs::canonicalize(&path).unwrap_or(path);
         let sessions = self.list_sessions(false).map_err(|err| {
             crate::project::ProjectError::Io(std::io::Error::other(err.to_string()))
         })?;
-        let in_use = sessions
-            .iter()
+        let affected: Vec<String> = sessions
+            .into_iter()
             .filter(|session| {
                 let cwd = std::fs::canonicalize(&session.cwd)
                     .unwrap_or_else(|_| PathBuf::from(&session.cwd));
                 cwd.starts_with(&path) && cwd.starts_with(&root)
             })
-            .count();
-        if in_use > 0 {
-            return Err(crate::project::ProjectError::InUse(in_use));
+            .map(|session| session.id)
+            .collect();
+        if !affected.is_empty() {
+            let busy = {
+                let inner = self.lock().map_err(|err| {
+                    crate::project::ProjectError::Io(std::io::Error::other(err.to_string()))
+                })?;
+                affected
+                    .iter()
+                    .filter(|id| inner.turns.contains_key(id.as_str()))
+                    .count()
+            };
+            if busy > 0 {
+                return Err(crate::project::ProjectError::InUse(busy));
+            }
+            for id in affected {
+                self.delete_session(&id).map_err(|err| {
+                    crate::project::ProjectError::Io(std::io::Error::other(err.to_string()))
+                })?;
+            }
         }
         crate::project::delete(&self.config.projects_dir, group, name).map_err(|err| match err {
             crate::project::ProjectError::NotFound(_) => {

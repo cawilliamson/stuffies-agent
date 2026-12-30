@@ -10,19 +10,19 @@ expression: shown
  |____/ \__|\__,_|_| |_| |_|\___||___/ /_/   \_\__, |\___|_| |_|\__|
                                                |___/
  ╭─ system ──────────────────────────────────────────────────────────────────────────────────────╮
- │ Files loaded into context:                                                                    │
+ │ Files loaded into context for remote:work/demo:                                               │
  │                                                                                               │
- │  /home/ada                                                                                   │
- │ ├─  AGENTS.md (9 tokens)                                                                     │
- │ └─  PERSONALITY.md (4 tokens)                                                                │
+ │  remote:work/demo                                                                            │
+ │ └─  global                                                                                   │
+ │    ├─  AGENTS.md (9 tokens)                                                                  │
+ │    └─  PERSONALITY.md (4 tokens)                                                             │
  │                                                                                               │
  │ Total context added: 13 tokens                                                                │
  ╰───────────────────────────────────────────────────────────────────────────────────────────────╯
 
 
 
-
 ╭──────────────────────────────────────────────────────────────────────────────────────────────────╮
 │                                                                                                  │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
- local:   m   0.0 t/s  0 tokens  ↑↓ history · ctrl+p projects · ctrl+t new · ctrl+w close · ct
+ remote:   m   0.0 t/s  0 tokens  ↑↓ history · ctrl+p projects · ctrl+t new · ctrl+w close · c

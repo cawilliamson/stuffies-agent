@@ -5482,7 +5482,6 @@ dependencies = [
  "ansi-to-tui",
  "base64 0.22.1",
  "crossterm",
- "directories",
  "edtui",
  "futures-util",
  "gix-discover",
