@@ -33,6 +33,7 @@ pub use verify::AllowlistVerifier;
 
 /// why a connection was refused before any protocol frame was read.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum TransportError {
     /// the stream failed to read or write.
     #[error("io: {0}")]
@@ -50,11 +51,12 @@ pub enum TransportError {
 
 /// a 32-byte key as lowercase hex, the form keys are written down in.
 #[must_use]
+#[expect(clippy::expect_used, reason = "writing to a String cannot fail")]
 pub fn to_hex(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
-    let mut out = String::with_capacity(bytes.len() * 2);
+    let mut out = String::with_capacity(bytes.len().saturating_mul(2));
     for byte in bytes {
-        let _ = write!(out, "{byte:02x}");
+        write!(out, "{byte:02x}").expect("writing to a String cannot fail");
     }
     out
 }
@@ -167,7 +169,11 @@ pub async fn connect<S: AsyncRead + AsyncWrite + Unpin>(
 }
 
 #[cfg(test)]
-#[allow(clippy::expect_used, clippy::panic)]
+#[expect(
+    clippy::expect_used,
+    clippy::panic,
+    reason = "tests assert by panicking"
+)]
 mod tests {
     use super::*;
     use rustls::pki_types::ServerName as PkiServerName;
@@ -307,8 +313,11 @@ mod tests {
         let provider = provider();
         let groups = &provider.kx_groups;
         assert_eq!(groups.len(), 1, "one group, no fallback");
+        let Some(group) = groups.first() else {
+            panic!("one group, no fallback");
+        };
         assert_eq!(
-            groups[0].name(),
+            group.name(),
             rustls::NamedGroup::X25519MLKEM768,
             "the only key exchange is the hybrid post-quantum one"
         );

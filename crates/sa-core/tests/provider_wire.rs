@@ -1,5 +1,10 @@
 //! the provider's own http calls: model listing, effort probing, headers and failures.
-#![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
+#![expect(
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic,
+    reason = "tests assert by panicking"
+)]
 
 mod common;
 
@@ -110,16 +115,13 @@ async fn effort_probes_send_every_candidate_and_group_the_profiles() {
     let found = provider.probe_efforts(MODEL).await;
     assert_eq!(
         found,
-        DiscoveredEfforts {
-            levels: vec![
+        DiscoveredEfforts::new(vec![
                 "none".to_owned(),
                 "minimal".to_owned(),
                 "low".to_owned(),
                 "high".to_owned(),
                 "max".to_owned(),
-            ],
-            default: Some("none".to_owned()),
-        },
+            ], Some("none".to_owned())),
         "the probe keeps one level per behaviour, ordered on the ladder, with the control alias as default"
     );
 

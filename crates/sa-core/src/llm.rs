@@ -14,6 +14,7 @@ use serde_json::Value;
 
 /// why a model call failed.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum LlmError {
     /// the request itself failed before a response arrived.
     #[error("http: {0}")]
@@ -30,8 +31,8 @@ pub enum LlmError {
     #[error("malformed stream: {0}")]
     Stream(String),
     /// no api key or endpoint was configured.
-    #[error("no credentials configured")]
-    NoCredentials,
+    #[error("no credentials configured: {0}")]
+    NoCredentials(String),
     /// the provider closed the stream before a completion arrived.
     #[error("provider closed the stream without a completion")]
     Truncated,
@@ -39,6 +40,7 @@ pub enum LlmError {
 
 /// one tool offered to the model: its name, its description and its json schema.
 #[derive(Debug, Clone, Serialize)]
+#[non_exhaustive]
 pub struct ToolSpec {
     /// the tool's name, as the model calls it.
     pub name: String,
@@ -48,8 +50,21 @@ pub struct ToolSpec {
     pub parameters: Value,
 }
 
+impl ToolSpec {
+    /// a tool offered to the model: its name, description and json schema.
+    #[must_use]
+    pub fn new(name: impl Into<String>, description: impl Into<String>, parameters: Value) -> Self {
+        Self {
+            name: name.into(),
+            description: description.into(),
+            parameters,
+        }
+    }
+}
+
 /// one tool call the model asked for.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ToolCall {
     /// the provider's id for the call, used to pair the result.
     pub id: String,
@@ -57,6 +72,22 @@ pub struct ToolCall {
     pub name: String,
     /// the arguments as json text, exactly as the model wrote them.
     pub arguments: String,
+}
+
+impl ToolCall {
+    /// one tool call the model asked for.
+    #[must_use]
+    pub fn new(
+        id: impl Into<String>,
+        name: impl Into<String>,
+        arguments: impl Into<String>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            name: name.into(),
+            arguments: arguments.into(),
+        }
+    }
 }
 
 /// the handful of message shapes a turn builds, in rig's model. rig owns the type, the wire
@@ -102,7 +133,7 @@ pub mod message {
 
     /// the assistant turn that requested tool calls. `content` may be empty.
     pub fn assistant_with_calls(content: &str, calls: &[ToolCall]) -> Result<Message, LlmError> {
-        let mut parts = Vec::with_capacity(calls.len() + 1);
+        let mut parts = Vec::with_capacity(calls.len().saturating_add(1));
         if !content.is_empty() {
             parts.push(AssistantContent::text(content));
         }
@@ -162,6 +193,7 @@ pub type ModelsFuture<'a> =
 
 /// what a probe learned about a server's effort values.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[non_exhaustive]
 pub struct DiscoveredEfforts {
     /// the values that behave differently from each other, one per behaviour.
     pub levels: Vec<String>,
@@ -169,11 +201,20 @@ pub struct DiscoveredEfforts {
     pub default: Option<String>,
 }
 
+impl DiscoveredEfforts {
+    /// the effort levels and the one the server defaults to.
+    #[must_use]
+    pub const fn new(levels: Vec<String>, default: Option<String>) -> Self {
+        Self { levels, default }
+    }
+}
+
 /// boxed future for effort discovery.
 pub type EffortsFuture<'a> = Pin<Box<dyn Future<Output = DiscoveredEfforts> + Send + 'a>>;
 
 /// what an endpoint says about a model it serves.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[non_exhaustive]
 pub struct ModelInfo {
     /// the model's id, as the endpoint names it.
     pub id: String,
@@ -186,6 +227,30 @@ pub struct ModelInfo {
     /// the level whose behaviour matches the server's own default, when one was probed. it
     /// is what a session uses until the operator chooses, so the client can show it.
     pub default_effort: Option<String>,
+}
+
+impl ModelInfo {
+    /// what an endpoint says about a model it serves, with no default effort.
+    #[must_use]
+    pub fn new(
+        id: impl Into<String>,
+        context_limit: Option<u64>,
+        effort_levels: Vec<String>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            context_limit,
+            effort_levels,
+            default_effort: None,
+        }
+    }
+
+    /// the model with the effort level the server defaults to.
+    #[must_use]
+    pub fn with_default_effort(mut self, effort: impl Into<String>) -> Self {
+        self.default_effort = Some(effort.into());
+        self
+    }
 }
 
 /// the effort values worth trying when an endpoint advertises none, least to most.
@@ -354,12 +419,16 @@ impl OpenAiProvider {
             request = request.reasoning(rig_effort(effort)?);
         }
         let response = self.client.chat(model).call(request).await.ok()?;
-        let mut reasoning = 0;
-        let mut content = 0;
+        let mut reasoning = 0_usize;
+        let mut content = 0_usize;
         for part in &response.choice {
             match part {
-                AssistantContent::Reasoning(text) => reasoning += text.text.chars().count(),
-                AssistantContent::Text(text) => content += text.text.chars().count(),
+                AssistantContent::Reasoning(text) => {
+                    reasoning = reasoning.saturating_add(text.text.chars().count());
+                }
+                AssistantContent::Text(text) => {
+                    content = content.saturating_add(text.text.chars().count());
+                }
                 _ => {}
             }
         }
@@ -413,6 +482,7 @@ impl OpenAiProvider {
 
 /// what one probe measured: how much the model thought, and how much it then said.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[non_exhaustive]
 pub struct Profile {
     /// reasoning characters. this is the measure of effort: a level that thinks harder
     /// emits more of it.
@@ -453,10 +523,10 @@ impl EffortCache {
         let mut all = self.read();
         all.insert(effort_key(endpoint, model), found.clone());
         if let Some(parent) = self.path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+            drop(std::fs::create_dir_all(parent));
         }
         if let Ok(body) = serde_json::to_string_pretty(&all) {
-            let _ = std::fs::write(&self.path, body);
+            drop(std::fs::write(&self.path, body));
         }
     }
 }
@@ -516,7 +586,7 @@ fn rig_call_id(raw: &str) -> Result<rig_core::completion::message::CallId, LlmEr
 
 fn tool_name(raw: &str) -> Result<rig_core::completion::message::ToolName, LlmError> {
     rig_core::completion::message::ToolName::new(raw)
-        .map_err(|_| LlmError::Stream(format!("empty tool name: {raw:?}")))
+        .map_err(|err| LlmError::Stream(format!("invalid tool name {raw:?}: {err}")))
 }
 
 impl Provider for OpenAiProvider {
@@ -546,10 +616,14 @@ pub fn token_from_env() -> Result<String, LlmError> {
         }
     }
     let Some(path) = std::env::var_os("SA_TOKEN_FILE") else {
-        return Err(LlmError::NoCredentials);
+        return Err(LlmError::NoCredentials(
+            "SA_TOKEN_FILE is not set".to_owned(),
+        ));
     };
-    let raw = std::fs::read_to_string(&path).map_err(|_| LlmError::NoCredentials)?;
-    token_from_file(&raw).ok_or(LlmError::NoCredentials)
+    let raw = std::fs::read_to_string(&path)
+        .map_err(|err| LlmError::NoCredentials(format!("{}: {err}", path.display())))?;
+    token_from_file(&raw)
+        .ok_or_else(|| LlmError::NoCredentials(format!("{}: not a token file", path.display())))
 }
 
 /// a token file is either the token itself or an environment file that holds one.
@@ -584,7 +658,6 @@ pub fn token_from_file(raw: &str) -> Option<String> {
 }
 
 #[cfg(test)]
-#[allow(clippy::expect_used)]
 mod token_tests {
     use super::token_from_file;
 
@@ -613,7 +686,7 @@ mod token_tests {
 }
 
 #[cfg(test)]
-#[allow(clippy::expect_used)]
+#[expect(clippy::expect_used, reason = "tests assert by panicking")]
 mod tests {
     use super::*;
 
@@ -658,7 +731,6 @@ mod tests {
 }
 
 #[cfg(test)]
-#[allow(clippy::expect_used)]
 mod effort_tests {
     use super::*;
 

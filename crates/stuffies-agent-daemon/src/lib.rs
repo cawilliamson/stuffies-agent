@@ -18,6 +18,7 @@ use sa_proto::error::{code, RpcError};
 
 /// what the daemon needs to start: where it binds, stores and how it calls the model.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct Config {
     /// the directory holding the socket, `$XDG_RUNTIME_DIR/stuffies-agent`.
     pub runtime_dir: PathBuf,
@@ -138,7 +139,7 @@ pub fn host_fingerprint(state_dir: &Path) -> String {
     let mut out = String::with_capacity(64);
     for byte in digest {
         use std::fmt::Write as _;
-        let _ = write!(out, "{byte:02x}");
+        write!(out, "{byte:02x}").unwrap_or(());
     }
     out
 }
@@ -167,14 +168,15 @@ fn gate_from_env() -> Option<sa_core::manager::Gate> {
     if command.is_empty() {
         return None;
     }
-    Some(sa_core::manager::Gate {
+    Some(sa_core::manager::Gate::new(
         command,
-        ok_line: std::env::var("SA_GATE_OK").unwrap_or_else(|_| "gate: ok".to_owned()),
-    })
+        std::env::var("SA_GATE_OK").unwrap_or_else(|_| "gate: ok".to_owned()),
+    ))
 }
 
 /// why the daemon could not start or serve.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum DaemonError {
     /// the socket or a state path could not be opened.
     #[error("io: {0}")]
@@ -210,12 +212,14 @@ async fn host(
         for attempt in 1..=3 {
             match provider.list_models().await {
                 Ok(models) if !models.is_empty() => {
-                    tracing::info!(
-                        models = models.len(),
-                        model = %models[0].id,
-                        context_limit = ?models[0].context_limit,
-                        "resolved models from the endpoint"
-                    );
+                    if let Some(first) = models.first() {
+                        tracing::info!(
+                            models = models.len(),
+                            model = %first.id,
+                            context_limit = ?first.context_limit,
+                            "resolved models from the endpoint"
+                        );
+                    }
                     discovered = models;
                     break;
                 }
@@ -231,31 +235,18 @@ async fn host(
         let pinned = cfg.model.clone();
         let catalog = provider.list_models().await.unwrap_or_default();
         if catalog.is_empty() {
-            discovered.push(sa_core::llm::ModelInfo {
-                id: pinned,
-                context_limit: None,
-                effort_levels: Vec::new(),
-                default_effort: None,
-            });
+            discovered.push(sa_core::llm::ModelInfo::new(pinned, None, Vec::new()));
         } else {
             let at = catalog
                 .iter()
                 .position(|model| model.id == pinned)
                 .unwrap_or(0);
             let mut ordered = catalog;
-            if ordered[at].id == pinned {
+            if ordered.get(at).is_some_and(|model| model.id == pinned) {
                 let chosen = ordered.remove(at);
                 ordered.insert(0, chosen);
             } else {
-                ordered.insert(
-                    0,
-                    sa_core::llm::ModelInfo {
-                        id: pinned,
-                        context_limit: None,
-                        effort_levels: Vec::new(),
-                        default_effort: None,
-                    },
-                );
+                ordered.insert(0, sa_core::llm::ModelInfo::new(pinned, None, Vec::new()));
             }
             discovered = ordered;
         }
@@ -367,25 +358,26 @@ async fn host(
 
     let manager = Arc::new(Manager::new(
         store,
-        Arc::new(ManagerConfig {
-            host_fingerprint: cfg.host_fingerprint.clone(),
-            provider,
-            max_tokens: std::env::var("SA_MAX_TOKENS")
-                .ok()
-                .and_then(|v| v.parse().ok()),
-            models,
-            mcp,
-            lsp,
-            gate: gate_from_env(),
-            lock_dir: cfg.runtime_dir.join("locks"),
-            checkpoint_dir: cfg.state_dir.join("checkpoints"),
-            spill_dir: cfg.state_dir.join("spill"),
-            projects_dir: cfg.projects_dir.clone(),
-            context_dir: cfg.context_dir.clone(),
-            turn_timeout_secs: cfg.turn_timeout_secs,
-            tool_timeout_secs: cfg.tool_timeout_secs,
-            aux_budget_secs: cfg.aux_budget_secs,
-        }),
+        Arc::new(
+            ManagerConfig::new(cfg.host_fingerprint.clone(), provider)
+                .with_max_tokens(
+                    std::env::var("SA_MAX_TOKENS")
+                        .ok()
+                        .and_then(|v| v.parse().ok()),
+                )
+                .with_lock_dir(cfg.runtime_dir.join("locks"))
+                .with_checkpoint_dir(cfg.state_dir.join("checkpoints"))
+                .with_spill_dir(cfg.state_dir.join("spill"))
+                .with_projects_dir(cfg.projects_dir.clone())
+                .with_context_dir(cfg.context_dir.clone())
+                .with_turn_timeout_secs(cfg.turn_timeout_secs)
+                .with_tool_timeout_secs(cfg.tool_timeout_secs)
+                .with_aux_budget_secs(cfg.aux_budget_secs)
+                .with_models(models)
+                .with_mcp(mcp)
+                .with_lsp(lsp)
+                .with_gate(gate_from_env()),
+        ),
     ));
 
     // a checkpoint nothing will restore is a leak. expire them at startup rather than on a
@@ -464,7 +456,7 @@ pub async fn run(
                 if let Err(err) = peer::check_uid(own_uid, uid) {
                     let error = RpcError::new(code::PEER_UID_MISMATCH, err.to_string());
                     tokio::spawn(async move {
-                        let _ = conn::reject(stream, error).await;
+                        drop(conn::reject(stream, error).await);
                     });
                     continue;
                 }
@@ -480,7 +472,7 @@ pub async fn run(
         }
     }
 
-    let _ = std::fs::remove_file(&cfg.socket_path);
+    drop(std::fs::remove_file(&cfg.socket_path));
     tracing::info!("sa daemon stopped");
     Ok(())
 }

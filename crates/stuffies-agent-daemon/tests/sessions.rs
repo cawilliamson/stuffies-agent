@@ -1,5 +1,10 @@
 //! session, turn and recovery behaviour.
-#![allow(clippy::expect_used, clippy::panic)]
+#![expect(
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic,
+    reason = "tests assert by panicking"
+)]
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -377,12 +382,13 @@ impl Provider for ToolThenHang {
             let _leaked = Box::leak(Box::new(tx));
             return model_from_receiver(model, rx);
         }
-        let _ = tx.try_send(tool_call(
+        tx.try_send(tool_call(
             "c1",
             "shell",
             json!({"command": "sleep 60"}).to_string(),
-        ));
-        let _ = tx.try_send(done("tool_calls", 1, 1, 0));
+        ))
+        .unwrap_or(());
+        tx.try_send(done("tool_calls", 1, 1, 0)).unwrap_or(());
         model_from_receiver(model, rx)
     }
 }

@@ -31,6 +31,7 @@ pub const DEFAULT_TIMEOUT_SECS: u64 = 60;
 
 /// why an mcp server could not be used.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum McpError {
     /// the configuration file or an entry was malformed.
     #[error("config: {0}")]
@@ -42,6 +43,7 @@ pub enum McpError {
 
 /// one configured server, in the shape other mcp clients use.
 #[derive(Debug, Clone, Deserialize)]
+#[non_exhaustive]
 pub struct ServerEntry {
     /// the program to spawn for a stdio server.
     #[serde(default)]
@@ -79,6 +81,7 @@ const fn default_enabled() -> bool {
 
 /// the file, in the format every other mcp client uses.
 #[derive(Debug, Default, Deserialize)]
+#[non_exhaustive]
 pub struct Config {
     /// the configured servers, by name.
     #[serde(rename = "mcpServers", default)]
@@ -122,6 +125,7 @@ impl Config {
 
 /// how an mcp server is reached.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Transport {
     /// a child process speaking mcp over stdin/stdout.
     Stdio,
@@ -153,20 +157,23 @@ fn sanitise(raw: &str) -> String {
 pub fn expand(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     let mut rest = value;
-    while let Some(start) = rest.find("${") {
-        out.push_str(&rest[..start]);
-        let after = &rest[start + 2..];
-        let Some(end) = after.find('}') else {
-            out.push_str(&rest[start..]);
+    while let Some((before, after_open)) = rest.split_once("${") {
+        out.push_str(before);
+        let Some((name, after_close)) = after_open.split_once('}') else {
+            // no closing brace: the rest stays verbatim.
+            out.push_str("${");
+            out.push_str(after_open);
             return out;
         };
-        let name = &after[..end];
-        match std::env::var(name) {
-            Ok(found) => out.push_str(&found),
+        if let Ok(found) = std::env::var(name) {
+            out.push_str(&found);
+        } else {
             // an unset variable stays visible rather than silently emptying a credential.
-            Err(_) => out.push_str(&rest[start..=start + 2 + end]),
+            out.push_str("${");
+            out.push_str(name);
+            out.push('}');
         }
-        rest = &after[end + 1..];
+        rest = after_close;
     }
     out.push_str(rest);
     out
@@ -174,6 +181,7 @@ pub fn expand(value: &str) -> String {
 
 /// one server as the operator sees it.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct ServerStatus {
     /// the server's configured name.
     pub name: String,
@@ -313,7 +321,7 @@ async fn connect_one(name: &str, entry: &ServerEntry) -> Result<Connected, Strin
 
     let listed: Vec<McpTool> = tokio::time::timeout(CONNECT_TIMEOUT, connection.tools())
         .await
-        .map_err(|_| "timed out listing tools".to_owned())?
+        .map_err(|err| format!("timed out listing tools: {err}"))?
         .map_err(|err| err.to_string())?;
 
     let mut tools = Vec::with_capacity(listed.len());
@@ -393,7 +401,7 @@ async fn connect_http(entry: &ServerEntry) -> Result<McpConnection, String> {
 }
 
 #[cfg(test)]
-#[allow(clippy::expect_used)]
+#[expect(clippy::expect_used, reason = "tests assert by panicking")]
 mod tests {
     use super::*;
 
@@ -412,17 +420,26 @@ mod tests {
             }}"#,
         );
         assert_eq!(
-            Config::kind(&parsed.servers["local"]),
+            Config::kind(parsed.servers.get("local").expect("local")),
             Some(Transport::Stdio)
         );
         assert_eq!(
-            Config::kind(&parsed.servers["remote"]),
+            Config::kind(parsed.servers.get("remote").expect("remote")),
             Some(Transport::Http)
         );
-        assert_eq!(Config::kind(&parsed.servers["broken"]), None);
-        assert_eq!(Config::kind(&parsed.servers["both"]), None);
-        assert!(!parsed.servers["broken"].enabled, "enabled defaults on");
-        assert!(parsed.servers["local"].enabled);
+        assert_eq!(
+            Config::kind(parsed.servers.get("broken").expect("broken")),
+            None
+        );
+        assert_eq!(
+            Config::kind(parsed.servers.get("both").expect("both")),
+            None
+        );
+        assert!(
+            !parsed.servers.get("broken").expect("broken").enabled,
+            "enabled defaults on"
+        );
+        assert!(parsed.servers.get("local").expect("local").enabled);
     }
 
     #[test]

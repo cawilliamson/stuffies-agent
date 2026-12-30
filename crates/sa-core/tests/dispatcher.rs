@@ -1,5 +1,5 @@
 //! the protocol surface: what a frame without an id does.
-#![allow(clippy::expect_used, clippy::panic)]
+#![expect(clippy::expect_used, reason = "tests assert by panicking")]
 
 use std::sync::{Arc, Mutex};
 
@@ -18,28 +18,29 @@ fn handshaken() -> (Dispatcher, ConnState, Arc<Manager>, tempfile::TempDir) {
     let provider = Arc::new(ScriptedProvider::new(Vec::new()));
     let manager = Arc::new(Manager::new(
         Store::open_in_memory().expect("store"),
-        Arc::new(ManagerConfig {
-            host_fingerprint: "test-host".to_owned(),
-            provider: Arc::clone(&provider) as Arc<dyn Provider>,
-            max_tokens: None,
-            lock_dir: dir.path().join("locks"),
-            checkpoint_dir: dir.path().join("checkpoints"),
-            spill_dir: dir.path().join("spill"),
-            projects_dir: dir
-                .path()
-                .parent()
-                .and_then(std::path::Path::parent)
-                .map_or_else(|| dir.path().to_path_buf(), std::path::Path::to_path_buf),
-            context_dir: dir.path().join("context"),
-            turn_timeout_secs: 30,
-            aux_budget_secs: 5,
-            tool_timeout_secs: 600,
-            models: Arc::new(Mutex::new(Vec::new())),
-            mcp: Arc::new(sa_core::mcp::Hub::empty()),
-            lsp: Arc::new(sa_core::lsp::Hub::new()),
-            // no gate: these scenarios are not about the goal loop.
-            gate: None,
-        }),
+        Arc::new(
+            ManagerConfig::new(
+                "test-host".to_owned(),
+                Arc::clone(&provider) as Arc<dyn Provider>,
+            )
+            .with_max_tokens(None)
+            .with_lock_dir(dir.path().join("locks"))
+            .with_checkpoint_dir(dir.path().join("checkpoints"))
+            .with_spill_dir(dir.path().join("spill"))
+            .with_projects_dir(
+                dir.path()
+                    .parent()
+                    .and_then(std::path::Path::parent)
+                    .map_or_else(|| dir.path().to_path_buf(), std::path::Path::to_path_buf),
+            )
+            .with_context_dir(dir.path().join("context"))
+            .with_turn_timeout_secs(30)
+            .with_tool_timeout_secs(600)
+            .with_aux_budget_secs(5)
+            .with_models(Arc::new(Mutex::new(Vec::new())))
+            .with_mcp(Arc::new(sa_core::mcp::Hub::empty()))
+            .with_lsp(Arc::new(sa_core::lsp::Hub::new())),
+        ),
     ));
     let dispatcher = Dispatcher::new(Arc::clone(&manager));
 
@@ -76,7 +77,7 @@ async fn a_frame_without_an_id_is_performed_and_never_answered() {
 
     // and the work was done, which is the half that was missing.
     assert_eq!(
-        manager.list_sessions(false).expect("sessions").len(),
+        manager.list_sessions().expect("sessions").len(),
         1,
         "the session the notification asked for exists"
     );

@@ -45,7 +45,9 @@ pub(crate) async fn a_command_is_typed(world: &mut Spec) {
         .await
         .expect("term.input");
 
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now()
+        .checked_add(std::time::Duration::from_secs(10))
+        .expect("deadline");
     let mut seen = String::new();
     while seen.matches("from-the-daemon").count() < 2 {
         let frame = tokio::time::timeout_at(deadline, client.next_notification())
@@ -84,7 +86,9 @@ pub(crate) async fn a_terminal_is_closed(world: &mut Spec) {
 pub(crate) async fn the_shell_has_ended(world: &mut Spec) {
     let id = world.rendered.clone().unwrap_or_default();
     let client = world.client.as_mut().expect("a client");
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now()
+        .checked_add(std::time::Duration::from_secs(10))
+        .expect("deadline");
     loop {
         let frame = tokio::time::timeout_at(deadline, client.next_notification())
             .await

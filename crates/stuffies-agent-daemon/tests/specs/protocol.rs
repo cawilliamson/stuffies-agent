@@ -275,7 +275,7 @@ pub(crate) fn a_paged_replay(world: &mut Spec) {
         .store()
         .events_since(&id, 0, 2)
         .expect("events");
-    let next = first.last().map_or(0, |event| event.seq + 1);
+    let next = first.last().map_or(0, |event| event.seq.saturating_add(1));
     let (second, _) = world
         .ensure_manager()
         .store()
@@ -326,7 +326,7 @@ pub(crate) fn a_session_past_one_frame(world: &mut Spec) {
         largest = largest.max(serde_json::to_string(&frame).expect("encode").len());
         let result = world.result();
         let events = result["events"].as_array().cloned().unwrap_or_default();
-        pages += 1;
+        pages = pages.saturating_add(1);
         for event in &events {
             seqs.push(event["seq"].as_u64().unwrap_or_default().to_string());
         }
@@ -362,7 +362,7 @@ pub(crate) fn the_page_fits_the_frame(world: &mut Spec) {
     for (index, seq) in seqs.iter().enumerate() {
         assert_eq!(
             *seq,
-            u64::try_from(index + 1).expect("seq"),
+            u64::try_from(index.saturating_add(1)).expect("seq"),
             "every event once, in order"
         );
     }

@@ -189,15 +189,12 @@ pub(crate) async fn a_failed_checkpoint(world: &mut Spec) {
     // so the snapshot fails and the turn it guards must not start.
     let id = world.ensure_session();
     let store = world.state_dir().join("checkpoints");
-    let _ = std::fs::remove_dir_all(&store);
+    drop(std::fs::remove_dir_all(&store));
     std::fs::write(&store, "not a directory").expect("write");
     world.script = vec![crate::world::says("never reached")];
     world
         .ensure_manager()
-        .start_turn(&sa_core::manager::NewTurn {
-            detach: true,
-            ..sa_core::manager::NewTurn::new(&id, "go")
-        })
+        .start_turn(&sa_core::manager::NewTurn::new(&id, "go").detached())
         .expect("start");
     world.wait_for_idle().await;
 }

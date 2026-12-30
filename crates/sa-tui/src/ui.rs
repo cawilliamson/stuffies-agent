@@ -1251,6 +1251,7 @@ pub fn attachment_preview(frame: &mut Frame<'_>, app: &mut App) {
 }
 
 /// the screen's regions, so a click can be mapped to what it landed on.
+#[non_exhaustive]
 pub struct Regions {
     /// the tab strip.
     pub tabs: Rect,
@@ -1299,6 +1300,7 @@ pub fn regions(app: &App, area: Rect) -> Regions {
 
 /// what a point on the screen belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Hit {
     /// the tab at this index.
     Tab(usize),
@@ -1566,7 +1568,7 @@ const fn vt100_colour(colour: vt100::Color) -> Option<Color> {
 }
 
 #[cfg(test)]
-#[allow(clippy::expect_used)]
+#[expect(clippy::expect_used, reason = "tests assert by panicking")]
 mod tests {
     use super::*;
 

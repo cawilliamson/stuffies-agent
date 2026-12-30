@@ -4,7 +4,10 @@
 //! ([`rig_core::test_utils::MockScript`], `MockDecoder`, `MockFrame`); this adds only a
 //! pushable script, recording of the requests seen, and a receiver-backed stream for tests
 //! that hold a turn open or gate it.
-#![allow(clippy::result_large_err)]
+#![expect(
+    clippy::result_large_err,
+    reason = "the scripted model mirrors the provider trait error type"
+)]
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};

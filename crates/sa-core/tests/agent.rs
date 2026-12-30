@@ -1,5 +1,10 @@
 //! the turn loop must speak the openai tool-calling protocol.
-#![allow(clippy::expect_used, clippy::panic)]
+#![expect(
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic,
+    reason = "tests assert by panicking"
+)]
 
 use std::sync::{Arc, Mutex};
 
@@ -22,7 +27,7 @@ impl EventSink for RecordingSink {
     fn append(&self, kind: &str, payload: &Value) -> Result<u64, StoreError> {
         self.events
             .lock()
-            .map_err(|_| StoreError::Lock)?
+            .map_err(|err| StoreError::Lock(err.to_string()))?
             .push((kind.to_owned(), payload.clone()));
         Ok(0)
     }
@@ -36,39 +41,25 @@ struct FixedTool;
 
 impl ToolExecutor for FixedTool {
     fn specs(&self) -> Vec<ToolSpec> {
-        vec![ToolSpec {
-            name: "read".to_owned(),
-            description: "read a file".to_owned(),
-            parameters: json!({"type": "object"}),
-        }]
+        vec![ToolSpec::new(
+            "read".to_owned(),
+            "read a file".to_owned(),
+            json!({"type": "object"}),
+        )]
     }
 
     fn execute(&self, _call: ToolCall) -> BoxFuture<'_, Result<ToolOutcome, String>> {
-        Box::pin(async {
-            Ok(ToolOutcome {
-                output: "file contents".to_owned(),
-                exit_code: None,
-                images: Vec::new(),
-            })
-        })
+        Box::pin(async { Ok(ToolOutcome::new("file contents".to_owned())) })
     }
 }
 
 fn request() -> TurnRequest {
-    TurnRequest {
-        turn_id: "t1".to_owned(),
-        prompt: "read main.rs".to_owned(),
-        model: "m".to_owned(),
-        workspace: "/tmp/ws".to_owned(),
-        history: Vec::new(),
-        compaction_summary: None,
-        context: None,
-        max_tokens: None,
-        reasoning_effort: None,
-        images: Vec::new(),
-        continue_final: false,
-        spill_dir: None,
-    }
+    TurnRequest::new(
+        "t1".to_owned(),
+        "read main.rs".to_owned(),
+        "m".to_owned(),
+        "/tmp/ws".to_owned(),
+    )
 }
 
 #[tokio::test]
@@ -194,7 +185,7 @@ impl EventSink for CancellingSink {
     fn append(&self, kind: &str, payload: &Value) -> Result<u64, StoreError> {
         self.events
             .lock()
-            .map_err(|_| StoreError::Lock)?
+            .map_err(|err| StoreError::Lock(err.to_string()))?
             .push((kind.to_owned(), payload.clone()));
         Ok(0)
     }
@@ -223,7 +214,7 @@ async fn escape_interrupts_a_stalled_turn_without_waiting_for_a_delta() {
             .store(true, std::sync::atomic::Ordering::SeqCst);
     });
 
-    let started = std::time::Instant::now();
+    let started = sa_core::clock::now();
     let outcome =
         tokio::time::timeout(std::time::Duration::from_secs(5), agent.run_turn(request())).await;
     let elapsed = started.elapsed();
@@ -242,11 +233,8 @@ async fn escape_interrupts_a_stalled_turn_without_waiting_for_a_delta() {
 fn an_image_rides_along_with_the_prompt() {
     use rig_core::completion::{message::UserContent, Message};
 
-    let image = sa_proto::session::ImageAttachment {
-        media_type: "image/png".to_owned(),
-        data: "QUJD".to_owned(),
-        name: Some("shot.png".to_owned()),
-    };
+    let image =
+        sa_proto::session::ImageAttachment::new("image/png", "QUJD", Some("shot.png".to_owned()));
     let Message::User { content } = message::user_with_images("look", &[image]) else {
         panic!("a user message");
     };
@@ -276,7 +264,7 @@ async fn the_system_prompt_names_the_tools_the_rules_and_the_workspace() {
         Arc::clone(&sink) as Arc<dyn EventSink>,
     );
 
-    let _ = agent.run_turn(request()).await;
+    drop(agent.run_turn(request()).await);
 
     let seen = provider.seen_requests();
     let system = seen
@@ -317,24 +305,21 @@ async fn a_flooding_tool_result_is_capped_and_marked() {
     struct Flood;
     impl ToolExecutor for Flood {
         fn specs(&self) -> Vec<ToolSpec> {
-            vec![ToolSpec {
-                name: "shell".to_owned(),
-                description: "run".to_owned(),
-                parameters: json!({"type": "object"}),
-            }]
+            vec![ToolSpec::new(
+                "shell".to_owned(),
+                "run".to_owned(),
+                json!({"type": "object"}),
+            )]
         }
         fn execute(&self, _call: ToolCall) -> BoxFuture<'_, Result<ToolOutcome, String>> {
             Box::pin(async {
                 // multi-byte lines, more than the line budget keeps.
                 let mut output = String::new();
                 for n in 0..3000 {
-                    let _ = std::fmt::Write::write_fmt(&mut output, format_args!("line {n} é\n"));
+                    std::fmt::Write::write_fmt(&mut output, format_args!("line {n} é\n"))
+                        .unwrap_or(());
                 }
-                Ok(ToolOutcome {
-                    output,
-                    exit_code: Some(0),
-                    images: Vec::new(),
-                })
+                Ok(ToolOutcome::new(output).with_exit_code(0))
             })
         }
     }
@@ -356,7 +341,7 @@ async fn a_flooding_tool_result_is_capped_and_marked() {
     let spill = tempfile::tempdir().expect("spill");
     let mut request = request();
     request.spill_dir = Some(spill.path().to_path_buf());
-    let _ = agent.run_turn(request).await;
+    drop(agent.run_turn(request).await);
 
     let completed = sink
         .events
@@ -428,7 +413,7 @@ async fn a_steering_message_reaches_the_next_model_round_trip() {
         Arc::clone(&sink) as Arc<dyn EventSink>,
     );
 
-    let _ = agent.run_turn(request()).await;
+    drop(agent.run_turn(request()).await);
 
     let seen = provider.seen_requests();
     assert!(seen.len() >= 2, "the tool call forces another round trip");
@@ -471,7 +456,7 @@ async fn steering_is_delivered_one_message_per_round_trip() {
         Arc::clone(&sink) as Arc<dyn EventSink>,
     );
 
-    let _ = agent.run_turn(request()).await;
+    drop(agent.run_turn(request()).await);
 
     let seen = provider.seen_requests();
     assert!(seen.len() >= 3, "two tool calls force three round trips");
@@ -530,21 +515,17 @@ struct HangingTool;
 
 impl ToolExecutor for HangingTool {
     fn specs(&self) -> Vec<ToolSpec> {
-        vec![ToolSpec {
-            name: "read".to_owned(),
-            description: "read a file".to_owned(),
-            parameters: json!({"type": "object"}),
-        }]
+        vec![ToolSpec::new(
+            "read".to_owned(),
+            "read a file".to_owned(),
+            json!({"type": "object"}),
+        )]
     }
 
     fn execute(&self, _call: ToolCall) -> BoxFuture<'_, Result<ToolOutcome, String>> {
         Box::pin(async {
             tokio::time::sleep(std::time::Duration::from_secs(60)).await;
-            Ok(ToolOutcome {
-                output: "never".to_owned(),
-                exit_code: None,
-                images: Vec::new(),
-            })
+            Ok(ToolOutcome::new("never".to_owned()))
         })
     }
 }
@@ -575,7 +556,7 @@ async fn escape_abandons_a_running_tool_instead_of_waiting_for_it() {
             .store(true, std::sync::atomic::Ordering::SeqCst);
     });
 
-    let started = std::time::Instant::now();
+    let started = sa_core::clock::now();
     let outcome =
         tokio::time::timeout(std::time::Duration::from_secs(5), agent.run_turn(request())).await;
     let elapsed = started.elapsed();
@@ -715,13 +696,7 @@ fn user_texts(messages: &[rig_core::completion::Message]) -> Vec<String> {
 
 /// a stored event, as the store would hand it back.
 fn stored(seq: u64, kind: &str, payload: Value) -> sa_proto::session::Event {
-    sa_proto::session::Event {
-        session_id: "s1".to_owned(),
-        seq,
-        kind: kind.to_owned(),
-        at: 0,
-        payload,
-    }
+    sa_proto::session::Event::new("s1", seq, kind, 0, payload)
 }
 
 #[tokio::test]
@@ -1076,7 +1051,7 @@ async fn a_cancelled_turn_records_what_it_had_written() {
             }
             self.events
                 .lock()
-                .map_err(|_| StoreError::Lock)?
+                .map_err(|err| StoreError::Lock(err.to_string()))?
                 .push((kind.to_owned(), payload.clone()));
             Ok(0)
         }
@@ -1096,7 +1071,7 @@ async fn a_cancelled_turn_records_what_it_had_written() {
         ) -> sa_core::rig_core::DynModel<sa_core::rig_core::operation::Completion> {
             let (tx, rx) = tokio::sync::mpsc::channel(8);
             tokio::spawn(async move {
-                let _ = tx.send(text("an old")).await;
+                tx.send(text("an old")).await.unwrap_or(());
                 std::future::pending::<()>().await;
             });
             model_from_receiver(model, rx)
@@ -1140,15 +1115,15 @@ impl ToolExecutor for PictureTool {
 
     fn execute(&self, _call: ToolCall) -> BoxFuture<'_, Result<ToolOutcome, String>> {
         Box::pin(async {
-            Ok(ToolOutcome {
-                output: "image: shot.png (image/png, 1 KiB)".to_owned(),
-                exit_code: None,
-                images: vec![sa_proto::session::ImageAttachment {
-                    media_type: "image/png".to_owned(),
-                    data: "iVBORw0KGgo=".to_owned(),
-                    name: Some("shot.png".to_owned()),
-                }],
-            })
+            Ok(
+                ToolOutcome::new("image: shot.png (image/png, 1 KiB)".to_owned()).with_images(
+                    vec![sa_proto::session::ImageAttachment::new(
+                        "image/png",
+                        "iVBORw0KGgo=",
+                        Some("shot.png".to_owned()),
+                    )],
+                ),
+            )
         })
     }
 }

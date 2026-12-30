@@ -37,6 +37,7 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// why a turn failed.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum AgentError {
     /// the model endpoint failed.
     #[error("llm: {0}")]
@@ -67,6 +68,7 @@ pub trait EventSink: Send + Sync {
 /// what a tool produced. `exit_code` is set by tools that run a process, so the client can
 /// show it rather than burying it in the output text.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct ToolOutcome {
     /// what the tool printed or returned.
     pub output: String,
@@ -75,6 +77,32 @@ pub struct ToolOutcome {
     /// pictures the call produced. a tool that answers with an image answers with the image,
     /// not with a description of it, and the log keeps it so the next turn still has it.
     pub images: Vec<sa_proto::session::ImageAttachment>,
+}
+
+impl ToolOutcome {
+    /// a tool result carrying `output`, no exit code and no images.
+    #[must_use]
+    pub fn new(output: impl Into<String>) -> Self {
+        Self {
+            output: output.into(),
+            exit_code: None,
+            images: Vec::new(),
+        }
+    }
+
+    /// a tool result that also carries the process exit code.
+    #[must_use]
+    pub const fn with_exit_code(mut self, exit_code: i32) -> Self {
+        self.exit_code = Some(exit_code);
+        self
+    }
+
+    /// a tool result that also carries the pictures the call produced.
+    #[must_use]
+    pub fn with_images(mut self, images: Vec<sa_proto::session::ImageAttachment>) -> Self {
+        self.images = images;
+        self
+    }
 }
 
 /// executes tool calls. the registry is the daemon's; tests use [`EmptyTools`].
@@ -108,6 +136,7 @@ pub trait OutputSink: Send + Sync {
 }
 
 /// a sink that keeps nothing, for a call nobody is watching live.
+#[non_exhaustive]
 pub struct NoOutput;
 
 impl OutputSink for NoOutput {
@@ -123,20 +152,21 @@ struct ToolStream<'a> {
 
 impl OutputSink for ToolStream<'_> {
     fn event(&self, kind: &str, payload: &Value) {
-        let _ = self.sink.append(kind, payload);
+        drop(self.sink.append(kind, payload));
     }
 
     fn output(&self, call_id: &str, chunk: &str) {
         // a dropped chunk costs a line of the live view, never the recorded output: the
         // tool's result is appended whole when it finishes.
-        let _ = self.sink.append(
+        drop(self.sink.append(
             kinds::TOOL_DELTA,
             &json!({"turn_id": self.turn_id, "call_id": call_id, "text": chunk}),
-        );
+        ));
     }
 }
 
 /// a tool set that has no tools; every call is refused as unknown.
+#[non_exhaustive]
 pub struct EmptyTools;
 
 impl ToolExecutor for EmptyTools {
@@ -151,6 +181,7 @@ impl ToolExecutor for EmptyTools {
 
 /// one turn's inputs, as the agent loop needs them.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct TurnRequest {
     /// the turn's id, stamped on every event it writes.
     pub turn_id: String,
@@ -179,8 +210,35 @@ pub struct TurnRequest {
     pub spill_dir: Option<std::path::PathBuf>,
 }
 
+impl TurnRequest {
+    /// a turn request carrying the four fields every turn has, with the rest unset.
+    #[must_use]
+    pub fn new(
+        turn_id: impl Into<String>,
+        prompt: impl Into<String>,
+        model: impl Into<String>,
+        workspace: impl Into<String>,
+    ) -> Self {
+        Self {
+            turn_id: turn_id.into(),
+            prompt: prompt.into(),
+            model: model.into(),
+            workspace: workspace.into(),
+            history: Vec::new(),
+            compaction_summary: None,
+            context: None,
+            max_tokens: None,
+            reasoning_effort: None,
+            continue_final: false,
+            images: Vec::new(),
+            spill_dir: None,
+        }
+    }
+}
+
 /// why a turn ended, and what it cost.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct TurnOutcome {
     /// the last round-trip's stop reason.
     pub finish_reason: String,
@@ -188,6 +246,18 @@ pub struct TurnOutcome {
     pub usage: Usage,
     /// the final assistant text.
     pub text: String,
+}
+
+impl TurnOutcome {
+    /// why a turn ended, the tokens it billed and what it said.
+    #[must_use]
+    pub fn new(finish_reason: impl Into<String>, usage: Usage, text: impl Into<String>) -> Self {
+        Self {
+            finish_reason: finish_reason.into(),
+            usage,
+            text: text.into(),
+        }
+    }
 }
 
 /// the turn loop: transcript, model stream, tool calls and the event log.
@@ -317,7 +387,7 @@ impl Agent {
         let mut runner = agent
             .prompt(prompt)
             .history(messages)
-            .max_turns(usize::MAX / 2);
+            .max_turns(usize::MAX >> 1);
         if let Some(max_tokens) = request.max_tokens {
             runner = runner.max_tokens(max_tokens);
         }
@@ -412,7 +482,7 @@ struct TurnHook {
 
 impl TurnHook {
     fn emit(&self, kind: &str, payload: &Value) {
-        let _ = self.sink.append(kind, payload);
+        drop(self.sink.append(kind, payload));
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, TurnState> {
@@ -440,7 +510,11 @@ impl AgentHook for TurnHook {
         if event.turn > 1 {
             if let Some(message) = self.sink.take_steering() {
                 let mut state = self.lock();
-                let at = event.history.len() + 1 + state.steering.len();
+                let at = event
+                    .history
+                    .len()
+                    .saturating_add(1)
+                    .saturating_add(state.steering.len());
                 state.steering.push(Steering { message, at });
             }
         }
@@ -575,7 +649,7 @@ impl AgentHook for TurnHook {
         );
         self.lock().tool = Some(InFlight {
             call_id: call_id.clone(),
-            started: std::time::Instant::now(),
+            started: crate::clock::now(),
         });
         let call = ToolCall {
             id: call_id.clone(),
@@ -607,7 +681,9 @@ impl AgentHook for TurnHook {
                     "duration_ms": duration_ms,
                 });
                 if !outcome.images.is_empty() {
-                    payload["images"] = json!(outcome.images);
+                    if let Some(object) = payload.as_object_mut() {
+                        object.insert("images".to_owned(), json!(outcome.images));
+                    }
                 }
                 self.emit(kinds::TOOL_COMPLETED, &payload);
                 Some(InvalidToolCallAction::skip(output))
@@ -645,7 +721,7 @@ impl AgentHook for TurnHook {
             );
             self.lock().tool = Some(InFlight {
                 call_id,
-                started: std::time::Instant::now(),
+                started: crate::clock::now(),
             });
         }
         DispatchAction::Proceed
@@ -700,7 +776,9 @@ impl AgentHook for TurnHook {
                     "duration_ms": duration_ms,
                 });
                 if !meta.images.is_empty() {
-                    payload["images"] = json!(meta.images);
+                    if let Some(object) = payload.as_object_mut() {
+                        object.insert("images".to_owned(), json!(meta.images));
+                    }
                 }
                 self.emit(kinds::TOOL_COMPLETED, &payload);
             }
@@ -718,7 +796,7 @@ fn close_cancelled(sink: &Arc<dyn EventSink>, turn_id: &str, state: &Arc<Mutex<T
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if !state.text.is_empty() {
         let text = std::mem::take(&mut state.text);
-        let _ = sink.append(
+        drop(sink.append(
             kinds::LLM_COMPLETED,
             &json!({
                 "turn_id": turn_id,
@@ -731,10 +809,10 @@ fn close_cancelled(sink: &Arc<dyn EventSink>, turn_id: &str, state: &Arc<Mutex<T
                     "cached_tokens": 0,
                 },
             }),
-        );
+        ));
     }
     if let Some(inflight) = state.tool.take() {
-        let _ = sink.append(
+        drop(sink.append(
             kinds::TOOL_FAILED,
             &json!({
                 "turn_id": turn_id,
@@ -742,7 +820,7 @@ fn close_cancelled(sink: &Arc<dyn EventSink>, turn_id: &str, state: &Arc<Mutex<T
                 "error": "cancelled before the tool finished",
                 "class": "interrupted",
             }),
-        );
+        ));
     }
 }
 
@@ -787,7 +865,10 @@ fn dynamic_tool(
 
 /// runs one tool call and shapes its result as rig's output, carrying the extra metadata
 /// (exit code, truncation, images, raw error) in the published tool context.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the tool-call seam carries the turn context explicitly instead of a struct"
+)]
 async fn execute_dynamic_tool(
     tools: &dyn ToolExecutor,
     sink: &dyn EventSink,
@@ -855,12 +936,12 @@ fn outcome_of(response: &rig_agent::agent::PromptResponse) -> TurnOutcome {
         .and_then(|call| call.finish_reason.as_ref())
         .map_or("stop", |reason| finish_reason_string(Some(reason)))
         .to_owned();
-    let usage = Usage {
-        prompt_tokens: response.usage.input_tokens.unwrap_or(0),
-        completion_tokens: response.usage.output_tokens.unwrap_or(0),
-        cached_tokens: response.usage.cached_input_tokens.unwrap_or(0),
-        cost_micros: None,
-    };
+    let usage = Usage::new(
+        response.usage.input_tokens.unwrap_or(0),
+        response.usage.output_tokens.unwrap_or(0),
+        response.usage.cached_input_tokens.unwrap_or(0),
+        None,
+    );
     TurnOutcome {
         finish_reason,
         usage,
@@ -869,7 +950,10 @@ fn outcome_of(response: &rig_agent::agent::PromptResponse) -> TurnOutcome {
 }
 
 /// rig's finish reason as the log spells it.
-#[allow(clippy::missing_const_for_fn)]
+#[expect(
+    clippy::missing_const_for_fn,
+    reason = "kept a plain fn so the match stays readable; const buys nothing here"
+)]
 fn finish_reason_string(reason: Option<&rig_core::completion::FinishReason>) -> &str {
     use rig_core::completion::FinishReason;
     match reason {
@@ -886,7 +970,7 @@ fn finish_reason_string(reason: Option<&rig_core::completion::FinishReason>) -> 
 fn system_prompt(tools: &[ToolSpec], workspace: &str) -> SystemPrompt {
     let mut tools_text = String::new();
     for tool in tools {
-        let _ = writeln!(tools_text, "- {}: {}", tool.name, tool.description);
+        writeln!(tools_text, "- {}: {}", tool.name, tool.description).unwrap_or(());
     }
 
     let sections = vec![
@@ -1067,31 +1151,56 @@ pub(crate) fn messages_from_events(
                 }
             }
             kinds::TOOL_REQUESTED => {
-                let id = event.payload["call_id"].as_str().unwrap_or_default();
-                let name = event.payload["tool"].as_str().unwrap_or_default();
+                let id = event
+                    .payload
+                    .get("call_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let name = event
+                    .payload
+                    .get("tool")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
                 if id.is_empty() || name.is_empty() {
                     continue;
                 }
                 asked.push(ToolCall {
                     id: id.to_owned(),
                     name: name.to_owned(),
-                    arguments: event.payload["args"].to_string(),
+                    arguments: event
+                        .payload
+                        .get("args")
+                        .cloned()
+                        .unwrap_or(Value::Null)
+                        .to_string(),
                 });
             }
             kinds::TOOL_COMPLETED | kinds::TOOL_FAILED => {
-                let call_id = event.payload["call_id"].as_str().unwrap_or_default();
+                let call_id = event
+                    .payload
+                    .get("call_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
                 if call_id.is_empty() {
                     continue;
                 }
-                let content = event.payload["output"].as_str().map_or_else(
-                    || {
-                        format!(
-                            "error: {}",
-                            event.payload["error"].as_str().unwrap_or("failed")
-                        )
-                    },
-                    str::to_owned,
-                );
+                let content = event
+                    .payload
+                    .get("output")
+                    .and_then(Value::as_str)
+                    .map_or_else(
+                        || {
+                            format!(
+                                "error: {}",
+                                event
+                                    .payload
+                                    .get("error")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("failed")
+                            )
+                        },
+                        str::to_owned,
+                    );
                 let images: Vec<sa_proto::session::ImageAttachment> =
                     event.payload.get("images").map_or_else(Vec::new, |value| {
                         serde_json::from_value(value.clone()).unwrap_or_default()
@@ -1129,17 +1238,18 @@ pub(crate) fn cap_tool_output(
         use std::io::Write as _;
         if let Ok((path, mut file)) = spill.create(tool) {
             if file.write_all(output.as_bytes()).is_ok() {
-                let _ = writeln!(
+                writeln!(
                     capped,
                     "[{dropped} earlier lines dropped; full output at {}]",
                     path.display()
-                );
+                )
+                .unwrap_or(());
                 spilled = true;
             }
         }
     }
     if !spilled {
-        let _ = writeln!(capped, "[{dropped} earlier lines dropped]");
+        writeln!(capped, "[{dropped} earlier lines dropped]").unwrap_or(());
     }
     capped.push_str(kept);
     (capped, true)

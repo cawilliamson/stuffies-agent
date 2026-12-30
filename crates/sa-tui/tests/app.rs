@@ -1,5 +1,9 @@
 //! the tabbed tui: key handling, tab lifecycle, transcript framing and rate accounting.
-#![allow(clippy::expect_used, clippy::panic)]
+#![expect(
+    clippy::expect_used,
+    clippy::panic,
+    reason = "tests assert by panicking"
+)]
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, ModifierKeyCode};
 use ratatui::backend::TestBackend;
@@ -373,9 +377,9 @@ fn the_status_bar_shows_the_working_directory_rate_and_tokens() {
 
 #[test]
 fn thinking_text_counts_as_generation() {
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
     let mut app = App::new("s", "m");
-    let t0 = Instant::now();
+    let t0 = sa_tui::clock::now();
     let done = t0 + Duration::from_secs(2);
     app.tab_mut()
         .on_event_at("turn.started", &json!({"prompt": "go"}), t0);
@@ -399,9 +403,9 @@ fn thinking_text_counts_as_generation() {
 
 #[test]
 fn silence_before_the_first_token_is_not_counted() {
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
     let mut app = App::new("s", "m");
-    let t0 = Instant::now();
+    let t0 = sa_tui::clock::now();
     // the prompt goes out and nothing comes back for five seconds.
     let first = t0 + Duration::from_secs(5);
     let done = first + Duration::from_secs(2);
@@ -458,9 +462,9 @@ fn replaying_a_session_never_produces_a_rate() {
 
 #[test]
 fn a_stall_between_deltas_is_not_counted_as_generation_time() {
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
     let mut app = App::new("s", "m");
-    let t0 = Instant::now();
+    let t0 = sa_tui::clock::now();
     let later = t0 + Duration::from_secs(10);
     app.tab_mut()
         .on_event_at("turn.started", &json!({"prompt": "go"}), t0);
@@ -487,9 +491,9 @@ fn a_stall_between_deltas_is_not_counted_as_generation_time() {
 
 #[test]
 fn the_providers_own_count_is_preferred_over_the_estimate() {
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
     let mut app = App::new("s", "m");
-    let t0 = Instant::now();
+    let t0 = sa_tui::clock::now();
     let done = t0 + Duration::from_secs(2);
     app.tab_mut()
         .on_event_at("turn.started", &json!({"prompt": "go"}), t0);
@@ -512,9 +516,9 @@ fn the_providers_own_count_is_preferred_over_the_estimate() {
 
 #[test]
 fn the_average_counts_only_generation_time() {
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
     let mut app = App::new("s", "m");
-    let t0 = Instant::now();
+    let t0 = sa_tui::clock::now();
     let done = t0 + Duration::from_secs(2);
     let after = done + Duration::from_secs(28);
     app.tab_mut()
@@ -541,9 +545,9 @@ fn the_average_counts_only_generation_time() {
 
 #[test]
 fn the_average_holds_until_the_next_message_starts() {
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
     let mut app = App::new("s", "m");
-    let t0 = Instant::now();
+    let t0 = sa_tui::clock::now();
     let done = t0 + Duration::from_secs(2);
     app.tab_mut()
         .on_event_at("turn.started", &json!({"prompt": "go"}), t0);
@@ -903,9 +907,9 @@ fn a_standalone_reasoning_frame_is_grey() {
 
 #[test]
 fn a_tool_call_and_its_output_share_one_split_frame() {
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
     let mut app = App::new("s", "m");
-    let t0 = Instant::now();
+    let t0 = sa_tui::clock::now();
     at(
         &mut app,
         t0,
@@ -1002,9 +1006,9 @@ fn a_web_fetch_names_the_url_it_was_pointed_at() {
 
 #[test]
 fn an_edit_heading_names_the_tool_and_not_the_file_again() {
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
     let mut app = App::new("s", "m");
-    let t0 = Instant::now();
+    let t0 = sa_tui::clock::now();
     at(
         &mut app,
         t0,
@@ -1035,9 +1039,9 @@ fn an_edit_heading_names_the_tool_and_not_the_file_again() {
 
 #[test]
 fn the_rate_freezes_while_a_tool_runs() {
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
     let mut app = App::new("s", "m");
-    let t0 = Instant::now();
+    let t0 = sa_tui::clock::now();
     app.tab_mut().status.turn_running = true;
     app.tab_mut()
         .on_event_at("turn.started", &json!({"prompt": "go"}), t0);
@@ -1219,9 +1223,9 @@ fn a_tab_without_a_directory_falls_back_to_its_session() {
 fn a_long_tool_output_shows_its_tail_and_opens_on_ctrl_x() {
     // the command's end is what says how it went, so a collapsed output shows that and
     // offers the rest rather than spending the transcript on forty lines of noise.
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
     let mut app = App::new("s", "m");
-    let t0 = Instant::now();
+    let t0 = sa_tui::clock::now();
     let output: String = (0..40)
         .map(|n| format!("line {n}"))
         .collect::<Vec<_>>()
@@ -1517,7 +1521,7 @@ fn rebuilding_a_large_transcript_stays_within_a_frame() {
         );
     }
 
-    let started = std::time::Instant::now();
+    let started = sa_tui::clock::now();
     let lines = sa_tui::render(&app, 120);
     let once = started.elapsed();
 
@@ -1536,10 +1540,7 @@ fn the_meter_draws_the_used_share_in_green_and_the_rest_in_grey() {
     let mut app = App::new("session-abcdef", "big-model");
     app.served.insert(
         "big-model".to_owned(),
-        ServedModel {
-            context_limit: Some(1_048_576),
-            effort_levels: Vec::new(),
-        },
+        ServedModel::new(Some(1_048_576), Vec::new()),
     );
     app.tab_mut().status.context_tokens = 350_000;
 
@@ -1756,7 +1757,7 @@ fn the_scrollbar_appears_only_while_scrolling() {
     let idle = screen(&mut app, 80, 12);
     assert!(!idle.contains('\u{2503}'), "no bar when idle:\n{idle}");
 
-    app.tab_mut().scroll_touched = Some(std::time::Instant::now());
+    app.tab_mut().scroll_touched = Some(sa_tui::clock::now());
     let scrolled = screen(&mut app, 80, 12);
     assert!(
         scrolled.contains('\u{2503}'),
@@ -1765,7 +1766,7 @@ fn the_scrollbar_appears_only_while_scrolling() {
 
     // the tick clears it once the hold has passed, so it is not permanent furniture.
     app.tab_mut()
-        .tick_at(std::time::Instant::now() + std::time::Duration::from_secs(2));
+        .tick_at(sa_tui::clock::now() + std::time::Duration::from_secs(2));
     let after = screen(&mut app, 80, 12);
     assert!(!after.contains('\u{2503}'), "bar clears:\n{after}");
 }
@@ -1774,7 +1775,7 @@ fn the_scrollbar_appears_only_while_scrolling() {
 fn a_short_transcript_never_shows_a_scrollbar() {
     let mut app = App::new("session-abcdef", "m");
     app.tab_mut().push(Role::System, "only one line".to_owned());
-    app.tab_mut().scroll_touched = Some(std::time::Instant::now());
+    app.tab_mut().scroll_touched = Some(sa_tui::clock::now());
     let screen = screen(&mut app, 80, 20);
     assert!(
         !screen.contains('\u{2503}'),
@@ -1809,7 +1810,7 @@ fn hovering_the_scrollbar_keeps_it_up_however_long_the_pointer_rests() {
 
     // it stays up past the hold the scroll sets, because the pointer is still on it.
     app.tab_mut()
-        .tick_at(std::time::Instant::now() + std::time::Duration::from_secs(5));
+        .tick_at(sa_tui::clock::now() + std::time::Duration::from_secs(5));
     let later = screen(&mut app, 80, 12);
     assert!(
         later.contains('\u{2503}'),
@@ -1819,7 +1820,7 @@ fn hovering_the_scrollbar_keeps_it_up_however_long_the_pointer_rests() {
     // leaving the bar lets it go.
     app.on_mouse(area, mouse(crossterm::event::MouseEventKind::Moved, 10, 6));
     app.tab_mut()
-        .tick_at(std::time::Instant::now() + std::time::Duration::from_secs(5));
+        .tick_at(sa_tui::clock::now() + std::time::Duration::from_secs(5));
     let gone = screen(&mut app, 80, 12);
     assert!(
         !gone.contains('\u{2503}'),
@@ -1834,14 +1835,8 @@ fn the_picker_routes_keys_and_returns_the_chosen_session() {
         PickerKind::Resume,
         "resume",
         vec![
-            PickerItem {
-                id: "aaa".to_owned(),
-                label: "first".to_owned(),
-            },
-            PickerItem {
-                id: "bbb".to_owned(),
-                label: "second".to_owned(),
-            },
+            PickerItem::new("aaa".to_owned(), "first".to_owned()),
+            PickerItem::new("bbb".to_owned(), "second".to_owned()),
         ],
     );
     let shown = screen(&mut app, 100, 20);
@@ -1862,10 +1857,7 @@ fn escape_closes_the_picker_without_choosing() {
     app.open_picker(
         PickerKind::Resume,
         "resume",
-        vec![PickerItem {
-            id: "aaa".to_owned(),
-            label: "first".to_owned(),
-        }],
+        vec![PickerItem::new("aaa".to_owned(), "first".to_owned())],
     );
     assert_eq!(app.on_key(key(KeyCode::Esc)), Action::None);
     assert!(app.picker.is_none());
@@ -1877,10 +1869,7 @@ fn keys_go_to_the_picker_not_the_composer() {
     app.open_picker(
         PickerKind::Resume,
         "resume",
-        vec![PickerItem {
-            id: "aaa".to_owned(),
-            label: "first".to_owned(),
-        }],
+        vec![PickerItem::new("aaa".to_owned(), "first".to_owned())],
     );
     app.on_key(key(KeyCode::Char('x')));
     assert_eq!(app.tab().input_text(), "", "the composer must not see keys");
@@ -2547,10 +2536,7 @@ fn a_small_share_of_a_million_token_window_still_lights_the_bar() {
     let mut app = App::new("session-abcdef", "big-model");
     app.served.insert(
         "big-model".to_owned(),
-        ServedModel {
-            context_limit: Some(1_048_576),
-            effort_levels: Vec::new(),
-        },
+        ServedModel::new(Some(1_048_576), Vec::new()),
     );
     app.tab_mut().status.context_tokens = 30_000;
 
@@ -2591,9 +2577,9 @@ fn a_transcript_of_wide_glyphs_scrolls_to_its_last_line() {
 
 #[test]
 fn the_plan_is_pinned_under_the_transcript() {
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
     let mut app = App::new("session-abcdef", "m");
-    let t0 = Instant::now();
+    let t0 = sa_tui::clock::now();
     at(
         &mut app,
         t0,
@@ -2708,10 +2694,7 @@ fn the_meter_uses_the_window_the_model_advertises() {
     let mut app = App::new("session-abcdef", "big-model");
     app.served.insert(
         "big-model".to_owned(),
-        ServedModel {
-            context_limit: Some(1_000_000),
-            effort_levels: Vec::new(),
-        },
+        ServedModel::new(Some(1_000_000), Vec::new()),
     );
     app.tab_mut().status.context_tokens = 90_000;
 
@@ -2743,10 +2726,7 @@ fn the_effort_levels_shown_are_the_endpoints_own() {
     let mut app = App::new("session-abcdef", "deepseek");
     app.served.insert(
         "deepseek".to_owned(),
-        ServedModel {
-            context_limit: None,
-            effort_levels: vec!["none".to_owned(), "high".to_owned()],
-        },
+        ServedModel::new(None, vec!["none".to_owned(), "high".to_owned()]),
     );
 
     assert_eq!(
@@ -2962,23 +2942,20 @@ fn the_effort_picker_returns_the_level_that_was_chosen() {
     app.tab_mut().status.effort = "none".to_owned();
     app.served.insert(
         "deepseek".to_owned(),
-        ServedModel {
-            context_limit: None,
-            effort_levels: vec!["none".to_owned(), "high".to_owned()],
-        },
+        ServedModel::new(None, vec!["none".to_owned(), "high".to_owned()]),
     );
 
     let levels = app.effort_levels(app.tab());
     let current = app.tab().status.effort.clone();
     let items: Vec<PickerItem> = levels
         .into_iter()
-        .map(|level| PickerItem {
-            label: if level == current {
+        .map(|level| {
+            let label = if level == current {
                 format!("{level} (current)")
             } else {
                 level.clone()
-            },
-            id: level,
+            };
+            PickerItem::new(level, label)
         })
         .collect();
     app.open_picker(PickerKind::Effort, "effort", items);
@@ -3051,10 +3028,7 @@ fn a_tiny_share_is_shown_to_a_tenth_so_the_meter_can_move() {
     let mut app = App::new("session-abcdef", "big-model");
     app.served.insert(
         "big-model".to_owned(),
-        ServedModel {
-            context_limit: Some(1_048_576),
-            effort_levels: Vec::new(),
-        },
+        ServedModel::new(Some(1_048_576), Vec::new()),
     );
     app.tab_mut().status.context_tokens = 918;
 
@@ -3093,9 +3067,9 @@ fn repeated_effort_levels_are_offered_once() {
     let mut app = App::new("session-abcdef", "m");
     app.served.insert(
         "m".to_owned(),
-        ServedModel {
-            context_limit: None,
-            effort_levels: vec![
+        ServedModel::new(
+            None,
+            vec![
                 "none".to_owned(),
                 "low".to_owned(),
                 "low".to_owned(),
@@ -3103,7 +3077,7 @@ fn repeated_effort_levels_are_offered_once() {
                 "high".to_owned(),
                 "max".to_owned(),
             ],
-        },
+        ),
     );
 
     assert_eq!(
@@ -3126,9 +3100,9 @@ fn escape_reverts_the_view_at_once() {
 
 #[test]
 fn a_running_shell_command_says_it_is_still_running() {
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
     let mut app = App::new("session-abcdef", "m");
-    let t0 = Instant::now();
+    let t0 = sa_tui::clock::now();
     app.tab_mut().status.turn_running = true;
     at(
         &mut app,
@@ -3158,7 +3132,7 @@ fn a_running_shell_command_says_it_is_still_running() {
 
 #[test]
 fn a_running_command_counts_how_long_it_has_run() {
-    let started = std::time::Instant::now();
+    let started = sa_tui::clock::now();
     let mut app = App::new("session-abcdef", "m");
     app.tab_mut().status.turn_running = true;
     app.tab_mut().on_event_at(
@@ -3202,9 +3176,9 @@ fn a_running_command_counts_how_long_it_has_run() {
 
 #[test]
 fn every_box_keeps_how_long_it_took() {
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
     let mut app = App::new("session-abcdef", "m");
-    let t0 = Instant::now();
+    let t0 = sa_tui::clock::now();
     at(
         &mut app,
         t0,
@@ -3357,9 +3331,9 @@ fn key_releases_are_ignored() {
 
 #[test]
 fn a_stall_drops_the_rate_to_zero_instead_of_holding_it() {
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
     let mut app = App::new("s", "m");
-    let t0 = Instant::now();
+    let t0 = sa_tui::clock::now();
     app.tab_mut().status.turn_running = true;
     app.tab_mut()
         .on_event_at("turn.started", &json!({"prompt": "go"}), t0);
@@ -3384,9 +3358,9 @@ fn a_stall_drops_the_rate_to_zero_instead_of_holding_it() {
 
 #[test]
 fn the_rate_estimate_counts_full_width_text_as_one_token_a_character() {
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
     let mut app = App::new("s", "m");
-    let t0 = Instant::now();
+    let t0 = sa_tui::clock::now();
     app.tab_mut().status.turn_running = true;
     app.tab_mut()
         .on_event_at("turn.started", &json!({"prompt": "go"}), t0);
@@ -3424,10 +3398,10 @@ fn typing_an_effort_lists_and_completes_the_levels_the_endpoint_offers() {
     let mut app = App::new("s", "m");
     app.served.insert(
         "m".to_owned(),
-        ServedModel {
-            context_limit: Some(1000),
-            effort_levels: vec!["none".to_owned(), "low".to_owned(), "high".to_owned()],
-        },
+        ServedModel::new(
+            Some(1000),
+            vec!["none".to_owned(), "low".to_owned(), "high".to_owned()],
+        ),
     );
 
     typed(&mut app, "/effort h");
@@ -3455,13 +3429,8 @@ fn typing_an_effort_lists_and_completes_the_levels_the_endpoint_offers() {
 fn typing_a_model_lists_and_completes_the_models_the_endpoint_serves() {
     let mut app = App::new("s", "m");
     for id in ["deepseek-v4-1-flash", "deepseek-v4-1-pro", "gpt-5"] {
-        app.served.insert(
-            id.to_owned(),
-            ServedModel {
-                context_limit: Some(1000),
-                effort_levels: Vec::new(),
-            },
-        );
+        app.served
+            .insert(id.to_owned(), ServedModel::new(Some(1000), Vec::new()));
     }
 
     typed(&mut app, "/model deepseek-v4-1");
@@ -3618,27 +3587,27 @@ fn typing_a_project_argument_lists_every_project_that_matches() {
     app.set_projects(
         Daemon::Local,
         vec![
-            ProjectItem {
-                group: "work".to_owned(),
-                name: "alpha".to_owned(),
-                path: "/projects/work/alpha".to_owned(),
-                files: 0,
-                folders: 0,
-            },
-            ProjectItem {
-                group: "work".to_owned(),
-                name: "api".to_owned(),
-                path: "/projects/work/api".to_owned(),
-                files: 0,
-                folders: 0,
-            },
-            ProjectItem {
-                group: "home".to_owned(),
-                name: "beta".to_owned(),
-                path: "/projects/home/beta".to_owned(),
-                files: 0,
-                folders: 0,
-            },
+            ProjectItem::new(
+                "work".to_owned(),
+                "alpha".to_owned(),
+                "/projects/work/alpha".to_owned(),
+                0,
+                0,
+            ),
+            ProjectItem::new(
+                "work".to_owned(),
+                "api".to_owned(),
+                "/projects/work/api".to_owned(),
+                0,
+                0,
+            ),
+            ProjectItem::new(
+                "home".to_owned(),
+                "beta".to_owned(),
+                "/projects/home/beta".to_owned(),
+                0,
+                0,
+            ),
         ],
         vec!["home".to_owned(), "work".to_owned()],
     );
@@ -3663,13 +3632,13 @@ fn the_group_picker_lists_groups_and_create_group_then_projects() {
     let mut app = App::new("session-abcdef", "m");
     app.set_projects(
         Daemon::Local,
-        vec![ProjectItem {
-            group: "work".to_owned(),
-            name: "alpha".to_owned(),
-            path: "/projects/work/alpha".to_owned(),
-            files: 0,
-            folders: 0,
-        }],
+        vec![ProjectItem::new(
+            "work".to_owned(),
+            "alpha".to_owned(),
+            "/projects/work/alpha".to_owned(),
+            0,
+            0,
+        )],
         vec!["empty".to_owned(), "work".to_owned()],
     );
     app.open_group_picker();
@@ -3732,13 +3701,13 @@ fn deleting_a_group_asks_for_its_name() {
     let mut app = App::new("session-abcdef", "m");
     app.set_projects(
         Daemon::Local,
-        vec![ProjectItem {
-            group: "work".to_owned(),
-            name: "alpha".to_owned(),
-            path: "/projects/work/alpha".to_owned(),
-            files: 0,
-            folders: 0,
-        }],
+        vec![ProjectItem::new(
+            "work".to_owned(),
+            "alpha".to_owned(),
+            "/projects/work/alpha".to_owned(),
+            0,
+            0,
+        )],
         vec!["empty".to_owned(), "work".to_owned()],
     );
     app.open_group_picker();
@@ -3763,13 +3732,13 @@ fn escape_in_the_project_picker_returns_to_the_group_list() {
     let mut app = App::new("session-abcdef", "m");
     app.set_projects(
         Daemon::Local,
-        vec![ProjectItem {
-            group: "work".to_owned(),
-            name: "alpha".to_owned(),
-            path: "/projects/work/alpha".to_owned(),
-            files: 0,
-            folders: 0,
-        }],
+        vec![ProjectItem::new(
+            "work".to_owned(),
+            "alpha".to_owned(),
+            "/projects/work/alpha".to_owned(),
+            0,
+            0,
+        )],
         vec!["work".to_owned(), "home".to_owned()],
     );
     app.open_group_picker();
@@ -3808,24 +3777,24 @@ fn the_group_picker_lists_each_hosts_groups_separately() {
     app.daemons = vec![Daemon::Local, Daemon::Remote];
     app.set_projects(
         Daemon::Local,
-        vec![ProjectItem {
-            group: "work".to_owned(),
-            name: "blah".to_owned(),
-            path: "/projects/work/blah".to_owned(),
-            files: 0,
-            folders: 0,
-        }],
+        vec![ProjectItem::new(
+            "work".to_owned(),
+            "blah".to_owned(),
+            "/projects/work/blah".to_owned(),
+            0,
+            0,
+        )],
         vec!["work".to_owned()],
     );
     app.set_projects(
         Daemon::Remote,
-        vec![ProjectItem {
-            group: "work".to_owned(),
-            name: "cheese".to_owned(),
-            path: "/projects/work/cheese".to_owned(),
-            files: 0,
-            folders: 0,
-        }],
+        vec![ProjectItem::new(
+            "work".to_owned(),
+            "cheese".to_owned(),
+            "/projects/work/cheese".to_owned(),
+            0,
+            0,
+        )],
         vec!["work".to_owned(), "tamberine".to_owned()],
     );
     app.open_group_picker();
@@ -3850,14 +3819,14 @@ fn the_group_picker_lists_each_hosts_groups_separately() {
 #[test]
 fn the_clone_progress_screen_is_drawn_while_a_clone_runs() {
     let mut app = App::new("session-abcdef", "m");
-    app.clone = Some(CloneProgress {
-        job_id: "j1".to_owned(),
-        group: "work".to_owned(),
-        name: "repo".to_owned(),
-        url: "https://example/repo.git".to_owned(),
-        stage: "fetching".to_owned(),
-        started: std::time::Instant::now(),
-    });
+    app.clone = Some(CloneProgress::new(
+        "j1".to_owned(),
+        "work".to_owned(),
+        "repo".to_owned(),
+        "https://example/repo.git".to_owned(),
+        "fetching".to_owned(),
+        sa_tui::clock::now(),
+    ));
     let shown = screen(&mut app, 100, 24);
     assert!(shown.contains("cloning project"), "{shown}");
     assert!(shown.contains("work/repo"), "{shown}");
@@ -3905,13 +3874,13 @@ fn a_project_row_shows_its_file_and_folder_counts() {
     let mut app = App::new("session-abcdef", "m");
     app.set_projects(
         Daemon::Local,
-        vec![ProjectItem {
-            group: "work".to_owned(),
-            name: "alpha".to_owned(),
-            path: "/projects/work/alpha".to_owned(),
-            files: 12,
-            folders: 3,
-        }],
+        vec![ProjectItem::new(
+            "work".to_owned(),
+            "alpha".to_owned(),
+            "/projects/work/alpha".to_owned(),
+            12,
+            3,
+        )],
         vec!["work".to_owned()],
     );
     app.open_project_picker(Daemon::Local, "work");
@@ -3924,13 +3893,13 @@ fn deleting_a_project_asks_for_its_name() {
     let mut app = App::new("session-abcdef", "m");
     app.set_projects(
         Daemon::Local,
-        vec![ProjectItem {
-            group: "work".to_owned(),
-            name: "alpha".to_owned(),
-            path: "/projects/work/alpha".to_owned(),
-            files: 0,
-            folders: 0,
-        }],
+        vec![ProjectItem::new(
+            "work".to_owned(),
+            "alpha".to_owned(),
+            "/projects/work/alpha".to_owned(),
+            0,
+            0,
+        )],
         vec!["work".to_owned()],
     );
     app.open_project_picker(Daemon::Local, "work");
@@ -4143,7 +4112,10 @@ fn a_message_carries_its_role_colour_in_the_text_and_the_frame() {
         for y in 0..24 {
             let row: String = (0..120).map(|x| buffer[(x, y)].symbol()).collect();
             if let Some(at) = row.find(needle) {
-                #[allow(clippy::cast_possible_truncation)]
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "test coordinates are inside the frame buffer"
+                )]
                 let cell = &buffer[(at as u16, y)];
                 return (cell.fg, cell.bg);
             }
@@ -4327,7 +4299,10 @@ fn reasoning_is_italic_so_it_reads_as_aside_from_the_reply() {
         for y in 0..24 {
             let row: String = (0..100).map(|x| buffer[(x, y)].symbol()).collect();
             if let Some(at) = row.find(needle) {
-                #[allow(clippy::cast_possible_truncation)]
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "test coordinates are inside the frame buffer"
+                )]
                 let x = at as u16;
                 return buffer[(x, y)]
                     .modifier
@@ -4506,14 +4481,8 @@ fn a_click_on_a_picker_row_chooses_it() {
         PickerKind::Resume,
         "resume",
         vec![
-            PickerItem {
-                id: "one".to_owned(),
-                label: "first".to_owned(),
-            },
-            PickerItem {
-                id: "two".to_owned(),
-                label: "second".to_owned(),
-            },
+            PickerItem::new("one".to_owned(), "first".to_owned()),
+            PickerItem::new("two".to_owned(), "second".to_owned()),
         ],
     );
 
@@ -5142,9 +5111,9 @@ fn a_diff_in_a_tool_output_is_coloured_by_what_it_does() {
 /// of `#` and `[text](url)`; laid out, it is the page. the model still gets the markdown.
 #[test]
 fn a_fetched_page_is_laid_out_as_prose() {
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
     let mut app = App::new("s", "m");
-    let t0 = Instant::now();
+    let t0 = sa_tui::clock::now();
     at(
         &mut app,
         t0,

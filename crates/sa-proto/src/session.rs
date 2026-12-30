@@ -8,6 +8,7 @@ use serde_json::Value;
 /// session lifecycle state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
+#[non_exhaustive]
 pub enum SessionState {
     /// accepts turns.
     Active,
@@ -60,6 +61,7 @@ impl SessionState {
 
 /// an append-only log record.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Event {
     /// the session the event belongs to.
     pub session_id: String,
@@ -73,8 +75,29 @@ pub struct Event {
     pub payload: Value,
 }
 
+impl Event {
+    /// a log record at `seq` for `session_id`.
+    #[must_use]
+    pub fn new(
+        session_id: impl Into<String>,
+        seq: u64,
+        kind: impl Into<String>,
+        at: i64,
+        payload: Value,
+    ) -> Self {
+        Self {
+            session_id: session_id.into(),
+            seq,
+            kind: kind.into(),
+            at,
+            payload,
+        }
+    }
+}
+
 /// a session as listed to a client.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct SessionSummary {
     /// the session id.
     pub id: String,
@@ -98,8 +121,41 @@ pub struct SessionSummary {
     pub updated_at: i64,
 }
 
+impl SessionSummary {
+    /// a session summary assembled from its listed fields.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the constructor mirrors the wire fields; a builder would only add ceremony"
+    )]
+    #[must_use]
+    pub fn new(
+        id: impl Into<String>,
+        title: impl Into<String>,
+        state: SessionState,
+        cwd: impl Into<String>,
+        owner_epoch: u64,
+        model: Option<String>,
+        effort: Option<String>,
+        created_at: i64,
+        updated_at: i64,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            title: title.into(),
+            state,
+            cwd: cwd.into(),
+            owner_epoch,
+            model,
+            effort,
+            created_at,
+            updated_at,
+        }
+    }
+}
+
 /// token figures for a model call or a session.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Usage {
     /// input tokens the endpoint billed, including cached ones.
     pub prompt_tokens: u64,
@@ -114,8 +170,27 @@ pub struct Usage {
     pub cost_micros: Option<u64>,
 }
 
+impl Usage {
+    /// token figures for one model call or session.
+    #[must_use]
+    pub const fn new(
+        prompt_tokens: u64,
+        completion_tokens: u64,
+        cached_tokens: u64,
+        cost_micros: Option<u64>,
+    ) -> Self {
+        Self {
+            prompt_tokens,
+            completion_tokens,
+            cached_tokens,
+            cost_micros,
+        }
+    }
+}
+
 /// params of `session.create`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct CreateSessionParams {
     /// the directory the session works in.
     pub cwd: String,
@@ -126,6 +201,7 @@ pub struct CreateSessionParams {
 
 /// result of `session.create`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct CreateSessionResult {
     /// the new session's id.
     pub session_id: String,
@@ -133,8 +209,20 @@ pub struct CreateSessionResult {
     pub seq: u64,
 }
 
+impl CreateSessionResult {
+    /// the answer to a successful `session.create`.
+    #[must_use]
+    pub fn new(session_id: impl Into<String>, seq: u64) -> Self {
+        Self {
+            session_id: session_id.into(),
+            seq,
+        }
+    }
+}
+
 /// params of `session.list`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ListSessionsParams {
     /// also list deleted sessions.
     #[serde(default)]
@@ -143,6 +231,7 @@ pub struct ListSessionsParams {
 
 /// params of `session.attach`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct AttachParams {
     /// the session to attach to.
     pub session_id: String,
@@ -156,6 +245,7 @@ pub struct AttachParams {
 
 /// result of `session.attach`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct AttachResult {
     /// the session's summary.
     pub session: SessionSummary,
@@ -167,8 +257,31 @@ pub struct AttachResult {
     pub next_seq: u64,
 }
 
+impl AttachResult {
+    /// the answer to `session.attach`.
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "the wire field is a bool; an enum would only rename it"
+    )]
+    #[must_use]
+    pub const fn new(
+        session: SessionSummary,
+        events: Vec<Event>,
+        more: bool,
+        next_seq: u64,
+    ) -> Self {
+        Self {
+            session,
+            events,
+            more,
+            next_seq,
+        }
+    }
+}
+
 /// params of `session.replay`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ReplayParams {
     /// the session to replay.
     pub session_id: String,
@@ -184,6 +297,7 @@ pub struct ReplayParams {
 
 /// result of `session.replay`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ReplayResult {
     /// the events in the range.
     pub events: Vec<Event>,
@@ -193,9 +307,26 @@ pub struct ReplayResult {
     pub next_seq: u64,
 }
 
+impl ReplayResult {
+    /// the answer to `session.replay`.
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "the wire field is a bool; an enum would only rename it"
+    )]
+    #[must_use]
+    pub const fn new(events: Vec<Event>, more: bool, next_seq: u64) -> Self {
+        Self {
+            events,
+            more,
+            next_seq,
+        }
+    }
+}
+
 /// an image attached to a turn. `data` is base64, as every openai-compatible endpoint
 /// expects it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ImageAttachment {
     /// e.g. `image/png`.
     pub media_type: String,
@@ -207,6 +338,20 @@ pub struct ImageAttachment {
 }
 
 impl ImageAttachment {
+    /// an image attachment carrying base64 `data` with media type `media_type`.
+    #[must_use]
+    pub fn new(
+        media_type: impl Into<String>,
+        data: impl Into<String>,
+        name: Option<String>,
+    ) -> Self {
+        Self {
+            media_type: media_type.into(),
+            data: data.into(),
+            name,
+        }
+    }
+
     /// the data url the model api takes.
     #[must_use]
     pub fn data_url(&self) -> String {
@@ -216,6 +361,7 @@ impl ImageAttachment {
 
 /// params of `turn.start`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct TurnStartParams {
     /// the session to run in.
     pub session_id: String,
@@ -235,6 +381,7 @@ pub struct TurnStartParams {
 
 /// a message handed to a turn that is already running.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct SteerParams {
     /// the session that is running a turn.
     pub session_id: String,
@@ -244,6 +391,7 @@ pub struct SteerParams {
 
 /// what the operator has queued for a session that is running a turn.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct QueueState {
     /// delivered between model round-trips.
     pub steering: Vec<String>,
@@ -251,8 +399,20 @@ pub struct QueueState {
     pub follow_up: Vec<String>,
 }
 
+impl QueueState {
+    /// the queued messages for a session.
+    #[must_use]
+    pub const fn new(steering: Vec<String>, follow_up: Vec<String>) -> Self {
+        Self {
+            steering,
+            follow_up,
+        }
+    }
+}
+
 /// result of `turn.start`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct TurnStartResult {
     /// the id of the new turn.
     pub turn_id: String,
@@ -260,8 +420,20 @@ pub struct TurnStartResult {
     pub seq: u64,
 }
 
+impl TurnStartResult {
+    /// the answer to a successful `turn.start`.
+    #[must_use]
+    pub fn new(turn_id: impl Into<String>, seq: u64) -> Self {
+        Self {
+            turn_id: turn_id.into(),
+            seq,
+        }
+    }
+}
+
 /// what the daemon is doing in a session right now.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct TurnStatus {
     /// the running turn's id, absent when idle.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -270,6 +442,18 @@ pub struct TurnStatus {
     pub state: String,
     /// unix time when it entered that state.
     pub since: i64,
+}
+
+impl TurnStatus {
+    /// what the daemon is doing in a session right now.
+    #[must_use]
+    pub fn new(turn_id: Option<String>, state: impl Into<String>, since: i64) -> Self {
+        Self {
+            turn_id,
+            state: state.into(),
+            since,
+        }
+    }
 }
 
 /// event kind names, so the daemon and clients cannot drift on spelling.
@@ -334,7 +518,6 @@ pub mod kinds {
 }
 
 #[cfg(test)]
-#[allow(clippy::expect_used)]
 mod tests {
     use super::*;
 

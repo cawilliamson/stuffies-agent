@@ -1,6 +1,15 @@
 //! the harness the daemon's behaviour tests share: one daemon over a temporary directory,
 //! the wire helpers a behaviour test speaks through, and nothing that belongs to one test.
-#![allow(dead_code, clippy::expect_used, clippy::panic)]
+#![expect(
+    clippy::indexing_slicing,
+    dead_code,
+    reason = "shared test helper is used by only some integration tests"
+)]
+#![expect(
+    clippy::expect_used,
+    clippy::panic,
+    reason = "tests assert by panicking"
+)]
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -64,9 +73,9 @@ impl Daemon {
             dir, stop, handle, ..
         } = self;
         if let Some(stop) = stop {
-            let _ = stop.send(());
+            stop.send(()).unwrap_or(());
         }
-        let _ = handle.await;
+        drop(handle.await);
         let cfg = Config::at(dir.path());
         Self::spawn(dir, cfg, provider).ready().await
     }
@@ -75,9 +84,9 @@ impl Daemon {
     pub async fn stop(self) {
         let Self { stop, handle, .. } = self;
         if let Some(stop) = stop {
-            let _ = stop.send(());
+            stop.send(()).unwrap_or(());
         }
-        let _ = handle.await;
+        drop(handle.await);
     }
 
     /// the directory the daemon works over.
@@ -109,7 +118,7 @@ impl Daemon {
         let (stop, wait) = tokio::sync::oneshot::channel();
         let handle = tokio::spawn(async move {
             run(cfg, provider, async move {
-                let _ = wait.await;
+                drop(wait.await);
             })
             .await
             .expect("daemon run");

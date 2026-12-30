@@ -145,10 +145,11 @@ pub(crate) fn the_gate_orders_its_steps(world: &mut Spec) {
     ];
     let mut at = 0usize;
     for step in order {
-        let found = gate[at..]
-            .find(step)
+        let found = gate
+            .get(at..)
+            .and_then(|rest| rest.find(step))
             .unwrap_or_else(|| panic!("{step} is missing or out of order in the gate"));
-        at += found + step.len();
+        at = at.saturating_add(found).saturating_add(step.len());
     }
 }
 
@@ -319,7 +320,10 @@ pub(crate) fn a_recovery_test_fails(world: &mut Spec) {
             if trimmed != "#[test]" && !trimmed.starts_with("#[tokio::test") {
                 continue;
             }
-            for next in &lines[index..lines.len().min(index + 4)] {
+            for next in lines
+                .get(index..lines.len().min(index.saturating_add(4)))
+                .unwrap_or_default()
+            {
                 let Some(rest) = next.split("fn ").nth(1) else {
                     continue;
                 };

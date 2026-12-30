@@ -19,6 +19,10 @@ use crate::llm::ToolSpec;
 ///
 /// scaled to the word: a two-letter slip in `offset` is a typo, in `line` it is a different
 /// word.
+#[expect(
+    clippy::integer_division,
+    reason = "a third of the word length; the divisor is the constant 3"
+)]
 fn tolerance(word: &str) -> usize {
     (word.chars().count() / 3).clamp(1, 3)
 }
@@ -49,6 +53,7 @@ const SYNONYMS: &[(&str, &str)] = &[
 
 /// the arguments a call was accepted with, plus the corrections that were applied so the
 /// model can see what it should have written.
+#[non_exhaustive]
 pub struct Checked {
     /// the arguments as they were accepted, with any corrections applied.
     pub args: Value,
@@ -97,11 +102,11 @@ pub fn usage(spec: &ToolSpec) -> String {
 pub fn unknown_tool(name: &str, specs: &[ToolSpec]) -> String {
     let mut message = format!("unknown tool: {name}");
     if let Some(near) = nearest(name, specs.iter().map(|spec| spec.name.as_str())) {
-        let _ = write!(message, "\ndid you mean `{near}`?");
+        write!(message, "\ndid you mean `{near}`?").unwrap_or(());
     }
     let mut names: Vec<&str> = specs.iter().map(|spec| spec.name.as_str()).collect();
     names.sort_unstable();
-    let _ = write!(message, "\nthe tools are: {}", names.join(", "));
+    write!(message, "\nthe tools are: {}", names.join(", ")).unwrap_or(());
     message
 }
 
@@ -198,14 +203,15 @@ fn rename_unknown(
         let Some(target) = guess(spec, key) else {
             let mut message = format!("unknown argument `{key}` for `{}`", spec.name);
             if let Some(near) = nearest(key, known.iter().copied()) {
-                let _ = write!(message, "\ndid you mean `{near}`?");
+                write!(message, "\ndid you mean `{near}`?").unwrap_or(());
             }
-            let _ = write!(
+            write!(
                 message,
                 "\n\nthe arguments are: {}\n\nexpected: {}",
                 known.join(", "),
                 usage(spec)
-            );
+            )
+            .unwrap_or(());
             return Err(message);
         };
         // a guess that collides with an argument already given is not a guess.
@@ -243,12 +249,12 @@ fn require_present(spec: &ToolSpec, args: &Map<String, Value>) -> Result<(), Str
     }
     let mut message = format!("missing argument: {}", missing.join(", "));
     // a required argument is the one a model most often spells differently.
-    if missing.len() == 1 {
-        if let Some(near) = nearest(missing[0], args.keys().map(String::as_str)) {
-            let _ = write!(message, "\ndid you mean `{near}`?");
+    if let [first] = missing.as_slice() {
+        if let Some(near) = nearest(first, args.keys().map(String::as_str)) {
+            write!(message, "\ndid you mean `{near}`?").unwrap_or(());
         }
     }
-    let _ = write!(message, "\n\nexpected: {}", usage(spec));
+    write!(message, "\n\nexpected: {}", usage(spec)).unwrap_or(());
     Err(message)
 }
 
@@ -291,23 +297,41 @@ pub fn nearest<'a>(candidate: &str, options: impl IntoIterator<Item = &'a str>) 
 fn distance(a: &str, b: &str) -> usize {
     let a: Vec<char> = a.chars().collect();
     let b: Vec<char> = b.chars().collect();
-    let mut table = vec![vec![0_usize; b.len() + 1]; a.len() + 1];
-    for (index, row) in table.iter_mut().enumerate() {
-        row[0] = index;
-    }
-    for (index, cell) in table[0].iter_mut().enumerate() {
-        *cell = index;
-    }
-    for i in 1..=a.len() {
-        for j in 1..=b.len() {
-            let cost = usize::from(a[i - 1] != b[j - 1]);
-            table[i][j] = (table[i - 1][j] + 1)
-                .min(table[i][j - 1] + 1)
-                .min(table[i - 1][j - 1] + cost);
-            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
-                table[i][j] = table[i][j].min(table[i - 2][j - 2] + 1);
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut prev2 = prev.clone();
+    for (i, ca) in a.iter().enumerate() {
+        let mut cur: Vec<usize> = Vec::with_capacity(b.len().saturating_add(1));
+        cur.push(i.saturating_add(1));
+        for (j, cb) in b.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            let deletion = prev
+                .get(j.saturating_add(1))
+                .copied()
+                .unwrap_or(usize::MAX)
+                .saturating_add(1);
+            let insertion = cur.last().copied().unwrap_or(usize::MAX).saturating_add(1);
+            let substitution = prev
+                .get(j)
+                .copied()
+                .unwrap_or(usize::MAX)
+                .saturating_add(cost);
+            let mut best = deletion.min(insertion).min(substitution);
+            if i > 0
+                && j > 0
+                && a.get(i.saturating_sub(1)) == Some(cb)
+                && b.get(j.saturating_sub(1)) == Some(ca)
+            {
+                let swap = prev2
+                    .get(j.saturating_sub(1))
+                    .copied()
+                    .unwrap_or(usize::MAX)
+                    .saturating_add(1);
+                best = best.min(swap);
             }
+            cur.push(best);
         }
+        prev2 = prev;
+        prev = cur;
     }
-    table[a.len()][b.len()]
+    prev.last().copied().unwrap_or_default()
 }

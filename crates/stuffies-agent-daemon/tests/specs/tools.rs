@@ -45,11 +45,7 @@ pub(crate) fn they_are_the_built_in_set(world: &mut Spec) {
 pub(crate) async fn the_model_calls_an_unknown_tool(world: &mut Spec) {
     world.ensure_dir();
     let registry = world.registry();
-    let call = ToolCall {
-        id: "c1".to_owned(),
-        name: "nonsense".to_owned(),
-        arguments: "{}".to_owned(),
-    };
+    let call = ToolCall::new("c1".to_owned(), "nonsense".to_owned(), "{}".to_owned());
     world.outcome = Some(registry.execute(call).await.map(|outcome| outcome.output));
 }
 
@@ -145,11 +141,11 @@ pub(crate) async fn a_command_backgrounds_a_child(world: &mut Spec) {
     let pid_file = world.ensure_dir().join("child.pid");
     let command = format!("sleep 30 & echo $! > {}; wait", pid_file.display());
     let registry = std::sync::Arc::new(world.registry());
-    let call = ToolCall {
-        id: "c1".to_owned(),
-        name: "shell".to_owned(),
-        arguments: json!({ "command": command }).to_string(),
-    };
+    let call = ToolCall::new(
+        "c1".to_owned(),
+        "shell".to_owned(),
+        json!({ "command": command }).to_string(),
+    );
     let running = tokio::spawn({
         let registry = std::sync::Arc::clone(&registry);
         async move { registry.execute(call).await }
@@ -216,7 +212,7 @@ pub(crate) fn it_is_terminated(world: &mut Spec) {
 
 pub(crate) async fn a_long_file_is_read(world: &mut Spec) {
     let body = (1..=2500).fold(String::new(), |mut out, n| {
-        let _ = writeln!(out, "line {n}");
+        writeln!(out, "line {n}").unwrap_or(());
         out
     });
     world.write_file("long.txt", &body);
@@ -360,10 +356,12 @@ pub(crate) fn the_result_carries_diff_and_hashes(world: &mut Spec) {
 
 pub(crate) async fn grep_respects_ignore(world: &mut Spec) {
     let root = world.ensure_dir();
-    let _ = std::process::Command::new("git")
-        .args(["init", "-q"])
-        .current_dir(&root)
-        .output();
+    drop(
+        std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&root)
+            .output(),
+    );
     world.write_file(".gitignore", "target/\n");
     world.write_file("target/generated.rs", "NEEDLE\n");
     world.write_file("src/lib.rs", "let x = 1;\n");
@@ -498,7 +496,9 @@ pub(crate) fn it_fails_as_an_argument(world: &mut Spec) {
 pub(crate) async fn a_page_exceeds_the_cap(world: &mut Spec) {
     // a local page of five mebibytes, so the cut is the thing under test rather than a site.
     let url = crate::world::serve(vec![b'x'; 5 * 1024 * 1024]).await;
-    world.call_web_fetch(&url, true).await;
+    world
+        .call_web_fetch(&url, sa_core::web::LocalNetwork::Allowed)
+        .await;
 }
 
 pub(crate) fn the_body_is_truncated(world: &mut Spec) {

@@ -18,6 +18,7 @@ pub const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_sec
 
 /// why a connection ended before serving.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum ConnError {
     /// the socket failed to read or write.
     #[error("io: {0}")]
@@ -116,7 +117,7 @@ async fn serve_inner<S: Transport>(
             Ok(line) => line,
             Err(err) => {
                 let error = RpcError::new(code::LINE_TOO_LONG, format!("line too long: {err}"));
-                let _ = framed.send(encode(&Response::err(None, error))?).await;
+                drop(framed.send(encode(&Response::err(None, error))?).await);
                 return Err(ConnError::Framing(err.to_string()));
             }
         };
@@ -129,7 +130,7 @@ async fn serve_inner<S: Transport>(
             Ok(value) => value,
             Err(err) => {
                 let error = RpcError::new(code::PARSE_ERROR, format!("parse error: {err}"));
-                let _ = framed.send(encode(&Response::err(None, error))?).await;
+                drop(framed.send(encode(&Response::err(None, error))?).await);
                 return Err(ConnError::Framing(err.to_string()));
             }
         };
@@ -137,7 +138,7 @@ async fn serve_inner<S: Transport>(
             Ok(request) => request,
             Err(err) => {
                 let error = RpcError::new(code::INVALID_REQUEST, format!("invalid request: {err}"));
-                let _ = framed.send(encode(&Response::err(None, error))?).await;
+                drop(framed.send(encode(&Response::err(None, error))?).await);
                 return Err(ConnError::Framing(err.to_string()));
             }
         };

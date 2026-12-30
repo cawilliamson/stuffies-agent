@@ -759,7 +759,7 @@ fn help() {
 
 // the tui it hands off to holds an `Rc` editor clipboard, so this future is not `Send`.
 // it is awaited by `main` directly and never spawned.
-#[allow(clippy::future_not_send)]
+
 /// what a slash command asked the loop to do next.
 enum Slash {
     /// done; carry on reading input.
@@ -879,7 +879,10 @@ async fn slash_command(
 
 // the tui editor holds an `Rc` clipboard, so awaiting it makes this future non-send. it is
 // awaited from `main` on the current task and never spawned, so that costs nothing.
-#[allow(clippy::future_not_send)]
+#[expect(
+    clippy::future_not_send,
+    reason = "the tui editor holds an rc clipboard, so this future runs on the main task and is never spawned"
+)]
 pub async fn attach(session: Option<String>, new: bool, line: bool) -> Result<()> {
     // a terminal gets the whole window: every session is a tab in it, so there is nothing
     // to choose here beyond which tab to land on. the window holds both daemons, so the
@@ -1048,7 +1051,7 @@ pub async fn attach(session: Option<String>, new: bool, line: bool) -> Result<()
 }
 
 #[cfg(test)]
-#[allow(clippy::expect_used)]
+#[expect(clippy::expect_used, reason = "tests assert by panicking")]
 mod tests {
     use super::*;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};

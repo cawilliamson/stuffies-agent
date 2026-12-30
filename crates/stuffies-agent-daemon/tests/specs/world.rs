@@ -185,11 +185,7 @@ impl Spec {
     pub async fn call_tool(&mut self, name: &str, args: Value) {
         self.ensure_dir();
         let registry = self.registry();
-        let call = sa_core::llm::ToolCall {
-            id: "spec".to_owned(),
-            name: name.to_owned(),
-            arguments: args.to_string(),
-        };
+        let call = sa_core::llm::ToolCall::new("spec", name, args.to_string());
         self.outcome = Some(registry.execute(call).await.map(|outcome| outcome.output));
     }
 
@@ -201,11 +197,7 @@ impl Spec {
             std::sync::Arc::new(sa_core::mcp::Hub::empty()),
             std::sync::Arc::new(sa_core::lsp::Hub::new()),
         );
-        let call = sa_core::llm::ToolCall {
-            id: "spec".to_owned(),
-            name: name.to_owned(),
-            arguments: args.to_string(),
-        };
+        let call = sa_core::llm::ToolCall::new("spec", name, args.to_string());
         self.outcome = Some(registry.execute(call).await.map(|outcome| outcome.output));
     }
 
@@ -216,10 +208,10 @@ impl Spec {
 
     /// calls the web fetch tool's own rule, with the local-network permission passed in the
     /// way the tool passes the environment's, so a page on loopback needs no environment set.
-    pub async fn call_web_fetch(&mut self, url: &str, allow_local: bool) {
+    pub async fn call_web_fetch(&mut self, url: &str, local: sa_core::web::LocalNetwork) {
         self.ensure_dir();
         self.outcome = Some(
-            sa_core::web::fetch_with(url, allow_local)
+            sa_core::web::fetch_with(url, local)
                 .await
                 .map_err(|err| err.to_string()),
         );
@@ -282,39 +274,41 @@ impl Spec {
         };
         let manager = Arc::new(Manager::new(
             store,
-            Arc::new(ManagerConfig {
-                host_fingerprint: "test-host".to_owned(),
-                provider,
-                max_tokens: None,
-                lock_dir: dir.join("locks"),
-                checkpoint_dir: dir.join("checkpoints"),
-                spill_dir: dir.join("spill"),
-                projects_dir,
-                context_dir,
-                turn_timeout_secs: if self.turn_timeout_secs == 0 {
-                    30
-                } else {
-                    self.turn_timeout_secs
-                },
-                tool_timeout_secs: if self.tool_timeout_secs == 0 {
-                    600
-                } else {
-                    self.tool_timeout_secs
-                },
-                aux_budget_secs: 5,
-                models: Arc::new(std::sync::Mutex::new(std::mem::take(&mut self.models))),
-                mcp: self
-                    .mcp
-                    .clone()
-                    .unwrap_or_else(|| Arc::new(sa_core::mcp::Hub::empty())),
-                lsp: Arc::new(sa_core::lsp::Hub::new()),
-                // the goal scenarios script this project's own gate, so the workspace under
-                // test is given it: nothing in the manager assumes a command any more.
-                gate: Some(sa_core::manager::Gate {
-                    command: "./ci/gate.sh".to_owned(),
-                    ok_line: "gate: ok".to_owned(),
-                }),
-            }),
+            Arc::new(
+                ManagerConfig::new("test-host".to_owned(), provider)
+                    .with_max_tokens(None)
+                    .with_lock_dir(dir.join("locks"))
+                    .with_checkpoint_dir(dir.join("checkpoints"))
+                    .with_spill_dir(dir.join("spill"))
+                    .with_projects_dir(projects_dir)
+                    .with_context_dir(context_dir)
+                    .with_turn_timeout_secs(if self.turn_timeout_secs == 0 {
+                        30
+                    } else {
+                        self.turn_timeout_secs
+                    })
+                    .with_tool_timeout_secs(if self.tool_timeout_secs == 0 {
+                        600
+                    } else {
+                        self.tool_timeout_secs
+                    })
+                    .with_aux_budget_secs(5)
+                    .with_models(Arc::new(std::sync::Mutex::new(std::mem::take(
+                        &mut self.models,
+                    ))))
+                    .with_mcp(
+                        self.mcp
+                            .clone()
+                            .unwrap_or_else(|| Arc::new(sa_core::mcp::Hub::empty())),
+                    )
+                    .with_lsp(Arc::new(sa_core::lsp::Hub::new()))
+                    // the goal scenarios script this project's own gate, so the workspace under
+                    // test is given it: nothing in the manager assumes a command any more.
+                    .with_gate(Some(sa_core::manager::Gate::new(
+                        "./ci/gate.sh",
+                        "gate: ok",
+                    ))),
+            ),
         ));
         self.provider = Some(scripted);
         self.manager = Some(Arc::clone(&manager));
@@ -338,7 +332,7 @@ impl Spec {
             let dispatcher = Arc::new(sa_core::dispatcher::Dispatcher::new(Arc::clone(&manager)));
             let (ours, theirs) = tokio::net::UnixStream::pair().expect("socketpair");
             tokio::spawn(async move {
-                let _ = stuffies_agent_daemon::conn::serve(theirs, dispatcher, manager).await;
+                drop(stuffies_agent_daemon::conn::serve(theirs, dispatcher, manager).await);
             });
             self.client = Some(sa_client::Client::from_stream(ours));
         }
@@ -406,10 +400,7 @@ impl Spec {
         let manager = self.ensure_manager();
         self.feed_script();
         manager
-            .start_turn(&NewTurn {
-                detach: true,
-                ..NewTurn::new(&id, prompt)
-            })
+            .start_turn(&NewTurn::new(&id, prompt).detached())
             .expect("start");
         self.wait_for_idle().await;
     }
@@ -429,14 +420,16 @@ impl Spec {
     pub async fn wait_for_idle(&mut self) {
         let id = self.ensure_session();
         let manager = self.ensure_manager();
-        let deadline = std::time::Instant::now() + Self::SETTLE;
+        let deadline = sa_core::clock::now()
+            .checked_add(Self::SETTLE)
+            .expect("deadline");
         loop {
             let running = manager.turn_status(&id).state == "running";
             if !running && turn_is_terminal(&manager, &id) {
                 return;
             }
             assert!(
-                std::time::Instant::now() < deadline,
+                sa_core::clock::now() < deadline,
                 "the session never went idle"
             );
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
@@ -451,7 +444,9 @@ impl Spec {
     pub async fn wait_for_prompt(&mut self, needle: &str) {
         let id = self.ensure_session();
         let manager = self.ensure_manager();
-        let deadline = std::time::Instant::now() + Self::SETTLE;
+        let deadline = sa_core::clock::now()
+            .checked_add(Self::SETTLE)
+            .expect("deadline");
         loop {
             let seen = manager
                 .store()
@@ -471,7 +466,7 @@ impl Spec {
                 return;
             }
             assert!(
-                std::time::Instant::now() < deadline,
+                sa_core::clock::now() < deadline,
                 "no turn started with {needle:?}"
             );
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
@@ -485,7 +480,9 @@ impl Spec {
     pub async fn wait_for_event(&mut self, kind: &str) {
         let id = self.ensure_session();
         let manager = self.ensure_manager();
-        let deadline = std::time::Instant::now() + Self::SETTLE;
+        let deadline = sa_core::clock::now()
+            .checked_add(Self::SETTLE)
+            .expect("deadline");
         while manager
             .store()
             .last_event_of_kind(&id, &[kind])
@@ -494,7 +491,7 @@ impl Spec {
             .is_none()
         {
             assert!(
-                std::time::Instant::now() < deadline,
+                sa_core::clock::now() < deadline,
                 "no {kind} was ever recorded"
             );
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
@@ -588,14 +585,14 @@ pub async fn serve(body: Vec<u8>) -> String {
             let body = body.clone();
             tokio::spawn(async move {
                 let mut buf = [0_u8; 8192];
-                let _ = stream.read(&mut buf).await;
+                drop(stream.read(&mut buf).await);
                 let head = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     body.len()
                 );
-                let _ = stream.write_all(head.as_bytes()).await;
-                let _ = stream.write_all(&body).await;
-                let _ = stream.flush().await;
+                stream.write_all(head.as_bytes()).await.unwrap_or(());
+                stream.write_all(&body).await.unwrap_or(());
+                stream.flush().await.unwrap_or(());
             });
         }
     });
@@ -640,10 +637,5 @@ pub fn says(sentence: &str) -> Vec<ScriptEvent> {
 
 /// a model with a window and the effort values it accepts.
 pub fn model_with(id: &str, limit: Option<u64>, efforts: &[&str]) -> ModelInfo {
-    ModelInfo {
-        id: id.to_owned(),
-        context_limit: limit,
-        effort_levels: efforts.iter().map(|e| (*e).to_owned()).collect(),
-        default_effort: None,
-    }
+    ModelInfo::new(id, limit, efforts.iter().map(|e| (*e).to_owned()).collect())
 }

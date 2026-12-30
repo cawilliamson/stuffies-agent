@@ -1,5 +1,9 @@
 //! the goal loop: a session is nudged until `goal_done`, and stops when it should.
-#![allow(clippy::expect_used, clippy::panic)]
+#![expect(
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    reason = "tests assert by panicking"
+)]
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -50,7 +54,7 @@ impl Provider for GatedProvider {
             } else {
                 done("stop", 1, 1, 0)
             };
-            let _ = tx.send(last).await;
+            tx.send(last).await.unwrap_or(());
         });
         model_from_receiver(model, rx)
     }
@@ -60,29 +64,32 @@ fn manager(dir: &std::path::Path, provider: &Arc<GatedProvider>) -> Arc<Manager>
     let store = Store::open(&dir.join("sa.db")).expect("store");
     Arc::new(Manager::new(
         store,
-        Arc::new(ManagerConfig {
-            host_fingerprint: "test-host".to_owned(),
-            provider: Arc::clone(provider) as Arc<dyn Provider>,
-            max_tokens: None,
-            lock_dir: dir.join("locks"),
-            checkpoint_dir: dir.join("checkpoints"),
-            spill_dir: dir.join("spill"),
-            projects_dir: dir
-                .parent()
-                .and_then(std::path::Path::parent)
-                .map_or_else(|| dir.to_path_buf(), std::path::Path::to_path_buf),
-            context_dir: dir.join("context"),
-            turn_timeout_secs: 30,
-            aux_budget_secs: 5,
-            tool_timeout_secs: 600,
-            models: Arc::new(Mutex::new(Vec::new())),
-            mcp: Arc::new(sa_core::mcp::Hub::empty()),
-            lsp: Arc::new(sa_core::lsp::Hub::new()),
-            gate: Some(sa_core::manager::Gate {
-                command: "./ci/gate.sh".to_owned(),
-                ok_line: "gate: ok".to_owned(),
-            }),
-        }),
+        Arc::new(
+            ManagerConfig::new(
+                "test-host".to_owned(),
+                Arc::clone(provider) as Arc<dyn Provider>,
+            )
+            .with_max_tokens(None)
+            .with_lock_dir(dir.join("locks"))
+            .with_checkpoint_dir(dir.join("checkpoints"))
+            .with_spill_dir(dir.join("spill"))
+            .with_projects_dir(
+                dir.parent()
+                    .and_then(std::path::Path::parent)
+                    .map_or_else(|| dir.to_path_buf(), std::path::Path::to_path_buf),
+            )
+            .with_context_dir(dir.join("context"))
+            .with_turn_timeout_secs(30)
+            .with_tool_timeout_secs(600)
+            .with_aux_budget_secs(5)
+            .with_models(Arc::new(Mutex::new(Vec::new())))
+            .with_mcp(Arc::new(sa_core::mcp::Hub::empty()))
+            .with_lsp(Arc::new(sa_core::lsp::Hub::new()))
+            .with_gate(Some(sa_core::manager::Gate::new(
+                "./ci/gate.sh",
+                "gate: ok",
+            ))),
+        ),
     ))
 }
 
@@ -357,11 +364,11 @@ async fn the_goal_done_tool_records_the_event_the_loop_reads() {
     let dir = tempfile::tempdir().expect("tempdir");
     let registry = ToolRegistry::new(dir.path().to_path_buf());
     let capture = Capture::default();
-    let call = ToolCall {
-        id: "c1".to_owned(),
-        name: "goal_done".to_owned(),
-        arguments: json!({"summary": "shipped it"}).to_string(),
-    };
+    let call = ToolCall::new(
+        "c1".to_owned(),
+        "goal_done".to_owned(),
+        json!({"summary": "shipped it"}).to_string(),
+    );
     let outcome = registry
         .execute_streaming(call, &capture)
         .await
@@ -378,11 +385,11 @@ async fn the_goal_done_tool_refuses_an_empty_summary() {
     let dir = tempfile::tempdir().expect("tempdir");
     let registry = ToolRegistry::new(dir.path().to_path_buf());
     let capture = Capture::default();
-    let call = ToolCall {
-        id: "c1".to_owned(),
-        name: "goal_done".to_owned(),
-        arguments: json!({"summary": "   "}).to_string(),
-    };
+    let call = ToolCall::new(
+        "c1".to_owned(),
+        "goal_done".to_owned(),
+        json!({"summary": "   "}).to_string(),
+    );
     let err = registry
         .execute_streaming(call, &capture)
         .await

@@ -65,6 +65,7 @@ pub const CONTEXT_FILES: [&str; 4] = [
 
 /// one context file discovered on disk.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct ContextFile {
     /// the file's name, e.g. `AGENTS.md`.
     pub name: String,
@@ -146,6 +147,7 @@ pub fn context_files_in(roots: &[PathBuf]) -> Vec<ContextFile> {
 
 /// one file in a context listing, with what it adds to the prompt.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct ContextListing {
     /// the path as the tree shows it.
     pub path: String,
@@ -160,6 +162,7 @@ pub struct ContextListing {
 
 /// a root that provides context, and the files under it, sorted.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct ContextGroup {
     /// the root directory that provided the files.
     pub root: String,
@@ -169,6 +172,7 @@ pub struct ContextGroup {
 
 /// a skill directory discovered on disk.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct SkillRef {
     /// the skill's name.
     pub name: String,
@@ -349,13 +353,14 @@ pub fn context_for_roots(roots: &[PathBuf]) -> Option<String> {
             "Skills available in this workspace. Read the file when the task matches it:\n",
         );
         for skill in found {
-            let _ = writeln!(
+            writeln!(
                 &mut listing,
                 "- {} ({}): {}",
                 skill.name,
                 skill.path.display(),
                 skill.summary
-            );
+            )
+            .unwrap_or(());
         }
         parts.push(listing);
     }
@@ -369,6 +374,7 @@ pub fn context_for_roots(roots: &[PathBuf]) -> Option<String> {
 
 /// why a workspace operation failed.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum WorkspaceError {
     /// the filesystem refused an operation.
     #[error("io: {0}")]
@@ -499,7 +505,7 @@ pub fn write_with_mode(path: &Path, body: &[u8], mode: u32) -> std::io::Result<(
 /// worktree are three different layouts, and which one a directory is, is git's to say.
 fn repository(workspace: &Path) -> Result<PathBuf, WorkspaceError> {
     let (path, _trust) = gix_discover::upwards(workspace)
-        .map_err(|_| WorkspaceError::NotARepository(workspace.display().to_string()))?;
+        .map_err(|err| WorkspaceError::NotARepository(format!("{}: {err}", workspace.display())))?;
     let (git_dir, _worktree) = path.into_repository_and_work_tree_directories();
     Ok(git_dir)
 }
@@ -540,7 +546,7 @@ fn identity(workspace: &Path) -> String {
     hasher.update(path.display().to_string().as_bytes());
     let mut name = String::new();
     for byte in hasher.finalize() {
-        let _ = write!(name, "{byte:02x}");
+        write!(name, "{byte:02x}").unwrap_or(());
     }
     name
 }
@@ -582,6 +588,7 @@ fn lock_file(name: &str, lock_dir: &Path) -> Result<File, WorkspaceError> {
 
 /// a checkpoint commit built against a temporary index, so neither the worktree nor the real
 /// index is touched.
+#[non_exhaustive]
 pub struct Checkpoint {
     /// the commit's own id: what a user types to rewind to it.
     pub commit: String,
@@ -674,15 +681,20 @@ fn build_tree(
         if components.len() <= prefix.len() || !components.starts_with(prefix) {
             continue;
         }
-        let rest = &components[prefix.len()..];
-        if rest.len() == 1 {
+        let Some((first, tail)) = components
+            .get(prefix.len()..)
+            .and_then(<[String]>::split_first)
+        else {
+            continue;
+        };
+        if tail.is_empty() {
             entries.push(Entry {
                 mode: *mode,
-                filename: rest[0].as_str().into(),
+                filename: first.as_str().into(),
                 oid: *id,
             });
-        } else if !children.contains(&rest[0]) {
-            children.push(rest[0].clone());
+        } else if !children.contains(first) {
+            children.push(first.clone());
         }
     }
 
@@ -948,7 +960,7 @@ fn collect(store: &Path) -> Result<(), WorkspaceError> {
         let Ok(files) = std::fs::read_dir(&path) else {
             continue;
         };
-        let mut left = 0;
+        let mut left = 0_usize;
         for file in files.flatten() {
             let Some(rest) = file.file_name().to_str().map(str::to_owned) else {
                 continue;
@@ -956,13 +968,13 @@ fn collect(store: &Path) -> Result<(), WorkspaceError> {
             let keep = ObjectId::from_hex(format!("{prefix}{rest}").as_bytes())
                 .is_ok_and(|id| reachable.contains(&id));
             if keep {
-                left += 1;
+                left = left.saturating_add(1);
             } else {
-                let _ = std::fs::remove_file(file.path());
+                drop(std::fs::remove_file(file.path()));
             }
         }
         if left == 0 {
-            let _ = std::fs::remove_dir(&path);
+            drop(std::fs::remove_dir(&path));
         }
     }
     Ok(())
@@ -984,7 +996,8 @@ pub fn prune_checkpoints(
     // the seq is a number, so it is ordered as one: a lexicographic sort puts `/10` before
     // `/9` and prunes the newest checkpoint instead of the oldest.
     refs.sort_by_key(|(name, _, _)| seq_of(name).unwrap_or_default());
-    for (name, _, _) in &refs[..refs.len() - keep] {
+    let dropped = refs.len().saturating_sub(keep);
+    for (name, _, _) in refs.iter().take(dropped) {
         delete_ref(&store, name)?;
     }
     // the refs are gone but the objects behind them are not. the store is shared by every
@@ -1004,12 +1017,12 @@ pub fn expire_checkpoints(root: &Path, max_age: std::time::Duration) -> usize {
     let Ok(entries) = std::fs::read_dir(root) else {
         return 0;
     };
-    let cutoff = std::time::SystemTime::now()
+    let cutoff = crate::clock::system_now()
         .checked_sub(max_age)
         .and_then(|when| when.duration_since(std::time::UNIX_EPOCH).ok())
         .map_or(0, |since| since.as_secs());
 
-    let mut removed = 0;
+    let mut removed = 0_usize;
     for entry in entries.flatten() {
         let store = entry.path();
         if !store.is_dir() {
@@ -1020,7 +1033,7 @@ pub fn expire_checkpoints(root: &Path, max_age: std::time::Duration) -> usize {
         };
         for (name, _, _) in refs.iter().filter(|(_, _, at)| *at < cutoff) {
             if delete_ref(&store, name).is_ok() {
-                removed += 1;
+                removed = removed.saturating_add(1);
             }
         }
         // nothing points at the objects any more. a store is a plain directory, so removing
@@ -1029,9 +1042,9 @@ pub fn expire_checkpoints(root: &Path, max_age: std::time::Duration) -> usize {
         let empty =
             checkpoint_refs(&store, "refs/sa/checkpoints/").is_ok_and(|refs| refs.is_empty());
         if empty {
-            let _ = std::fs::remove_dir_all(&store);
+            drop(std::fs::remove_dir_all(&store));
         } else {
-            let _ = collect(&store);
+            drop(collect(&store));
         }
     }
     removed
@@ -1039,6 +1052,7 @@ pub fn expire_checkpoints(root: &Path, max_age: std::time::Duration) -> usize {
 
 /// one checkpoint a user can rewind to.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct CheckpointEntry {
     /// the commit id, which is what a user types.
     pub id: String,
@@ -1116,7 +1130,7 @@ fn restore_tree(
                 // atomically, so a crash part way through a rewind leaves whole files rather
                 // than one that is neither version.
                 write_with_mode(&path, &blob, mode)?;
-                *files += 1;
+                *files = files.saturating_add(1);
             }
             EntryKind::Link => {
                 if let Some(parent) = path.parent() {
@@ -1127,9 +1141,9 @@ fn restore_tree(
                 };
                 let target = std::str::from_utf8(&blob)
                     .map_err(|err| WorkspaceError::Git(err.to_string()))?;
-                let _ = std::fs::remove_file(&path);
+                drop(std::fs::remove_file(&path));
                 std::os::unix::fs::symlink(target, &path)?;
-                *files += 1;
+                *files = files.saturating_add(1);
             }
             EntryKind::Commit => {}
         }
@@ -1181,13 +1195,15 @@ pub fn checkpoint_payload(checkpoint: &Checkpoint) -> Value {
         "includes_untracked": true,
     });
     if let Some(base) = &checkpoint.base_commit {
-        payload["base_commit"] = json!(base);
+        if let Some(object) = payload.as_object_mut() {
+            object.insert("base_commit".to_owned(), json!(base));
+        }
     }
     payload
 }
 
 #[cfg(test)]
-#[allow(clippy::expect_used)]
+#[expect(clippy::expect_used, reason = "tests assert by panicking")]
 mod tests {
     use super::*;
 
@@ -1413,7 +1429,7 @@ mod tests {
         let lock_dir = locks.path().to_path_buf();
         let waiter = std::thread::spawn(move || {
             let _second = lock(&path, &lock_dir).expect("second lock");
-            let _ = tx.send(());
+            tx.send(()).unwrap_or(());
         });
         assert!(
             rx.recv_timeout(std::time::Duration::from_millis(150))
@@ -1440,7 +1456,10 @@ mod tests {
 
         let listed = list_checkpoints(dir.path(), root.path()).expect("list");
         assert_eq!(listed.len(), 1, "the checkpoint is listed");
-        assert_eq!(listed[0].id, checkpoint.commit);
+        assert_eq!(
+            listed.first().expect("a listed checkpoint").id,
+            checkpoint.commit
+        );
     }
 
     /// a plain directory is locked by its own path, so two sessions there still serialise
@@ -1456,7 +1475,7 @@ mod tests {
         let lock_dir = locks.path().to_path_buf();
         let other = std::thread::spawn(move || {
             let _second = lock(&path, &lock_dir).expect("the other directory locks");
-            let _ = tx.send(());
+            tx.send(()).unwrap_or(());
         });
         rx.recv_timeout(std::time::Duration::from_secs(5))
             .expect("two plain directories must not exclude one another");
@@ -1490,7 +1509,10 @@ mod tests {
         let dir = repo();
         let root = tempfile::tempdir().expect("root");
         let checkpoint = checkpoint(dir.path(), root.path(), "s1", 1).expect("checkpoint");
-        let prefix = &checkpoint.commit[..8];
+        let prefix = checkpoint
+            .commit
+            .get(..8)
+            .expect("a commit id is at least eight characters");
 
         rewind(dir.path(), root.path(), prefix).expect("a unique prefix rewinds");
 

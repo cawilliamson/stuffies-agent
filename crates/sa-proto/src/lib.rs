@@ -21,7 +21,6 @@ pub const BUILD_NAME: &str = concat!(env!("CARGO_PKG_VERSION"), " (", env!("SA_B
 pub const MAX_LINE_LEN: usize = 1024 * 1024;
 
 #[cfg(test)]
-#[allow(clippy::expect_used)]
 mod tests {
     use super::*;
 

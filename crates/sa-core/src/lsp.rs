@@ -46,6 +46,7 @@ pub const MAX_FINDINGS: usize = 40;
 
 /// why a language-server operation failed.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum LspError {
     /// the server table could not be read or was invalid.
     #[error("config: {0}")]
@@ -114,6 +115,7 @@ fn version_token(text: &str) -> Option<String> {
 
 /// one configured language server, as the list command reports it.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct ServerStatus {
     /// the server's configured name.
     pub name: String,
@@ -127,6 +129,7 @@ pub struct ServerStatus {
 
 /// one language server, in the shape `oh-my-pi`'s `defaults.json` uses.
 #[derive(Debug, Clone, Deserialize)]
+#[non_exhaustive]
 pub struct ServerEntry {
     /// the program to spawn.
     pub command: String,
@@ -157,6 +160,7 @@ const fn default_enabled() -> bool {
 
 /// the whole table, keyed by the name the model and the logs use.
 #[derive(Debug, Default, Deserialize)]
+#[non_exhaustive]
 pub struct Config {
     /// the configured servers, by name.
     #[serde(default)]
@@ -459,7 +463,7 @@ fn login_shell_path() -> Vec<PathBuf> {
             .stdin(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .output();
-        let _ = tx.send(output);
+        drop(tx.send(output));
     });
     match rx.recv_timeout(SHELL_TIMEOUT) {
         Ok(Ok(output)) if output.status.success() => {
@@ -527,6 +531,7 @@ fn holds_marker(dir: &Path, marker: &str) -> bool {
 
 /// how serious a finding is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[non_exhaustive]
 pub enum Severity {
     /// a hint.
     Hint,
@@ -551,6 +556,7 @@ impl Severity {
 
 /// one problem a server reports.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Finding {
     /// the file the finding is in.
     pub path: String,
@@ -601,7 +607,7 @@ pub fn render(findings: &[Finding]) -> String {
         out.push('\n');
     }
     if total > MAX_FINDINGS {
-        let _ = writeln!(out, "… {} more", total - MAX_FINDINGS);
+        writeln!(out, "… {} more", total.saturating_sub(MAX_FINDINGS)).unwrap_or(());
     }
     out
 }
@@ -667,7 +673,8 @@ impl Hub {
                     .keys()
                     .filter_map(|key| key.split('\u{0}').next().map(str::to_owned))
                     .fold(BTreeMap::new(), |mut acc, name| {
-                        *acc.entry(name).or_insert(0) += 1;
+                        let count = acc.entry(name).or_insert(0_usize);
+                        *count = count.saturating_add(1);
                         acc
                     })
             })
@@ -682,7 +689,7 @@ impl Hub {
                 let command = entry.command.clone();
                 let (tx, rx) = std::sync::mpsc::channel();
                 std::thread::spawn(move || {
-                    let _ = tx.send(probe_version(&command));
+                    drop(tx.send(probe_version(&command)));
                 });
                 probes.push((statuses.len(), rx));
             }
@@ -696,11 +703,15 @@ impl Hub {
 
         // every probe started together, so one slow server cannot hold up the rest and the
         // list waits no longer than the budget in total.
-        let deadline = std::time::Instant::now() + VERSION_BUDGET;
+        let deadline = crate::clock::now().checked_add(VERSION_BUDGET);
         for (index, rx) in probes {
-            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            let left = deadline.map_or(VERSION_BUDGET, |deadline| {
+                deadline.saturating_duration_since(crate::clock::now())
+            });
             if let Ok(version) = rx.recv_timeout(left) {
-                statuses[index].version = version;
+                if let Some(status) = statuses.get_mut(index) {
+                    status.version = version;
+                }
             }
         }
         statuses
@@ -715,7 +726,7 @@ impl Hub {
             .unwrap_or_default();
         for server in drained {
             if let Ok(running) = Arc::try_unwrap(server) {
-                let _ = running.child.shutdown().await;
+                drop(running.child.shutdown().await);
             }
         }
     }
@@ -780,7 +791,7 @@ impl Hub {
                 forget(server, &key);
             }
             Some(version) => {
-                let version = version + 1;
+                let version = version.saturating_add(1);
                 server
                     .handle
                     .notify::<DidChangeTextDocumentNotification>(DidChangeTextDocumentParams {
@@ -818,16 +829,17 @@ impl Hub {
         let server = self.ensure(path, workspace).await?;
         let uri = self.sync(&server, path).await?;
         // a save is what makes a server re-check a file it has already read.
-        let _ =
+        drop(
             server
                 .handle
                 .notify::<DidSaveTextDocumentNotification>(DidSaveTextDocumentParams {
                     text_document: TextDocumentIdentifier { uri: uri.clone() },
                     text: None,
-                });
-        let deadline = std::time::Instant::now() + budget;
+                }),
+        );
+        let deadline = crate::clock::now().checked_add(budget);
         let mut reports = reports_of(&server, &uri);
-        let mut quiet_since = std::time::Instant::now();
+        let mut quiet_since = crate::clock::now();
         loop {
             // a pull that answers is the server's own view of this text, which is better
             // than anything it pushed about an earlier one.
@@ -861,9 +873,11 @@ impl Hub {
             let now = reports_of(&server, &uri);
             if now != reports {
                 reports = now;
-                quiet_since = std::time::Instant::now();
+                quiet_since = crate::clock::now();
             }
-            if quiet_since.elapsed() >= SETTLE || std::time::Instant::now() >= deadline {
+            if quiet_since.elapsed() >= SETTLE
+                || deadline.is_none_or(|deadline| crate::clock::now() >= deadline)
+            {
                 return Ok(Vec::new());
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
@@ -1015,9 +1029,9 @@ impl Hub {
     {
         tokio::time::timeout(REQUEST_TIMEOUT, server.handle.request::<R>(params))
             .await
-            .map_err(|_| LspError::Server {
+            .map_err(|err| LspError::Server {
                 server: R::METHOD.to_string(),
-                error: format!("no answer in {}s", REQUEST_TIMEOUT.as_secs()),
+                error: format!("no answer in {}s: {err}", REQUEST_TIMEOUT.as_secs()),
             })?
             .map_err(|error| LspError::Server {
                 server: R::METHOD.to_string(),
@@ -1086,14 +1100,15 @@ async fn start(entry: &ServerEntry, root: &Path) -> Result<Running, String> {
                         }
                     }
                     if let Ok(mut guard) = counted.lock() {
-                        *guard.entry(key).or_insert(0) += 1;
+                        let count = guard.entry(key).or_insert(0);
+                        *count = count.saturating_add(1);
                     }
                 }
             })
             .spawn(command),
     )
     .await
-    .map_err(|_| format!("no handshake in {}s", START_TIMEOUT.as_secs()))?
+    .map_err(|err| format!("no handshake in {}s: {err}", START_TIMEOUT.as_secs()))?
     .map_err(|error| error.to_string())?;
     let handle = child.server();
     Ok(Running {
@@ -1126,7 +1141,7 @@ fn forget(server: &Arc<Running>, uri: &str) {
 fn uri_of(path: &Path) -> Result<Uri, LspError> {
     let text = format!("file://{}", path.display());
     text.parse()
-        .map_err(|_| LspError::Config(format!("not a uri: {text}")))
+        .map_err(|err| LspError::Config(format!("not a uri {text}: {err}")))
 }
 
 /// the path a uri names, for reporting rather than for opening.
@@ -1228,13 +1243,14 @@ fn render_locations(locations: Vec<Location>) -> String {
     }
     let mut out = String::new();
     for location in locations {
-        let _ = writeln!(
+        writeln!(
             out,
             "{}:{}:{}",
             path_of(location.uri.as_ref()),
             location.range.start.line,
             location.range.start.character
-        );
+        )
+        .unwrap_or(());
     }
     out
 }
@@ -1261,7 +1277,10 @@ fn message_text(message: &lspf::types::Message) -> String {
 
 // the protocol still allows the older marked-string shape, so a server may send it even
 // though markup is preferred.
-#[allow(deprecated)]
+#[expect(
+    deprecated,
+    reason = "older servers still send the marked string shape"
+)]
 fn marked_string(marked: &lspf::types::MarkedString) -> String {
     match marked {
         lspf::types::MarkedString::String(text) => text.clone(),
@@ -1276,7 +1295,7 @@ fn render_symbols(response: &lspf::types::DocumentSymbolResponse) -> String {
     match response {
         lspf::types::DocumentSymbolResponse::SymbolInformationList(items) => {
             for item in items {
-                let _ = writeln!(
+                writeln!(
                     out,
                     "{}:{}:{}: {:?} {}",
                     path_of(item.location.uri.as_ref()),
@@ -1284,7 +1303,8 @@ fn render_symbols(response: &lspf::types::DocumentSymbolResponse) -> String {
                     item.location.range.start.character,
                     item.base_symbol_information.kind,
                     item.base_symbol_information.name
-                );
+                )
+                .unwrap_or(());
             }
         }
         lspf::types::DocumentSymbolResponse::DocumentSymbolList(items) => {
@@ -1301,7 +1321,7 @@ fn render_symbols(response: &lspf::types::DocumentSymbolResponse) -> String {
 }
 
 fn walk_symbol(symbol: &lspf::types::DocumentSymbol, depth: usize, out: &mut String) {
-    let _ = writeln!(
+    writeln!(
         out,
         "{}{}:{}: {:?} {}",
         "  ".repeat(depth),
@@ -1309,10 +1329,11 @@ fn walk_symbol(symbol: &lspf::types::DocumentSymbol, depth: usize, out: &mut Str
         symbol.range.start.character,
         symbol.kind,
         symbol.name
-    );
+    )
+    .unwrap_or(());
     if let Some(children) = &symbol.children {
         for child in children {
-            walk_symbol(child, depth + 1, out);
+            walk_symbol(child, depth.saturating_add(1), out);
         }
     }
 }
@@ -1375,11 +1396,12 @@ async fn apply_workspace_edit(edit: &lspf::types::WorkspaceEdit) -> Result<Strin
             continue;
         }
         tokio::fs::write(&path, &after).await?;
-        let _ = writeln!(
+        writeln!(
             out,
             "{}",
             crate::tools::diff(&before, &after, &path.display().to_string())
-        );
+        )
+        .unwrap_or(());
     }
     if out.is_empty() {
         Ok("rename changed nothing".to_owned())
@@ -1392,22 +1414,25 @@ async fn apply_workspace_edit(edit: &lspf::types::WorkspaceEdit) -> Result<Strin
 /// protocol does.
 #[must_use]
 fn offset_of(text: &str, position: Position) -> Option<usize> {
-    let mut line_start = 0;
+    let mut line_start = 0usize;
     for _ in 0..position.line {
-        line_start += text[line_start..].find('\n')? + 1;
+        let rest = text.get(line_start..)?;
+        let newline = rest.find('\n')?;
+        line_start = line_start.checked_add(newline)?.checked_add(1)?;
     }
+    let rest = text.get(line_start..)?;
     let mut units = 0_u32;
-    for (index, character) in text[line_start..].char_indices() {
+    for (index, character) in rest.char_indices() {
         if units >= position.character || character == '\n' {
-            return Some(line_start + index);
+            return line_start.checked_add(index);
         }
-        units += character.len_utf16() as u32;
+        units = units.saturating_add(u32::try_from(character.len_utf16()).unwrap_or(0));
     }
     Some(text.len())
 }
 
 #[cfg(test)]
-#[allow(clippy::expect_used, clippy::unwrap_used)]
+#[expect(clippy::expect_used, reason = "tests assert by panicking")]
 mod tests {
     use super::*;
 

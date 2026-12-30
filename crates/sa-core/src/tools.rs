@@ -36,6 +36,7 @@ const TODO_STATES: [&str; 3] = ["completed", "in_progress", "pending"];
 
 /// why a tool call failed.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum ToolError {
     /// the filesystem refused an operation.
     #[error("io: {0}")]
@@ -250,7 +251,7 @@ impl ToolRegistry {
         let (tx, rx) = tokio::sync::mpsc::channel::<String>(1024);
         let mut shell = self.rig.shell.clone();
         shell.live = Some(Live::new(move |text| {
-            let _ = tx.blocking_send(text.to_owned());
+            drop(tx.blocking_send(text.to_owned()));
         }));
         (shell, rx)
     }
@@ -383,7 +384,7 @@ impl Tool for TodoTool {
             }
             let mark = match item.status.as_str() {
                 "completed" => {
-                    done += 1;
+                    done = done.saturating_add(1);
                     "[x]"
                 }
                 "in_progress" => "[~]",
@@ -395,9 +396,9 @@ impl Tool for TodoTool {
                     )))
                 }
             };
-            let _ = writeln!(out, "{}. {mark} {content}", index + 1);
+            writeln!(out, "{}. {mark} {content}", index.saturating_add(1)).unwrap_or(());
         }
-        let _ = write!(out, "{done}/{} done", args.items.len());
+        write!(out, "{done}/{} done", args.items.len()).unwrap_or(());
         Ok(out)
     }
 }
@@ -539,7 +540,7 @@ impl Tool for LspTool {
                 let version = server
                     .version
                     .map_or_else(String::new, |version| format!(" ({version})"));
-                let _ = writeln!(out, "{}: {state}{version}", server.name);
+                writeln!(out, "{}: {state}{version}", server.name).unwrap_or(());
             }
             return Ok(out);
         }
@@ -641,11 +642,11 @@ fn convert(output: ToolOutput, exit_code: Option<i32>) -> ToolOutcome {
                 if let (DocumentSourceKind::Base64(data), Some(media_type)) =
                     (image.data, image.media_type)
                 {
-                    images.push(sa_proto::session::ImageAttachment {
-                        media_type: media_type.to_mime_type().to_owned(),
+                    images.push(sa_proto::session::ImageAttachment::new(
+                        media_type.to_mime_type(),
                         data,
-                        name: None,
-                    });
+                        None,
+                    ));
                 }
             }
         }

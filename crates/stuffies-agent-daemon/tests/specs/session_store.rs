@@ -65,16 +65,13 @@ pub(crate) fn a_database_from_the_previous_schema(world: &mut Spec) {
     {
         let store = sa_core::store::Store::open(&path).expect("store");
         store
-            .create_session(&sa_core::store::NewSession {
-                id: "kept".to_owned(),
-                title: "kept".to_owned(),
-                cwd: "/tmp".to_owned(),
-                repo_id: None,
-                model: None,
-                effort: None,
-                owner_host: "test-host".to_owned(),
-                owner_epoch: 0,
-            })
+            .create_session(&sa_core::store::NewSession::new(
+                "kept".to_owned(),
+                "kept".to_owned(),
+                "/tmp".to_owned(),
+                "test-host".to_owned(),
+                0,
+            ))
             .expect("session");
     }
     // put it back the way the previous build left it: the column, and version 3.
@@ -150,7 +147,11 @@ pub(crate) fn the_appends_are_consecutive(world: &mut Spec) {
         .filter_map(|n| n.parse().ok())
         .collect();
     assert_eq!(seqs.len(), 2, "{seqs:?}");
-    assert_eq!(seqs[1], seqs[0] + 1, "not consecutive: {seqs:?}");
+    assert_eq!(
+        seqs[1],
+        seqs[0].saturating_add(1),
+        "not consecutive: {seqs:?}"
+    );
     assert!(world.events().len() >= 2);
 }
 
@@ -164,7 +165,7 @@ pub(crate) fn the_sequence_has_no_gap(world: &mut Spec) {
     let seqs: Vec<u64> = world.events().iter().map(|event| event.seq).collect();
     assert_eq!(seqs.first(), Some(&1), "{seqs:?}");
     for pair in seqs.windows(2) {
-        assert_eq!(pair[1], pair[0] + 1, "a gap at {pair:?}");
+        assert_eq!(pair[1], pair[0].saturating_add(1), "a gap at {pair:?}");
     }
 }
 

@@ -26,6 +26,7 @@ pub const MAX_RESULTS: usize = 20;
 
 /// one search hit, as the search endpoint reported it.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct SearchResult {
     /// the page's title.
     pub title: String,
@@ -73,8 +74,34 @@ pub fn local_fetch_allowed() -> bool {
     std::env::var("SA_ALLOW_LOCAL_FETCH").is_ok_and(|value| !value.trim().is_empty())
 }
 
+/// whether a fetch may reach this machine's own network.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum LocalNetwork {
+    /// loopback and private addresses are refused.
+    Denied,
+    /// loopback and private addresses are allowed.
+    Allowed,
+}
+
+impl LocalNetwork {
+    const fn allows_local(self) -> bool {
+        matches!(self, Self::Allowed)
+    }
+}
+
+impl From<bool> for LocalNetwork {
+    fn from(allow_local: bool) -> Self {
+        if allow_local {
+            Self::Allowed
+        } else {
+            Self::Denied
+        }
+    }
+}
+
 /// the rule itself, with the decision passed in so it can be tested without the environment.
-fn check(url: &str, allow_local: bool) -> Result<&str, ToolError> {
+fn check(url: &str, local: LocalNetwork) -> Result<&str, ToolError> {
     let url = url.trim();
     if !url.starts_with("https://") && !url.starts_with("http://") {
         return Err(ToolError::Args(format!(
@@ -88,7 +115,7 @@ fn check(url: &str, allow_local: bool) -> Result<&str, ToolError> {
         .to_ascii_lowercase();
     // the brackets an ipv6 literal is written in are addressing, not part of the address.
     let bare = host.trim_start_matches('[').trim_end_matches(']');
-    if !allow_local && is_local_name(bare) {
+    if !local.allows_local() && is_local_name(bare) {
         return Err(ToolError::Args(format!(
             "{url}: {bare} is this machine or a network only it can reach, and web_fetch \
              reaches the public internet"
@@ -130,7 +157,7 @@ fn is_local_address(ip: std::net::IpAddr) -> bool {
 
 /// fetches a page and reduces it to readable markdown.
 pub async fn fetch(url: &str) -> Result<String, ToolError> {
-    fetch_with(url, local_fetch_allowed()).await
+    fetch_with(url, local_fetch_allowed().into()).await
 }
 
 /// fetches a page, with the permission to reach this machine's own network passed in rather
@@ -138,8 +165,8 @@ pub async fn fetch(url: &str) -> Result<String, ToolError> {
 ///
 /// the rule is the caller's to state, so a test can serve its page on loopback without
 /// changing what the whole process may reach.
-pub async fn fetch_with(url: &str, allow_local: bool) -> Result<String, ToolError> {
-    let url = check(url, allow_local)?;
+pub async fn fetch_with(url: &str, local: LocalNetwork) -> Result<String, ToolError> {
+    let url = check(url, local)?;
     let response = client()?
         .get(url)
         .send()
@@ -205,13 +232,13 @@ pub async fn search_with(endpoint: &str, query: &str, limit: usize) -> Result<St
     }
     let mut out = format!("results for {query}:\n");
     for (index, result) in results.iter().enumerate() {
-        let number = index + 1;
+        let number = index.saturating_add(1);
         let SearchResult {
             title,
             url,
             snippet,
         } = result;
-        let _ = writeln!(out, "\n{number}. {title}\n   {url}\n   {snippet}");
+        writeln!(out, "\n{number}. {title}\n   {url}\n   {snippet}").unwrap_or(());
     }
     Ok(out)
 }
@@ -294,9 +321,10 @@ fn cap(body: String) -> String {
     }
     let mut end = MAX_BYTES;
     while !body.is_char_boundary(end) {
-        end -= 1;
+        end = end.saturating_sub(1);
     }
-    format!("{}\n[truncated]", &body[..end])
+    let kept = body.get(..end).unwrap_or_default();
+    format!("{kept}\n[truncated]")
 }
 
 /// reads a body up to the cap and stops.
@@ -335,7 +363,7 @@ pub fn limit_from(limit: Option<u64>) -> usize {
 }
 
 #[cfg(test)]
-#[allow(clippy::expect_used)]
+#[expect(clippy::expect_used, reason = "tests assert by panicking")]
 mod tests {
     use super::*;
 
@@ -357,13 +385,15 @@ mod tests {
     fn results_pair_titles_with_their_real_targets() {
         let results = parse_results(PAGE, 10);
         assert_eq!(results.len(), 2, "{results:?}");
-        assert_eq!(results[0].url, "https://rust-lang.org/");
-        assert_eq!(results[0].title, "Rust Programming Language");
-        assert_eq!(results[0].snippet, "A fast and reliable language.");
+        let first = results.first().expect("a first result");
+        assert_eq!(first.url, "https://rust-lang.org/");
+        assert_eq!(first.title, "Rust Programming Language");
+        assert_eq!(first.snippet, "A fast and reliable language.");
         // a link that is already direct is not decoded again.
-        assert_eq!(results[1].url, "https://example.com/plain");
+        let second = results.get(1).expect("a second result");
+        assert_eq!(second.url, "https://example.com/plain");
         assert_eq!(
-            results[1].snippet, "",
+            second.snippet, "",
             "a missing snippet does not shift the rest"
         );
     }
@@ -381,10 +411,10 @@ mod tests {
 
     #[test]
     fn only_http_urls_are_fetched() {
-        assert!(check("https://example.com", false).is_ok());
-        assert!(check("http://example.com", false).is_ok());
-        assert!(check("ftp://example.com", false).is_err());
-        assert!(check("file:///etc/passwd", false).is_err());
+        assert!(check("https://example.com", LocalNetwork::Denied).is_ok());
+        assert!(check("http://example.com", LocalNetwork::Denied).is_ok());
+        assert!(check("ftp://example.com", LocalNetwork::Denied).is_err());
+        assert!(check("file:///etc/passwd", LocalNetwork::Denied).is_err());
     }
 
     /// the tool speaks for a browser on the public web. a model that can reach 169.254.169.254
@@ -404,12 +434,15 @@ mod tests {
             "http://[fd00::1]/",
             "http://thing.localhost/",
         ] {
-            assert!(check(url, false).is_err(), "{url} must be refused");
+            assert!(
+                check(url, LocalNetwork::Denied).is_err(),
+                "{url} must be refused"
+            );
         }
         // and a public address is not.
-        assert!(check("https://93.184.216.34/", false).is_ok());
+        assert!(check("https://93.184.216.34/", LocalNetwork::Denied).is_ok());
         // a machine whose private network is the point may say so.
-        assert!(check("http://127.0.0.1:8080/", true).is_ok());
+        assert!(check("http://127.0.0.1:8080/", LocalNetwork::Allowed).is_ok());
     }
 
     #[test]

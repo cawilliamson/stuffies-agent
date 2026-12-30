@@ -1,5 +1,9 @@
 //! context and skills are read from the sa dir's context roots, never written.
-#![allow(clippy::expect_used, clippy::panic)]
+#![expect(
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    reason = "tests assert by panicking"
+)]
 
 use std::path::PathBuf;
 
@@ -101,8 +105,8 @@ fn reading_context_writes_nothing_into_the_workspace() {
         .map(|e| e.path())
         .collect();
 
-    let _ = context_files_in(&[workspace.path().to_path_buf()]);
-    let _ = skills_in(&[workspace.path().to_path_buf()]);
+    drop(context_files_in(&[workspace.path().to_path_buf()]));
+    drop(skills_in(&[workspace.path().to_path_buf()]));
 
     let after: Vec<PathBuf> = std::fs::read_dir(workspace.path())
         .expect("read")

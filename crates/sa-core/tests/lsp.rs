@@ -1,6 +1,6 @@
 //! a real language server, when the machine has one. the tests that need one are ignored:
 //! a scenario that steps aside silently is one that never tested anything.
-#![allow(clippy::expect_used)]
+#![expect(clippy::expect_used, reason = "tests assert by panicking")]
 
 use std::path::Path;
 

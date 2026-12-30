@@ -39,6 +39,10 @@ impl std::fmt::Debug for Identity {
 
 impl Identity {
     /// generates a fresh keypair.
+    #[expect(
+        clippy::map_err_ignore,
+        reason = "the platform random failure is a unit struct with no cause to keep"
+    )]
     pub fn generate() -> Result<Self, TransportError> {
         let mut seed = vec![0u8; 32];
         crate::provider()
@@ -101,7 +105,7 @@ impl Identity {
                 seed.len()
             )));
         }
-        let mut pkcs8 = Vec::with_capacity(PKCS8_PREFIX.len() + seed.len());
+        let mut pkcs8 = Vec::with_capacity(PKCS8_PREFIX.len().saturating_add(seed.len()));
         pkcs8.extend_from_slice(&PKCS8_PREFIX);
         pkcs8.extend_from_slice(&seed);
         let key = rustls::crypto::aws_lc_rs::sign::any_eddsa_type(&PrivatePkcs8KeyDer::from(pkcs8))
@@ -121,6 +125,7 @@ impl Identity {
 /// a client pins one key in memory instead. the two are the same question with different
 /// storage, so they are the same type.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum Allowlist {
     /// keys read from a file, one hex public key per line.
     File(PathBuf),
@@ -184,8 +189,10 @@ pub fn from_hex(text: &str) -> Option<Vec<u8>> {
     if !text.len().is_multiple_of(2) {
         return None;
     }
-    (0..text.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(text.get(i..i + 2)?, 16).ok())
+    text.as_bytes()
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok())
         .collect()
 }

@@ -111,11 +111,14 @@ wreq-util = { version = "0.2", default-features = false, features = ["emulation"
 [workspace.lints.rust]
 # the code documents itself: every public item carries a doc comment, every module a
 # `//!` header. rustdoc is generated from the source, so it cannot drift from it.
+deprecated_in_future = "deny"
 missing_docs = "deny"
 # rust_2018_idioms already covers trivial_casts, trivial_numeric_casts,
 # unreachable_pub, unused_qualifications and missing_debug_implementations.
 rust_2018_idioms = { level = "deny", priority = -1 }
+single_use_lifetimes = "deny"
 unsafe_code = "forbid"
+unused_must_use = "deny"
 
 [workspace.lints.rustdoc]
 broken_intra_doc_links = "deny"
@@ -126,13 +129,26 @@ all = { level = "deny", priority = -1 }
 cargo = { level = "deny", priority = -1 }
 nursery = { level = "deny", priority = -1 }
 pedantic = { level = "deny", priority = -1 }
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
+arithmetic_side_effects = "deny"
 dbg_macro = "deny"
+exhaustive_enums = "deny"
+exhaustive_structs = "deny"
 expect_used = "deny"
+indexing_slicing = "deny"
+integer_division = "deny"
+let_underscore_must_use = "deny"
+map_err_ignore = "deny"
 mem_forget = "deny"
+missing_assert_message = "deny"
 panic = "deny"
+panic_in_result_fn = "deny"
 print_stderr = "deny"
 print_stdout = "deny"
+string_slice = "deny"
 todo = "deny"
+unchecked_time_subtraction = "deny"
 unimplemented = "deny"
 unwrap_used = "deny"
 # documented exceptions. each is a style preference, not a correctness rule.

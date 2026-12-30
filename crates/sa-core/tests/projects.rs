@@ -1,5 +1,5 @@
 //! projects live under `<app_dir>/projects/<group>/<name>` and nothing else may be a session cwd.
-#![allow(clippy::expect_used, clippy::panic)]
+#![expect(clippy::expect_used, reason = "tests assert by panicking")]
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -15,23 +15,22 @@ fn manager(app: &std::path::Path) -> Arc<Manager> {
     let provider: Arc<dyn Provider> = Arc::new(ScriptedProvider::new(Vec::new()));
     Arc::new(Manager::new(
         store,
-        Arc::new(ManagerConfig {
-            host_fingerprint: "test-host".to_owned(),
-            provider,
-            max_tokens: None,
-            lock_dir: app.join("locks"),
-            checkpoint_dir: app.join("checkpoints"),
-            spill_dir: app.join("spill"),
-            projects_dir: app.join("projects"),
-            context_dir: app.join("context"),
-            turn_timeout_secs: 30,
-            aux_budget_secs: 5,
-            tool_timeout_secs: 600,
-            models: Arc::new(Mutex::new(Vec::new())),
-            mcp: Arc::new(sa_core::mcp::Hub::empty()),
-            lsp: Arc::new(sa_core::lsp::Hub::new()),
-            gate: None,
-        }),
+        Arc::new(
+            ManagerConfig::new("test-host".to_owned(), provider)
+                .with_max_tokens(None)
+                .with_lock_dir(app.join("locks"))
+                .with_checkpoint_dir(app.join("checkpoints"))
+                .with_spill_dir(app.join("spill"))
+                .with_projects_dir(app.join("projects"))
+                .with_context_dir(app.join("context"))
+                .with_turn_timeout_secs(30)
+                .with_tool_timeout_secs(600)
+                .with_aux_budget_secs(5)
+                .with_models(Arc::new(Mutex::new(Vec::new())))
+                .with_mcp(Arc::new(sa_core::mcp::Hub::empty()))
+                .with_lsp(Arc::new(sa_core::lsp::Hub::new()))
+                .with_gate(None),
+        ),
     ))
 }
 
@@ -119,7 +118,7 @@ fn deleting_a_project_closes_its_sessions() {
         .delete_project("work", "sa")
         .expect("delete project while its session is open");
     assert!(!project.path.exists());
-    let live = manager.list_sessions(false).expect("sessions");
+    let live = manager.list_sessions().expect("sessions");
     assert!(
         live.iter().all(|row| row.id != session),
         "the project's sessions are retired with it"

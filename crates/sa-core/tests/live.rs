@@ -1,7 +1,15 @@
 //! a live check against the configured endpoint. ignored by default because it needs
 //! credentials: `cargo test -p sa-core --test live -- --ignored --test-threads=1 --nocapture`.
 //! one at a time: a shared endpoint throttles parallel callers, which reads as a flake.
-#![allow(clippy::expect_used, clippy::panic, clippy::print_stderr)]
+#![expect(
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    reason = "tests assert by panicking"
+)]
+#![expect(
+    clippy::print_stderr,
+    reason = "the binary writes its own terminal output"
+)]
 
 use rig_core::completion::message::ToolName;
 use rig_core::completion::{AssistantContent, CompletionRequest, Message, ToolDefinition};
@@ -67,11 +75,11 @@ async fn a_tool_call_and_its_result_round_trip() {
     eprintln!("[call] {:?}", calls[0]);
 
     // the assistant turn must carry the call verbatim, and the result must name the tool.
-    let call = sa_core::llm::ToolCall {
-        id: calls[0].id.to_string(),
-        name: calls[0].function.name.to_string(),
-        arguments: serde_json::Value::Object(calls[0].function.arguments.clone()).to_string(),
-    };
+    let call = sa_core::llm::ToolCall::new(
+        calls[0].id.to_string(),
+        calls[0].function.name.to_string(),
+        serde_json::Value::Object(calls[0].function.arguments.clone()).to_string(),
+    );
     let assistant = sa_core::llm::message::assistant_with_calls("", std::slice::from_ref(&call))
         .expect("assistant");
     let result = sa_core::llm::message::tool_result(

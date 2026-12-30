@@ -1,6 +1,6 @@
 //! logs the key events a real terminal delivers to a file, so what it sends can be read
 //! back without watching the screen.
-#![allow(clippy::expect_used)]
+#![expect(clippy::expect_used, reason = "tests assert by panicking")]
 use crossterm::event::{EventStream, KeyboardEnhancementFlags, PushKeyboardEnhancementFlags};
 use futures_util::StreamExt as _;
 use std::io::Write as _;

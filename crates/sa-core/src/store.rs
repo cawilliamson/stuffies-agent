@@ -10,12 +10,15 @@
 
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{params, Connection, OptionalExtension};
 use sa_proto::session::{Event, SessionState, SessionSummary};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+
+/// the columns every session listing selects, in the order `map_session` reads them.
+const SESSION_COLUMNS: &str = "SELECT id, title, state, owner_host, owner_epoch, cwd, repo_id, \
+     model, effort, created_at, updated_at FROM sessions";
 
 /// payload fields larger than this are spilled to the blob table.
 pub const BLOB_THRESHOLD: usize = 64 * 1024;
@@ -36,6 +39,7 @@ pub const PAYLOAD_VERSION: u64 = 1;
 
 /// why a store operation failed.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum StoreError {
     /// the database refused the statement.
     #[error("sqlite: {0}")]
@@ -47,8 +51,8 @@ pub enum StoreError {
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
     /// the connection mutex was poisoned by an earlier panic.
-    #[error("store lock poisoned")]
-    Lock,
+    #[error("store lock poisoned: {0}")]
+    Lock(String),
     /// no session with that id.
     #[error("session not found: {0}")]
     SessionNotFound(String),
@@ -82,6 +86,7 @@ pub struct Store {
 
 /// the fields needed to create a session row.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct NewSession {
     /// the session id.
     pub id: String,
@@ -101,8 +106,53 @@ pub struct NewSession {
     pub owner_epoch: u64,
 }
 
+impl NewSession {
+    /// a session row with no repository, model or effort pinned.
+    #[must_use]
+    pub fn new(
+        id: impl Into<String>,
+        title: impl Into<String>,
+        cwd: impl Into<String>,
+        owner_host: impl Into<String>,
+        owner_epoch: u64,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            title: title.into(),
+            cwd: cwd.into(),
+            repo_id: None,
+            model: None,
+            effort: None,
+            owner_host: owner_host.into(),
+            owner_epoch,
+        }
+    }
+
+    /// the session with a repository id pinned.
+    #[must_use]
+    pub fn with_repo_id(mut self, repo_id: impl Into<String>) -> Self {
+        self.repo_id = Some(repo_id.into());
+        self
+    }
+
+    /// the session with a model pinned.
+    #[must_use]
+    pub fn with_model(mut self, model: impl Into<String>) -> Self {
+        self.model = Some(model.into());
+        self
+    }
+
+    /// the session with a reasoning effort pinned.
+    #[must_use]
+    pub fn with_effort(mut self, effort: impl Into<String>) -> Self {
+        self.effort = Some(effort.into());
+        self
+    }
+}
+
 /// a full session row, as the daemon sees it.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct SessionRow {
     /// the session id.
     pub id: String,
@@ -132,22 +182,23 @@ impl SessionRow {
     /// the summary a client lists or attaches with.
     #[must_use]
     pub fn summary(&self) -> SessionSummary {
-        SessionSummary {
-            id: self.id.clone(),
-            title: self.title.clone(),
-            state: self.state,
-            cwd: self.cwd.clone(),
-            owner_epoch: self.owner_epoch,
-            model: self.model.clone(),
-            effort: self.effort.clone(),
-            created_at: self.created_at,
-            updated_at: self.updated_at,
-        }
+        SessionSummary::new(
+            self.id.clone(),
+            self.title.clone(),
+            self.state,
+            self.cwd.clone(),
+            self.owner_epoch,
+            self.model.clone(),
+            self.effort.clone(),
+            self.created_at,
+            self.updated_at,
+        )
     }
 }
 
 /// a turn that never reached a terminal event.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct OpenTurn {
     /// the session the turn belongs to.
     pub session_id: String,
@@ -160,9 +211,7 @@ pub struct OpenTurn {
 /// unix time in seconds.
 #[must_use]
 pub fn now_seconds() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+    crate::clock::now_seconds()
 }
 
 impl Store {
@@ -191,7 +240,9 @@ impl Store {
     }
 
     fn conn(&self) -> Result<MutexGuard<'_, Connection>, StoreError> {
-        self.conn.lock().map_err(|_| StoreError::Lock)
+        self.conn
+            .lock()
+            .map_err(|err| StoreError::Lock(err.to_string()))
     }
 
     // ---- sessions ----------------------------------------------------
@@ -236,18 +287,20 @@ impl Store {
         row.transpose()
     }
 
-    /// every session summary, newest first.
-    pub fn list_sessions(&self, include_deleted: bool) -> Result<Vec<SessionSummary>, StoreError> {
+    /// every live session summary, newest first.
+    pub fn list_sessions(&self) -> Result<Vec<SessionSummary>, StoreError> {
+        let sql = format!("{SESSION_COLUMNS} WHERE state != 'deleted' ORDER BY updated_at DESC");
+        self.query_sessions(&sql)
+    }
+
+    /// every session summary including deleted ones, newest first.
+    pub fn list_sessions_including_deleted(&self) -> Result<Vec<SessionSummary>, StoreError> {
+        let sql = format!("{SESSION_COLUMNS} ORDER BY updated_at DESC");
+        self.query_sessions(&sql)
+    }
+
+    fn query_sessions(&self, sql: &str) -> Result<Vec<SessionSummary>, StoreError> {
         let conn = self.conn()?;
-        let sql = if include_deleted {
-            "SELECT id, title, state, owner_host, owner_epoch, cwd, repo_id,
-                    model, effort, created_at, updated_at
-             FROM sessions ORDER BY updated_at DESC"
-        } else {
-            "SELECT id, title, state, owner_host, owner_epoch, cwd, repo_id,
-                    model, effort, created_at, updated_at
-             FROM sessions WHERE state != 'deleted' ORDER BY updated_at DESC"
-        };
         let mut stmt = conn.prepare(sql)?;
         let rows = stmt.query_map([], map_session)?;
         let mut out = Vec::new();
@@ -427,23 +480,23 @@ impl Store {
             let mut payload: Value = serde_json::from_str(&raw)?;
             check_version(&kind, seq, &payload)?;
             expand(&conn, &mut payload)?;
-            let event = Event {
-                session_id: sid,
-                seq: u64::try_from(seq).unwrap_or(u64::MAX),
+            let event = Event::new(
+                sid,
+                u64::try_from(seq).unwrap_or(u64::MAX),
                 kind,
                 at,
                 payload,
-            };
-            let size = serde_json::to_string(&event)?.len() + 1;
+            );
+            let size = serde_json::to_string(&event)?.len().saturating_add(1);
             // one event is always returned, however large: without it the reader would be
             // handed an empty page with `more` set and never move off the same seq.
-            let over_budget =
-                budget.is_some_and(|budget| !events.is_empty() && bytes + size > budget);
+            let over_budget = budget
+                .is_some_and(|budget| !events.is_empty() && bytes.saturating_add(size) > budget);
             if events.len() >= limit || over_budget {
                 more = true;
                 break;
             }
-            bytes += size;
+            bytes = bytes.saturating_add(size);
             events.push(event);
         }
 
@@ -489,7 +542,7 @@ impl Store {
         }
         let conn = self.conn()?;
         let placeholders = (0..kinds.len())
-            .map(|i| format!("?{}", i + 2))
+            .map(|i| format!("?{}", i.saturating_add(2)))
             .collect::<Vec<_>>()
             .join(", ");
         let sql = format!(
@@ -521,13 +574,13 @@ impl Store {
                 let mut payload: Value = serde_json::from_str(&raw)?;
                 check_version(&kind, seq, &payload)?;
                 expand(&conn, &mut payload)?;
-                Ok(Some(Event {
-                    session_id: sid,
-                    seq: u64::try_from(seq).unwrap_or(u64::MAX),
+                Ok(Some(Event::new(
+                    sid,
+                    u64::try_from(seq).unwrap_or(u64::MAX),
                     kind,
                     at,
                     payload,
-                }))
+                )))
             }
         }
     }
@@ -761,9 +814,9 @@ fn expand(conn: &Connection, value: &mut Value) -> Result<(), StoreError> {
 
 fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
-    let mut out = String::with_capacity(bytes.len() * 2);
+    let mut out = String::with_capacity(bytes.len().saturating_mul(2));
     for byte in bytes {
-        let _ = write!(out, "{byte:02x}");
+        write!(out, "{byte:02x}").unwrap_or(());
     }
     out
 }

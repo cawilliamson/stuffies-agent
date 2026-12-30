@@ -292,10 +292,7 @@ pub(crate) fn delete_during_a_turn(world: &mut Spec) {
     world.script = Vec::new();
     world
         .ensure_manager()
-        .start_turn(&sa_core::manager::NewTurn {
-            detach: true,
-            ..sa_core::manager::NewTurn::new(&id, "go")
-        })
+        .start_turn(&sa_core::manager::NewTurn::new(&id, "go").detached())
         .expect("start");
     world.rpc("session.delete", json!({"session_id": id}));
 }

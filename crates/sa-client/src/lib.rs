@@ -23,6 +23,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
 
 /// why a client call failed.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum ClientError {
     /// the socket could not be reached or read.
     #[error("io: {0}")]
@@ -139,11 +140,7 @@ impl Client {
 
     /// performs the mandatory `hello` handshake.
     pub async fn handshake(&mut self, client: &str) -> Result<HelloResult, ClientError> {
-        let params = HelloParams {
-            protocol: PROTOCOL_VERSION,
-            client: client.to_owned(),
-            client_version: DAEMON_VERSION.to_owned(),
-        };
+        let params = HelloParams::new(PROTOCOL_VERSION, client, DAEMON_VERSION);
         let value = self
             .call(
                 "hello",
@@ -186,11 +183,13 @@ impl Client {
         }
         // one deadline for the whole call, not one per read: a daemon that keeps talking must
         // not be able to hold the caller open a frame at a time.
-        let deadline = tokio::time::Instant::now() + self.timeout;
+        let deadline = tokio::time::Instant::now().checked_add(self.timeout);
         loop {
             // read the socket, never the queue: a queued notification is not this call's
             // response, and reading it back from the queue spins forever.
-            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let left = deadline.map_or(self.timeout, |deadline| {
+                deadline.saturating_duration_since(tokio::time::Instant::now())
+            });
             let value = match tokio::time::timeout(left, self.read_frame()).await {
                 Ok(frame) => frame?,
                 Err(_) => {
@@ -221,7 +220,7 @@ impl Client {
 
     /// sends a request without waiting for its response.
     pub async fn request(&mut self, method: &str, params: Value) -> Result<i64, ClientError> {
-        self.next_id += 1;
+        self.next_id = self.next_id.saturating_add(1);
         let id = self.next_id;
         let request = Request::new(Id::Number(id), method, Some(params));
         let line =
@@ -291,7 +290,7 @@ fn answer(value: serde_json::Value) -> Result<Value, ClientError> {
 }
 
 #[cfg(test)]
-#[allow(clippy::expect_used)]
+#[expect(clippy::expect_used, reason = "tests assert by panicking")]
 mod tests {
     use super::*;
     use futures_util::{SinkExt, StreamExt};
@@ -337,7 +336,11 @@ mod tests {
             .next_notification()
             .await
             .expect("queued notification");
-        assert_eq!(queued["method"], "event");
+        assert_eq!(
+            queued.get("method").and_then(Value::as_str),
+            Some("event"),
+            "the notification is kept for rendering"
+        );
     }
 
     /// a daemon that stops answering must not hold the caller for ever: every method replies
@@ -391,12 +394,12 @@ mod tests {
             .await
             .expect("the late answer is kept")
             .expect("a frame");
-        assert_eq!(late["result"]["late"], serde_json::json!(true));
+        assert_eq!(late.pointer("/result/late"), Some(&serde_json::json!(true)));
     }
 }
 
 #[cfg(test)]
-#[allow(clippy::expect_used, clippy::panic)]
+#[expect(clippy::expect_used, reason = "tests assert by panicking")]
 mod build_tests {
     use super::*;
     use futures_util::{SinkExt, StreamExt};

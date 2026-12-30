@@ -4,6 +4,7 @@
 //! something visible changed, so an idle session costs nothing.
 
 pub mod app;
+pub mod clock;
 pub mod term;
 pub mod ui;
 
@@ -124,9 +125,9 @@ impl Frame {
             drawn: 0,
             // the first frame is always due: otherwise the screen stays blank for one
             // interval before anything appears.
-            last: std::time::Instant::now()
+            last: crate::clock::now()
                 .checked_sub(FRAME_INTERVAL)
-                .unwrap_or_else(std::time::Instant::now),
+                .unwrap_or_else(crate::clock::now),
             forced: false,
         }
     }
@@ -147,7 +148,7 @@ impl Frame {
         terminal: &mut Terminal<B>,
         app: &mut App,
     ) -> std::io::Result<()> {
-        let now = std::time::Instant::now();
+        let now = crate::clock::now();
         let revision = app.revision();
         if !self.due(now, revision) {
             return Ok(());
@@ -167,17 +168,19 @@ struct Restore {
 impl Drop for Restore {
     fn drop(&mut self) {
         if self.enhanced {
-            let _ = crossterm::execute!(
+            crossterm::execute!(
                 std::io::stdout(),
                 crossterm::event::PopKeyboardEnhancementFlags
-            );
+            )
+            .unwrap_or(());
         }
-        let _ = crossterm::terminal::disable_raw_mode();
-        let _ = crossterm::execute!(
+        crossterm::terminal::disable_raw_mode().unwrap_or(());
+        crossterm::execute!(
             std::io::stdout(),
             crossterm::event::DisableMouseCapture,
             LeaveAlternateScreen
-        );
+        )
+        .unwrap_or(());
     }
 }
 
@@ -208,7 +211,10 @@ pub fn draw<B: ratatui::backend::Backend>(
 /// in this one window; `session` only says which tab to land on.
 // the editor holds an `Rc` clipboard, so the app is not `Send` and neither is this future.
 // it is awaited by the one task that owns the terminal, never spawned.
-#[allow(clippy::future_not_send)]
+#[expect(
+    clippy::future_not_send,
+    reason = "the tui editor holds an rc clipboard, so this future runs on the main task and is never spawned"
+)]
 pub async fn run(daemons: &mut Daemons, session: Option<String>, new: bool) -> Result<(), String> {
     crossterm::terminal::enable_raw_mode().map_err(|e| e.to_string())?;
     crossterm::execute!(
@@ -229,11 +235,12 @@ pub async fn run(daemons: &mut Daemons, session: Option<String>, new: bool) -> R
         use std::io::Write as _;
         let mut file = std::fs::File::create(path).ok();
         if let Some(file) = file.as_mut() {
-            let _ = writeln!(
+            writeln!(
                 file,
                 "supports_keyboard_enhancement: {:?}",
                 crossterm::terminal::supports_keyboard_enhancement()
-            );
+            )
+            .unwrap_or(());
         }
     }
     let enhanced = crossterm::execute!(
@@ -252,8 +259,8 @@ pub async fn run(daemons: &mut Daemons, session: Option<String>, new: bool) -> R
     // rather than a key, so crossterm drops it; what matters is what arrives afterwards.
     {
         use std::io::Write as _;
-        let _ = std::io::stdout().write_all(b"\x1b[?u");
-        let _ = std::io::stdout().flush();
+        std::io::stdout().write_all(b"\x1b[?u").unwrap_or(());
+        std::io::stdout().flush().unwrap_or(());
     }
     let _restore = Restore { enhanced };
 
@@ -282,7 +289,6 @@ struct Startup {
 }
 
 /// loads every attached daemon's models, projects and sessions, and picks a landing session.
-#[allow(clippy::future_not_send)]
 async fn startup(
     daemons: &mut Daemons,
     session: Option<String>,
@@ -333,7 +339,6 @@ async fn startup(
 }
 
 /// the session the window lands on, making one for a project when there is none.
-#[allow(clippy::future_not_send)]
 async fn landing_session(
     daemons: &mut Daemons,
     rows: &[(Daemon, Value)],
@@ -380,7 +385,10 @@ async fn landing_session(
 /// the interaction itself, over a terminal and an event source the caller supplies. a test
 /// drives this with a test backend and a scripted key stream, which is the only way to reach
 /// the loop without owning a tty.
-#[allow(clippy::future_not_send)]
+#[expect(
+    clippy::future_not_send,
+    reason = "the tui editor holds an rc clipboard, so this future runs on the main task and is never spawned"
+)]
 async fn run_with<S, B>(
     daemons: &mut Daemons,
     session: Option<String>,
@@ -514,7 +522,7 @@ where
                 if let Some(path) = &keylog {
                     use std::io::Write as _;
                     if let Ok(mut file) = std::fs::OpenOptions::new().append(true).open(path) {
-                        let _ = writeln!(file, "{key:?}");
+                        writeln!(file, "{key:?}").unwrap_or(());
                     }
                 }
                 action = app.on_key(key);
@@ -552,7 +560,7 @@ where
         frame
             .render(terminal, &mut app)
             .map_err(|e| e.to_string())?;
-        let _ = std::io::stdout().flush();
+        std::io::stdout().flush().unwrap_or(());
     }
     Ok(())
 }
@@ -601,7 +609,10 @@ fn close_deleted_project_tabs(app: &mut app::App, daemon: Daemon, key: &str) {
 
 /// starts a fresh session on `daemon` after deleting the last project its window was showing:
 /// the first remaining project, or a new `personal/default` when the host has none.
-#[allow(clippy::future_not_send)]
+#[expect(
+    clippy::future_not_send,
+    reason = "the tui editor holds an rc clipboard, so this future runs on the main task and is never spawned"
+)]
 async fn fresh_session_after_delete(
     client: &mut Client,
     app: &mut app::App,
@@ -636,7 +647,10 @@ async fn fresh_session_after_delete(
 }
 
 /// the project actions, which all speak to a daemon about projects.
-#[allow(clippy::future_not_send)]
+#[expect(
+    clippy::future_not_send,
+    reason = "the tui editor holds an rc clipboard, so this future runs on the main task and is never spawned"
+)]
 async fn apply_project_action(
     daemons: &mut Daemons,
     app: &mut App,
@@ -763,7 +777,7 @@ async fn apply_project_action(
                             name,
                             url: trimmed,
                             stage: "starting".to_owned(),
-                            started: std::time::Instant::now(),
+                            started: crate::clock::now(),
                         });
                         app.touch();
                     }
@@ -809,7 +823,10 @@ async fn apply_project_action(
 }
 
 /// the queue actions: editing, dropping and taking back messages waiting for the turn.
-#[allow(clippy::future_not_send)]
+#[expect(
+    clippy::future_not_send,
+    reason = "the tui editor holds an rc clipboard, so this future runs on the main task and is never spawned"
+)]
 async fn apply_queue_action(
     daemons: &mut Daemons,
     app: &mut App,
@@ -869,7 +886,14 @@ async fn apply_queue_action(
 
 /// runs one action against the attached daemons. everything that can take time on the wire
 /// lives here, so the event loop reads as input, action, frame.
-#[allow(clippy::future_not_send, clippy::too_many_lines)]
+#[expect(
+    clippy::future_not_send,
+    reason = "the tui editor holds an rc clipboard, so this future runs on the main task and is never spawned"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the flow reads top to bottom without an artificial split"
+)]
 async fn apply_action(
     daemons: &mut Daemons,
     app: &mut App,
@@ -950,7 +974,7 @@ async fn apply_action(
             let cwd = tab_cwd(&*app);
             if let Some(client) = daemons.client(which) {
                 // a closed session comes back before it can be shown.
-                let _ = rpc(client, "session.restore", json!({"session_id": id})).await;
+                drop(rpc(client, "session.restore", json!({"session_id": id})).await);
                 if let Some(index) = app.tabs.iter().position(|tab| tab.session == id) {
                     app.switch_tab(index);
                 } else if let Err(err) = sync_tabs(client, app, fallback_model, &cwd, which).await {
@@ -974,12 +998,12 @@ async fn apply_action(
             if let Some(client) = daemons.client(which) {
                 if let Some(closed) = app.close_tab() {
                     // a closed tab is retired, not parked: sessions are tabs, not history.
-                    let _ = rpc(client, "session.delete", json!({"session_id": closed})).await;
+                    drop(rpc(client, "session.delete", json!({"session_id": closed})).await);
                 } else {
                     // the last tab: retire it and let the strip refill, rather than
                     // leaving the window with nothing to type into.
                     let previous = app.tab().session.clone();
-                    let _ = rpc(client, "session.delete", json!({"session_id": previous})).await;
+                    drop(rpc(client, "session.delete", json!({"session_id": previous})).await);
                     if let Err(err) = sync_tabs(client, app, fallback_model, &cwd, which).await {
                         app.tab_mut().push(app::Role::Error, err);
                     }
@@ -1076,7 +1100,10 @@ async fn model_catalog(client: &mut Client) -> Vec<(String, app::ServedModel)> {
 
 /// refreshes every attached daemon's projects and groups, so the group picker can show
 /// both hosts.
-#[allow(clippy::future_not_send)]
+#[expect(
+    clippy::future_not_send,
+    reason = "the tui editor holds an rc clipboard, so this future runs on the main task and is never spawned"
+)]
 async fn refresh_all_projects(daemons: &mut Daemons, app: &mut App) {
     let attached = app.daemons.clone();
     for which in attached {
@@ -1128,7 +1155,6 @@ async fn list_projects(
 ///
 /// the daemon skips the update when local changes are pending, so this never overwrites
 /// work in progress; a failure is reported without blocking the switch into the project.
-#[allow(clippy::future_not_send)]
 async fn sync_project(client: &mut Client, key: &str) -> Option<String> {
     let (group, name) = key.split_once('/').unwrap_or((key, key));
     let update = match client
@@ -1157,7 +1183,10 @@ async fn sync_project(client: &mut Client, key: &str) -> Option<String> {
 }
 
 /// changes the active tab to a project on its own daemon.
-#[allow(clippy::future_not_send)]
+#[expect(
+    clippy::future_not_send,
+    reason = "the tui editor holds an rc clipboard, so this future runs on the main task and is never spawned"
+)]
 async fn set_project(client: &mut Client, app: &mut App, daemon: Daemon, key: &str, path: &str) {
     let update = sync_project(client, key).await;
     let sid = app.tab().session.clone();
@@ -1190,7 +1219,10 @@ async fn set_project(client: &mut Client, app: &mut App, daemon: Daemon, key: &s
 /// enters a project from the picker: an empty tab is repointed (or replaced when the
 /// project is on the other daemon), a tab that already has a conversation gets a new tab
 /// for the chosen project so its work is not lost.
-#[allow(clippy::future_not_send)]
+#[expect(
+    clippy::future_not_send,
+    reason = "the tui editor holds an rc clipboard, so this future runs on the main task and is never spawned"
+)]
 async fn enter_project(
     client: &mut Client,
     app: &mut App,
@@ -1258,7 +1290,10 @@ async fn create_session(client: &mut Client, cwd: &str) -> Result<String, String
 /// fills one tab from a session row: its directory, model, effort, title and history, then
 /// subscribes it. a tab that already exists is left alone. `daemon` is the host the row came
 /// from: it decides which connection the history is read over, and where the tab's files are.
-#[allow(clippy::future_not_send)]
+#[expect(
+    clippy::future_not_send,
+    reason = "the tui editor holds an rc clipboard, so this future runs on the main task and is never spawned"
+)]
 async fn open_tab(
     client: &mut Client,
     app: &mut App,
@@ -1344,12 +1379,14 @@ async fn open_tab(
             tab.touch();
         }
     }
-    let _ = rpc(
-        client,
-        "events.subscribe",
-        json!({"session_id": id, "from_seq": 0}),
-    )
-    .await;
+    drop(
+        rpc(
+            client,
+            "events.subscribe",
+            json!({"session_id": id, "from_seq": 0}),
+        )
+        .await,
+    );
 }
 
 /// how many events one replay page asks for.
@@ -1358,7 +1395,10 @@ const REPLAY_PAGE: usize = 5000;
 /// brings the strip in line with one daemon: a session created anywhere becomes a tab, a
 /// deleted one loses its tab, and the window never ends up with no tabs at all. the other
 /// daemon's tabs are left exactly as they are.
-#[allow(clippy::future_not_send)]
+#[expect(
+    clippy::future_not_send,
+    reason = "the tui editor holds an rc clipboard, so this future runs on the main task and is never spawned"
+)]
 async fn sync_tabs(
     client: &mut Client,
     app: &mut App,
@@ -1391,7 +1431,10 @@ async fn sync_tabs(
 
 /// replaces the active tab with a session on `path` on `daemon`: reusing the session already
 /// working there or making a fresh one.
-#[allow(clippy::future_not_send)]
+#[expect(
+    clippy::future_not_send,
+    reason = "the tui editor holds an rc clipboard, so this future runs on the main task and is never spawned"
+)]
 async fn replace_active_tab_with_project(
     client: &mut Client,
     app: &mut App,
@@ -1464,14 +1507,17 @@ const RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// calls the daemon with a deadline, so a stalled daemon cannot freeze the interface.
 /// takes the queue back into the editor, and interrupts the turn when asked.
-#[allow(clippy::future_not_send)]
+#[expect(
+    clippy::future_not_send,
+    reason = "the tui editor holds an rc clipboard, so this future runs on the main task and is never spawned"
+)]
 async fn take_back(client: &mut Client, app: &mut App, cancel: bool) {
     let sid = app.tab().session.clone();
     if let Some(texts) = take_back_queue(client, &sid).await {
         restore_queue(app, &texts);
     }
     if cancel {
-        let _ = rpc(client, "turn.cancel", json!({"session_id": sid})).await;
+        drop(rpc(client, "turn.cancel", json!({"session_id": sid})).await);
     }
 }
 
@@ -1502,7 +1548,10 @@ async fn take_back_queue(client: &mut Client, session_id: &str) -> Option<Vec<St
 
 /// takes one queued message back into the editor: dropped on the daemon, then handed to the
 /// composer, where it can be changed and sent again.
-#[allow(clippy::future_not_send)]
+#[expect(
+    clippy::future_not_send,
+    reason = "the tui editor holds an rc clipboard, so this future runs on the main task and is never spawned"
+)]
 async fn edit_queued(client: &mut Client, app: &mut App, index: usize) {
     let Some((kind, local)) = app.tab().queue_position(index) else {
         return;
@@ -1521,7 +1570,10 @@ async fn edit_queued(client: &mut Client, app: &mut App, index: usize) {
 }
 
 /// drops one queued message and nothing else.
-#[allow(clippy::future_not_send)]
+#[expect(
+    clippy::future_not_send,
+    reason = "the tui editor holds an rc clipboard, so this future runs on the main task and is never spawned"
+)]
 async fn drop_selected(client: &mut Client, app: &App, index: usize) {
     if let Some((kind, local)) = app.tab().queue_position(index) {
         let sid = app.tab().session.clone();
@@ -1582,7 +1634,7 @@ pub fn render(app: &App, width: u16) -> Vec<Line<'static>> {
 }
 
 #[cfg(test)]
-#[allow(clippy::expect_used)]
+#[expect(clippy::expect_used, reason = "tests assert by panicking")]
 mod tests {
     use super::*;
 
@@ -1631,7 +1683,7 @@ mod tests {
 }
 
 #[cfg(test)]
-#[allow(clippy::expect_used)]
+#[expect(clippy::expect_used, reason = "tests assert by panicking")]
 mod daemon_tests {
     use super::*;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -2710,7 +2762,10 @@ mod daemon_tests {
 }
 
 /// lists, opens or switches projects for the active tab's daemon.
-#[allow(clippy::future_not_send)]
+#[expect(
+    clippy::future_not_send,
+    reason = "the tui editor holds an rc clipboard, so this future runs on the main task and is never spawned"
+)]
 async fn project_command(
     client: &mut Client,
     app: &mut App,
@@ -2770,7 +2825,10 @@ async fn project_command(
 }
 
 /// runs one slash command. returns true when the operator asked to quit.
-#[allow(clippy::future_not_send)]
+#[expect(
+    clippy::future_not_send,
+    reason = "the tui editor holds an rc clipboard, so this future runs on the main task and is never spawned"
+)]
 async fn run_command(
     client: &mut Client,
     app: &mut App,
@@ -2784,7 +2842,7 @@ async fn run_command(
     let sid = app.tab().session.clone();
     match name {
         "/cancel" => {
-            let _ = rpc(client, "turn.cancel", json!({"session_id": sid})).await;
+            drop(rpc(client, "turn.cancel", json!({"session_id": sid})).await);
         }
         "/project" | "/projects" => project_command(client, app, name, arg, daemon).await?,
         "/effort" if arg.is_empty() => {
@@ -3045,7 +3103,10 @@ fn answer(empty: &str, rows: &[String]) -> String {
 /// sets the session's reasoning effort on the daemon, and says so in the transcript. the
 /// view only follows a change the daemon accepted, so it never shows a level a turn will
 /// not use.
-#[allow(clippy::future_not_send)]
+#[expect(
+    clippy::future_not_send,
+    reason = "the tui editor holds an rc clipboard, so this future runs on the main task and is never spawned"
+)]
 async fn set_effort(client: &mut Client, app: &mut App, level: &str) {
     let sid = app.tab().session.clone();
     match rpc(
@@ -3067,7 +3128,10 @@ async fn set_effort(client: &mut Client, app: &mut App, level: &str) {
 
 /// points the session at another model. a model the daemon refuses leaves the view on the
 /// one it is really using.
-#[allow(clippy::future_not_send)]
+#[expect(
+    clippy::future_not_send,
+    reason = "the tui editor holds an rc clipboard, so this future runs on the main task and is never spawned"
+)]
 async fn set_model(client: &mut Client, app: &mut App, model: &str) {
     let sid = app.tab().session.clone();
     match rpc(
@@ -3089,7 +3153,10 @@ async fn set_model(client: &mut Client, app: &mut App, model: &str) {
 
 /// sends a prompt: steers the running turn if there is one, otherwise starts a new
 /// turn. returns true when the text went to the turn that was already running.
-#[allow(clippy::future_not_send)]
+#[expect(
+    clippy::future_not_send,
+    reason = "the tui editor holds an rc clipboard, so this future runs on the main task and is never spawned"
+)]
 async fn send_prompt(client: &mut Client, app: &mut App, prompt: &str) -> Result<bool, String> {
     let sid = app.tab().session.clone();
     // a bare dot means "carry on": it carries the interrupted answer forward instead of
@@ -3152,7 +3219,10 @@ async fn send_prompt(client: &mut Client, app: &mut App, prompt: &str) -> Result
 }
 
 /// applies one notification from the daemon it came from to the view.
-#[allow(clippy::future_not_send)]
+#[expect(
+    clippy::future_not_send,
+    reason = "the tui editor holds an rc clipboard, so this future runs on the main task and is never spawned"
+)]
 async fn apply_frame(
     client: &mut Client,
     app: &mut App,
@@ -3261,29 +3331,42 @@ async fn apply_frame(
 
 /// sends the operator's keystrokes to the daemon's shell. no reply is waited on: a terminal
 /// that waited for a round trip per key would feel like lag.
-#[allow(clippy::future_not_send)]
+#[expect(
+    clippy::future_not_send,
+    reason = "the tui editor holds an rc clipboard, so this future runs on the main task and is never spawned"
+)]
 async fn send_term_input(client: &mut Client, app: &App, bytes: Vec<u8>) {
     let Some(term) = &app.term else { return };
     let data = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &bytes);
-    let _ = client
-        .request("term.input", json!({"term_id": term.id, "data": data}))
-        .await;
+    drop(
+        client
+            .request("term.input", json!({"term_id": term.id, "data": data}))
+            .await,
+    );
 }
 
 /// leaves the terminal and stops the shell behind it.
-#[allow(clippy::future_not_send)]
+#[expect(
+    clippy::future_not_send,
+    reason = "the tui editor holds an rc clipboard, so this future runs on the main task and is never spawned"
+)]
 async fn close_term(client: &mut Client, app: &mut App) {
     if let Some(term) = app.term.take() {
-        let _ = client
-            .request("term.close", json!({"term_id": term.id}))
-            .await;
+        drop(
+            client
+                .request("term.close", json!({"term_id": term.id}))
+                .await,
+        );
     }
     app.touch();
 }
 
 /// tells the daemon the size of the terminal the client is drawing, when it changed. the
 /// screen is resized with it, so the two never disagree about where a line wraps.
-#[allow(clippy::future_not_send)]
+#[expect(
+    clippy::future_not_send,
+    reason = "the tui editor holds an rc clipboard, so this future runs on the main task and is never spawned"
+)]
 async fn sync_term_size(client: &mut Client, app: &mut App) {
     let Some(term) = app.term.as_mut() else {
         return;
@@ -3294,11 +3377,13 @@ async fn sync_term_size(client: &mut Client, app: &mut App) {
         return;
     }
     let id = term.id.clone();
-    let _ = client
-        .request(
-            "term.resize",
-            json!({"term_id": id, "cols": cols, "rows": rows}),
-        )
-        .await;
+    drop(
+        client
+            .request(
+                "term.resize",
+                json!({"term_id": id, "cols": cols, "rows": rows}),
+            )
+            .await,
+    );
     app.touch();
 }

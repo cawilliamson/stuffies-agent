@@ -35,17 +35,16 @@ pub fn estimate(text: &str) -> f32 {
 /// the same figure rounded up to whole tokens, for display.
 #[must_use]
 pub fn estimate_rounded(text: &str) -> u64 {
-    #[allow(
+    #[expect(
         clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        clippy::cast_precision_loss
+        reason = "token estimate is a display figure; precision loss is acceptable"
     )]
+    #[expect(clippy::cast_sign_loss, reason = "counts are never negative")]
     let tokens = estimate(text).ceil().max(0.0) as u64;
     tokens
 }
 
 #[cfg(test)]
-#[allow(clippy::float_cmp, clippy::unwrap_used)]
 mod tests {
     use super::*;
 

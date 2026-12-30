@@ -105,8 +105,11 @@ impl Loose {
         let id = gix_object::compute_hash(HASH, kind, body)
             .map_err(|err| WorkspaceError::Git(err.to_string()))?;
         let hex = id.to_string();
-        let dir = self.dir.join("objects").join(&hex[..2]);
-        let path = dir.join(&hex[2..]);
+        let Some((dir_name, file_name)) = hex.split_at_checked(2) else {
+            return Err(WorkspaceError::Git(format!("object id {hex} is too short")));
+        };
+        let dir = self.dir.join("objects").join(dir_name);
+        let path = dir.join(file_name);
         // the id is the content, so an object already at that name is the object we were
         // about to write.
         if path.is_file() {
@@ -132,7 +135,10 @@ impl Loose {
     /// the kind and content of one object, or `None` when the store does not hold it.
     pub fn read(&self, id: ObjectId) -> Result<Option<(Kind, Vec<u8>)>, WorkspaceError> {
         let hex = id.to_string();
-        let path = self.dir.join("objects").join(&hex[..2]).join(&hex[2..]);
+        let Some((dir_name, file_name)) = hex.split_at_checked(2) else {
+            return Ok(None);
+        };
+        let path = self.dir.join("objects").join(dir_name).join(file_name);
         let file = match fs::File::open(&path) {
             Ok(file) => file,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -156,12 +162,18 @@ fn split_header(raw: &[u8]) -> Result<(Kind, &[u8]), WorkspaceError> {
         .iter()
         .position(|byte| *byte == 0)
         .ok_or_else(|| corrupt("no terminator"))?;
-    let header = std::str::from_utf8(&raw[..end]).map_err(|_| corrupt("not utf-8"))?;
+    let header_bytes = raw.get(..end).ok_or_else(|| corrupt("no header"))?;
+    let header =
+        std::str::from_utf8(header_bytes).map_err(|err| corrupt(&format!("not utf-8: {err}")))?;
     let (kind, size) = header.split_once(' ').ok_or_else(|| corrupt("no size"))?;
     let kind =
         Kind::from_bytes(kind.as_bytes()).map_err(|err| WorkspaceError::Git(err.to_string()))?;
-    let size: usize = size.parse().map_err(|_| corrupt("size is not a number"))?;
-    let body = &raw[end + 1..];
+    let size: usize = size
+        .parse()
+        .map_err(|err| corrupt(&format!("size is not a number: {err}")))?;
+    let body = raw
+        .get(end.saturating_add(1)..)
+        .ok_or_else(|| corrupt("no body"))?;
     if body.len() != size {
         return Err(corrupt("size does not match the content"));
     }

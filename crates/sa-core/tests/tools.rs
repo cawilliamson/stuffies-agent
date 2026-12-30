@@ -1,6 +1,10 @@
 //! tool execution against a real filesystem, through the rig-tools built-ins and the
 //! sa-specific additions.
-#![allow(clippy::expect_used, clippy::panic)]
+#![expect(
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    reason = "tests assert by panicking"
+)]
 
 use sa_core::agent::ToolExecutor;
 use sa_core::llm::ToolCall;
@@ -12,11 +16,7 @@ fn registry(workspace: &std::path::Path) -> ToolRegistry {
 }
 
 fn call(name: &str, args: &serde_json::Value) -> ToolCall {
-    ToolCall {
-        id: "c1".to_owned(),
-        name: name.to_owned(),
-        arguments: args.to_string(),
-    }
+    ToolCall::new("c1".to_owned(), name.to_owned(), args.to_string())
 }
 
 fn workspace() -> tempfile::TempDir {
@@ -391,7 +391,7 @@ fn numbered(count: usize) -> String {
 
     let mut body = String::new();
     for n in 1..=count {
-        let _ = writeln!(body, "line {n}");
+        writeln!(body, "line {n}").unwrap_or(());
     }
     body
 }
@@ -681,7 +681,7 @@ async fn a_search_that_stopped_says_so() {
     let reg = registry(dir.path());
     let body = (0..300).fold(String::new(), |mut out, n| {
         use std::fmt::Write as _;
-        let _ = writeln!(out, "needle {n}");
+        writeln!(out, "needle {n}").unwrap_or(());
         out
     });
     std::fs::write(dir.path().join("many.txt"), body).expect("write");

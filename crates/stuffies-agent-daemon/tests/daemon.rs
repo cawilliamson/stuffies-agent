@@ -1,5 +1,9 @@
 //! behaviour tests for the v1.0 daemon skeleton.
-#![allow(clippy::expect_used, clippy::panic)]
+#![expect(
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    reason = "tests assert by panicking"
+)]
 
 use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;

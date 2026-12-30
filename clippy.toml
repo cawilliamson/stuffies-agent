@@ -3,8 +3,17 @@
 # keep lint suggestions within the declared minimum supported rust version.
 msrv = "1.98"
 
+# a bool parameter is unreadable at the call site (`parse(true)`) and cannot grow a
+# third mode; prefer a two-variant enum or two methods.
+max-fn-params-bools = 0
+
 # calls that are almost always a mistake here.
 disallowed-methods = [
-  { path = "std::process::exit", reason = "return an exit code from main; exit skips destructors" },
+  { path = "futures_executor::block_on", reason = "blocks the runtime; await on the current task" },
   { path = "std::env::set_var", reason = "unsound once the runtime is multi-threaded" },
+  { path = "std::process::exit", reason = "return an exit code from main; exit skips destructors" },
+  { path = "std::thread::sleep", reason = "blocks the runtime; use tokio::time::sleep" },
+  { path = "std::time::Instant::now", reason = "wall clock in logic; take a clock seam instead" },
+  { path = "std::time::SystemTime::now", reason = "wall clock in logic; take a clock seam instead" },
+  { path = "tokio::task::block_in_place", reason = "blocks a runtime worker" },
 ]

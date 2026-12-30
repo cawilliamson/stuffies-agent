@@ -3,7 +3,11 @@
 //! run it in the terminal you use: `cargo run -p sa-tui --example keyprobe`, then press
 //! shift+enter. a `modifiers: SHIFT` line means the terminal reports it; a bare enter means
 //! it cannot, and ctrl+j is the newline that always works.
-#![allow(clippy::expect_used, clippy::print_stderr)]
+#![expect(
+    clippy::expect_used,
+    clippy::print_stderr,
+    reason = "examples are probes that print and panic"
+)]
 use crossterm::event::{Event, KeyboardEnhancementFlags, PushKeyboardEnhancementFlags};
 
 fn main() {

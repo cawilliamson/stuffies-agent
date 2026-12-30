@@ -1,5 +1,9 @@
 //! end-to-end tests for the v1.0 cli client.
-#![allow(clippy::expect_used, clippy::panic)]
+#![expect(
+    clippy::expect_used,
+    clippy::panic,
+    reason = "tests assert by panicking"
+)]
 
 use std::io::{BufRead, BufReader, Read as _, Write};
 use std::path::PathBuf;
@@ -32,7 +36,10 @@ struct Daemon {
 
 impl Daemon {
     // the child is waited on in `Drop`, which clippy's zombie_processes lint cannot see.
-    #[allow(clippy::zombie_processes)]
+    #[expect(
+        clippy::zombie_processes,
+        reason = "the child is waited on in Drop, which the lint cannot see"
+    )]
     fn start() -> Self {
         let dir = tempfile::tempdir().expect("tempdir");
         let socket = dir.path().join("daemon.sock");

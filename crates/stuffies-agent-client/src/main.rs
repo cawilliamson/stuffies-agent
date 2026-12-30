@@ -1,7 +1,11 @@
 //! the `sa` binary. every subcommand is a disposable client of the daemon, except `daemon`.
 //!
 //! this is the user-facing program: it is the one place allowed to write to the terminal.
-#![allow(clippy::print_stderr, clippy::print_stdout)]
+#![expect(
+    clippy::print_stderr,
+    clippy::print_stdout,
+    reason = "the client binary writes to the terminal"
+)]
 
 mod cli;
 mod commands;
@@ -170,7 +174,7 @@ async fn proxy_stdio() -> Result<(), String> {
 }
 
 #[cfg(test)]
-#[allow(clippy::expect_used)]
+#[expect(clippy::expect_used, reason = "tests assert by panicking")]
 mod tests {
     use super::*;
 

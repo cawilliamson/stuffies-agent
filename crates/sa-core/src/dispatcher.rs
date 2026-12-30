@@ -6,7 +6,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
 use sa_proto::error::{code, RpcError};
 use sa_proto::rpc::{
@@ -62,9 +62,7 @@ impl ConnState {
 /// unique per process start, even when two daemons start in the same nanosecond.
 fn new_instance_id() -> String {
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_nanos());
+    let nanos = crate::clock::now_nanos();
     let seq = NEXT.fetch_add(1, Ordering::Relaxed);
     format!("{}-{nanos}-{seq}", std::process::id())
 }
@@ -83,7 +81,7 @@ impl Dispatcher {
     #[must_use]
     pub fn new(manager: Arc<Manager>) -> Self {
         Self {
-            started: Instant::now(),
+            started: crate::clock::now(),
             instance_id: new_instance_id(),
             terms: Arc::new(term::Hub::new(Arc::clone(&manager))),
             manager,
@@ -207,26 +205,26 @@ impl Dispatcher {
 
         conn.handshaken = true;
         conn.client = Some(params.client);
-        Ok(json!(HelloResult {
-            protocol: PROTOCOL_VERSION,
-            version: DAEMON_VERSION.to_owned(),
-            build_rev: sa_proto::BUILD_REV.to_owned(),
-            instance_id: self.instance_id.clone(),
-        }))
+        Ok(json!(HelloResult::new(
+            PROTOCOL_VERSION,
+            DAEMON_VERSION,
+            sa_proto::BUILD_REV,
+            self.instance_id.clone(),
+        )))
     }
 
     // uniform with every other dispatch arm: the caller expects a Result.
-    #[allow(clippy::unnecessary_wraps)]
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "uniform with every other dispatch arm: callers expect a Result"
+    )]
     fn ping(&self) -> Result<Value, RpcError> {
-        Ok(json!(PingResult {
-            version: DAEMON_VERSION.to_owned(),
-            build_rev: sa_proto::BUILD_REV.to_owned(),
-            uptime_seconds: self.uptime_seconds(),
-            sessions: self
-                .manager
-                .list_sessions(false)
-                .map_or(0, |s| s.len() as u64),
-        }))
+        Ok(json!(PingResult::new(
+            DAEMON_VERSION,
+            self.uptime_seconds(),
+            self.manager.list_sessions().map_or(0, |s| s.len() as u64),
+            sa_proto::BUILD_REV,
+        )))
     }
 
     fn session_create(&self, conn: &ConnState, params: &Value) -> Result<Value, RpcError> {
@@ -240,16 +238,16 @@ impl Dispatcher {
 
     fn session_list(&self, params: &Value) -> Result<Value, RpcError> {
         let params: ListSessionsParams = if params.is_null() {
-            ListSessionsParams {
-                include_deleted: false,
-            }
+            ListSessionsParams::default()
         } else {
             parse(params)?
         };
-        let sessions = self
-            .manager
-            .list_sessions(params.include_deleted)
-            .map_err(crate::manager::ManagerError::into_rpc)?;
+        let sessions = if params.include_deleted {
+            self.manager.list_sessions_including_deleted()
+        } else {
+            self.manager.list_sessions()
+        }
+        .map_err(crate::manager::ManagerError::into_rpc)?;
         Ok(json!(sessions))
     }
 
@@ -499,7 +497,10 @@ impl Dispatcher {
         Ok(json!({}))
     }
 
-    #[allow(clippy::unnecessary_wraps)]
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "uniform with every other dispatch arm: callers expect a Result"
+    )]
     fn model_list(&self) -> Result<Value, RpcError> {
         let models = self.manager.models();
         Ok(json!(models
@@ -516,7 +517,9 @@ impl Dispatcher {
                 });
                 // absent when the endpoint did not say, so a client shows no guess.
                 if let Some(limit) = context_limit {
-                    entry["context_limit"] = json!(limit);
+                    if let Some(object) = entry.as_object_mut() {
+                        object.insert("context_limit".to_owned(), json!(limit));
+                    }
                 }
                 entry
             })
@@ -558,7 +561,10 @@ impl Dispatcher {
         Ok(json!(status))
     }
 
-    #[allow(clippy::unnecessary_wraps)]
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "uniform with every other dispatch arm: callers expect a Result"
+    )]
     fn project_list(&self) -> Result<Value, RpcError> {
         let projects: Vec<Value> = self
             .manager
@@ -657,7 +663,10 @@ impl Dispatcher {
         }))
     }
 
-    #[allow(clippy::unnecessary_wraps)]
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "uniform with every other dispatch arm: callers expect a Result"
+    )]
     fn lsp_list(&self) -> Result<Value, RpcError> {
         Ok(json!({
             "servers": self
@@ -680,7 +689,10 @@ impl Dispatcher {
         }))
     }
 
-    #[allow(clippy::unnecessary_wraps)]
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "uniform with every other dispatch arm: callers expect a Result"
+    )]
     fn mcp_list(&self) -> Result<Value, RpcError> {
         Ok(json!(self
             .manager

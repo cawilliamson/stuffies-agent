@@ -1,6 +1,10 @@
 //! the context window and the effort levels must come from the endpoint, never from a
 //! guess baked into this build.
-#![allow(clippy::expect_used, clippy::panic)]
+#![expect(
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    reason = "tests assert by panicking"
+)]
 
 use std::sync::{Arc, Mutex};
 
@@ -16,27 +20,25 @@ fn manager_with(dir: &std::path::Path, models: Vec<ModelInfo>) -> Arc<Manager> {
         Arc::new(ScriptedProvider::new(Vec::<Vec<ScriptEvent>>::new()));
     Arc::new(Manager::new(
         store,
-        Arc::new(ManagerConfig {
-            host_fingerprint: "test-host".to_owned(),
-            provider,
-            max_tokens: None,
-            lock_dir: dir.join("locks"),
-            checkpoint_dir: dir.join("checkpoints"),
-            spill_dir: dir.join("spill"),
-            projects_dir: dir
-                .parent()
-                .and_then(std::path::Path::parent)
-                .map_or_else(|| dir.to_path_buf(), std::path::Path::to_path_buf),
-            context_dir: dir.join("context"),
-            turn_timeout_secs: 30,
-            aux_budget_secs: 5,
-            tool_timeout_secs: 600,
-            models: Arc::new(Mutex::new(models)),
-            mcp: Arc::new(sa_core::mcp::Hub::empty()),
-            lsp: Arc::new(sa_core::lsp::Hub::new()),
-            // no gate: these scenarios are not about the goal loop.
-            gate: None,
-        }),
+        Arc::new(
+            ManagerConfig::new("test-host".to_owned(), provider)
+                .with_max_tokens(None)
+                .with_lock_dir(dir.join("locks"))
+                .with_checkpoint_dir(dir.join("checkpoints"))
+                .with_spill_dir(dir.join("spill"))
+                .with_projects_dir(
+                    dir.parent()
+                        .and_then(std::path::Path::parent)
+                        .map_or_else(|| dir.to_path_buf(), std::path::Path::to_path_buf),
+                )
+                .with_context_dir(dir.join("context"))
+                .with_turn_timeout_secs(30)
+                .with_tool_timeout_secs(600)
+                .with_aux_budget_secs(5)
+                .with_models(Arc::new(Mutex::new(models)))
+                .with_mcp(Arc::new(sa_core::mcp::Hub::empty()))
+                .with_lsp(Arc::new(sa_core::lsp::Hub::new())),
+        ),
     ))
 }
 
@@ -46,19 +48,15 @@ fn manager(dir: &std::path::Path, models: Vec<ModelInfo>) -> Arc<Manager> {
 
 /// the same model, with the level its endpoint defaults to.
 fn model_defaulting_to(id: &str, effort: &str) -> ModelInfo {
-    ModelInfo {
-        default_effort: Some(effort.to_owned()),
-        ..model(id, None, &[])
-    }
+    model(id, None, &[]).with_default_effort(effort.to_owned())
 }
 
 fn model(id: &str, context_limit: Option<u64>, efforts: &[&str]) -> ModelInfo {
-    ModelInfo {
-        id: id.to_owned(),
+    ModelInfo::new(
+        id.to_owned(),
         context_limit,
-        effort_levels: efforts.iter().map(|effort| (*effort).to_owned()).collect(),
-        default_effort: None,
-    }
+        efforts.iter().map(|effort| (*effort).to_owned()).collect(),
+    )
 }
 
 #[test]
@@ -194,7 +192,7 @@ fn a_session_reports_the_effort_a_turn_will_use() {
         .store()
         .set_session_effort(&created.session_id, "")
         .expect("clear");
-    let listed = manager.list_sessions(false).expect("list");
+    let listed = manager.list_sessions().expect("list");
     assert_eq!(listed[0].effort.as_deref(), Some("medium"));
 }
 
@@ -504,27 +502,25 @@ fn manager_scripted(
     let provider: Arc<dyn Provider> = scripted.clone();
     let manager = Arc::new(Manager::new(
         store,
-        Arc::new(ManagerConfig {
-            host_fingerprint: "test-host".to_owned(),
-            provider,
-            max_tokens: None,
-            lock_dir: dir.join("locks"),
-            checkpoint_dir: dir.join("checkpoints"),
-            spill_dir: dir.join("spill"),
-            projects_dir: dir
-                .parent()
-                .and_then(std::path::Path::parent)
-                .map_or_else(|| dir.to_path_buf(), std::path::Path::to_path_buf),
-            context_dir: dir.join("context"),
-            turn_timeout_secs: 30,
-            aux_budget_secs: 5,
-            tool_timeout_secs: 600,
-            models: Arc::new(Mutex::new(models)),
-            mcp: Arc::new(sa_core::mcp::Hub::empty()),
-            lsp: Arc::new(sa_core::lsp::Hub::new()),
-            // no gate: these scenarios are not about the goal loop.
-            gate: None,
-        }),
+        Arc::new(
+            ManagerConfig::new("test-host".to_owned(), provider)
+                .with_max_tokens(None)
+                .with_lock_dir(dir.join("locks"))
+                .with_checkpoint_dir(dir.join("checkpoints"))
+                .with_spill_dir(dir.join("spill"))
+                .with_projects_dir(
+                    dir.parent()
+                        .and_then(std::path::Path::parent)
+                        .map_or_else(|| dir.to_path_buf(), std::path::Path::to_path_buf),
+                )
+                .with_context_dir(dir.join("context"))
+                .with_turn_timeout_secs(30)
+                .with_tool_timeout_secs(600)
+                .with_aux_budget_secs(5)
+                .with_models(Arc::new(Mutex::new(models)))
+                .with_mcp(Arc::new(sa_core::mcp::Hub::empty()))
+                .with_lsp(Arc::new(sa_core::lsp::Hub::new())),
+        ),
     ));
     (manager, scripted)
 }

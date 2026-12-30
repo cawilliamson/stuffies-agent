@@ -24,6 +24,7 @@ use crate::manager::Manager;
 
 /// why a terminal request failed.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum TermError {
     /// the pty could not be opened or written to.
     #[error("terminal: {0}")]
@@ -118,7 +119,10 @@ impl Hub {
             .map_err(|err| TermError::Io(err.to_string()))?;
         let killer = child.clone_killer();
 
-        let id = format!("term-{}", self.next.fetch_add(1, Ordering::Relaxed) + 1);
+        let id = format!(
+            "term-{}",
+            self.next.fetch_add(1, Ordering::Relaxed).saturating_add(1)
+        );
         let terminal = Arc::new(Terminal {
             writer: Mutex::new(writer),
             master: Mutex::new(pair.master),
@@ -139,7 +143,8 @@ impl Hub {
                 match reader.read(&mut buf) {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
-                        let data = base64::engine::general_purpose::STANDARD.encode(&buf[..n]);
+                        let data = base64::engine::general_purpose::STANDARD
+                            .encode(buf.get(..n).unwrap_or_default());
                         manager.notify(
                             conn,
                             "term.output",
@@ -193,7 +198,7 @@ impl Hub {
     pub fn close(&self, id: &str) -> Result<(), TermError> {
         let terminal = self.terminal(id)?;
         if let Ok(mut killer) = terminal.killer.lock() {
-            let _ = killer.kill();
+            drop(killer.kill());
         }
         if let Ok(mut terms) = self.terms.lock() {
             terms.remove(id);
@@ -216,7 +221,7 @@ impl Hub {
             for id in &ids {
                 if let Some(term) = terms.remove(id) {
                     if let Ok(mut killer) = term.killer.lock() {
-                        let _ = killer.kill();
+                        drop(killer.kill());
                     }
                 }
             }
@@ -299,7 +304,7 @@ pub fn decode(data: &str) -> Result<Vec<u8>, RpcError> {
 }
 
 #[cfg(test)]
-#[allow(clippy::expect_used)]
+#[expect(clippy::expect_used, reason = "tests assert by panicking")]
 mod tests {
     use super::*;
 

@@ -48,7 +48,12 @@ fn compaction_policy(limit: u64) -> CompactionPolicy {
         tracked: TRACKED.to_vec(),
         ..CompactionPolicy::default()
     };
-    policy.summarizer.limits.reserve = policy.summarizer.limits.reserve.min(limit / 4);
+    #[expect(
+        clippy::integer_division,
+        reason = "a quarter of the token limit; the divisor is the constant 4"
+    )]
+    let quarter = limit / 4;
+    policy.summarizer.limits.reserve = policy.summarizer.limits.reserve.min(quarter);
     policy
 }
 
@@ -88,6 +93,7 @@ fn nearest_level(levels: &[String], wanted: &str) -> String {
 
 /// why a manager operation failed.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum ManagerError {
     /// the store refused the operation.
     #[error("store: {0}")]
@@ -117,6 +123,7 @@ fn not_found(id: &str) -> RpcError {
 }
 
 /// the manager's dependencies and limits.
+#[non_exhaustive]
 pub struct ManagerConfig {
     /// a stable fingerprint of this host, for owner fencing.
     pub host_fingerprint: String,
@@ -157,13 +164,183 @@ pub struct ManagerConfig {
     pub gate: Option<Gate>,
 }
 
+impl ManagerConfig {
+    /// a config for `host_fingerprint` with sensible defaults and no provider-specific
+    /// limits set; the `with_*` methods override what a deployment cares about.
+    #[must_use]
+    pub fn new(host_fingerprint: impl Into<String>, provider: Arc<dyn Provider>) -> Self {
+        Self {
+            host_fingerprint: host_fingerprint.into(),
+            provider,
+            max_tokens: None,
+            lock_dir: PathBuf::new(),
+            checkpoint_dir: PathBuf::new(),
+            spill_dir: PathBuf::new(),
+            projects_dir: PathBuf::new(),
+            context_dir: PathBuf::new(),
+            turn_timeout_secs: 1800,
+            tool_timeout_secs: 600,
+            aux_budget_secs: 30,
+            models: Arc::new(Mutex::new(Vec::new())),
+            mcp: Arc::new(crate::mcp::Hub::empty()),
+            lsp: Arc::new(crate::lsp::Hub::new()),
+            gate: None,
+        }
+    }
+
+    /// the cap on output tokens per model call.
+    #[must_use]
+    pub const fn with_max_tokens(mut self, max_tokens: Option<u64>) -> Self {
+        self.max_tokens = max_tokens;
+        self
+    }
+
+    /// the directory holding the per-workspace lock files.
+    #[must_use]
+    pub fn with_lock_dir(mut self, lock_dir: impl Into<PathBuf>) -> Self {
+        self.lock_dir = lock_dir.into();
+        self
+    }
+
+    /// where checkpoints live. outside the workspace, always.
+    #[must_use]
+    pub fn with_checkpoint_dir(mut self, checkpoint_dir: impl Into<PathBuf>) -> Self {
+        self.checkpoint_dir = checkpoint_dir.into();
+        self
+    }
+
+    /// where tool output too long for the context is kept whole.
+    #[must_use]
+    pub fn with_spill_dir(mut self, spill_dir: impl Into<PathBuf>) -> Self {
+        self.spill_dir = spill_dir.into();
+        self
+    }
+
+    /// the root every session directory must live under.
+    #[must_use]
+    pub fn with_projects_dir(mut self, projects_dir: impl Into<PathBuf>) -> Self {
+        self.projects_dir = projects_dir.into();
+        self
+    }
+
+    /// the context root.
+    #[must_use]
+    pub fn with_context_dir(mut self, context_dir: impl Into<PathBuf>) -> Self {
+        self.context_dir = context_dir.into();
+        self
+    }
+
+    /// the deadline in seconds for one turn.
+    #[must_use]
+    pub const fn with_turn_timeout_secs(mut self, turn_timeout_secs: u64) -> Self {
+        self.turn_timeout_secs = turn_timeout_secs;
+        self
+    }
+
+    /// the deadline in seconds for one tool call.
+    #[must_use]
+    pub const fn with_tool_timeout_secs(mut self, tool_timeout_secs: u64) -> Self {
+        self.tool_timeout_secs = tool_timeout_secs;
+        self
+    }
+
+    /// how long an auxiliary model call may take before it is abandoned.
+    #[must_use]
+    pub const fn with_aux_budget_secs(mut self, aux_budget_secs: u64) -> Self {
+        self.aux_budget_secs = aux_budget_secs;
+        self
+    }
+
+    /// what the endpoint reports it serves, shared with a background refresher.
+    #[must_use]
+    pub fn with_models(mut self, models: Arc<Mutex<Vec<crate::llm::ModelInfo>>>) -> Self {
+        self.models = models;
+        self
+    }
+
+    /// the mcp servers this daemon reached.
+    #[must_use]
+    pub fn with_mcp(mut self, mcp: Arc<crate::mcp::Hub>) -> Self {
+        self.mcp = mcp;
+        self
+    }
+
+    /// the language servers this daemon started.
+    #[must_use]
+    pub fn with_lsp(mut self, lsp: Arc<crate::lsp::Hub>) -> Self {
+        self.lsp = lsp;
+        self
+    }
+
+    /// the verification command the workspace runs, when it has one.
+    #[must_use]
+    pub fn with_gate(mut self, gate: Option<Gate>) -> Self {
+        self.gate = gate;
+        self
+    }
+}
+
 /// a workspace's own verification command, and the line it prints when it passed.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Gate {
     /// the shell command the workspace runs to prove itself.
     pub command: String,
     /// the line the command prints when it passed.
     pub ok_line: String,
+}
+
+impl Gate {
+    /// the verification command and the line that proves it passed.
+    #[must_use]
+    pub fn new(command: impl Into<String>, ok_line: impl Into<String>) -> Self {
+        Self {
+            command: command.into(),
+            ok_line: ok_line.into(),
+        }
+    }
+}
+
+/// whether a turn runs detached from the client that asked for it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Detach {
+    /// the client holds its connection open for the turn.
+    Attached,
+    /// the turn runs without a client connection.
+    Detached,
+}
+
+impl Detach {
+    const fn is_detached(self) -> bool {
+        matches!(self, Self::Detached)
+    }
+}
+
+/// where a turn start came from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TurnOrigin {
+    /// a client asked for the turn.
+    Client,
+    /// a queued follow-up or goal nudge started after the previous turn ended.
+    Queue,
+}
+
+/// which queue a queued message goes to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QueueKind {
+    /// delivered between model round-trips.
+    Steering,
+    /// delivered after the running turn finishes.
+    FollowUp,
+}
+
+/// how a turn ended, for deciding whether a goal keeps going.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TurnEnd {
+    /// the turn reached its own end.
+    Completed,
+    /// a cancel, timeout or failure ended it early.
+    Interrupted,
 }
 
 struct Subscription {
@@ -194,10 +371,7 @@ struct Queue {
 
 impl Queue {
     fn state(&self) -> sa_proto::session::QueueState {
-        sa_proto::session::QueueState {
-            steering: self.steering.clone(),
-            follow_up: self.follow_up.clone(),
-        }
+        sa_proto::session::QueueState::new(self.steering.clone(), self.follow_up.clone())
     }
 }
 
@@ -216,6 +390,7 @@ struct Inner {
 
 /// what the goal loop knows about a session, read back from its own log.
 #[derive(Debug, Clone, Default, serde::Serialize)]
+#[non_exhaustive]
 pub struct GoalStatus {
     /// whether the goal loop is running.
     pub active: bool,
@@ -231,6 +406,7 @@ pub struct GoalStatus {
 
 /// what a caller asks a turn to be.
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub struct NewTurn<'a> {
     /// the session to run in.
     pub session_id: &'a str,
@@ -262,6 +438,41 @@ impl<'a> NewTurn<'a> {
             continue_final: false,
         }
     }
+
+    /// continue the last assistant message rather than answering a new prompt.
+    #[must_use]
+    pub const fn continuing_final(mut self) -> Self {
+        self.continue_final = true;
+        self
+    }
+
+    /// run without holding a client connection open.
+    #[must_use]
+    pub const fn detached(mut self) -> Self {
+        self.detach = true;
+        self
+    }
+
+    /// the client that asked, when one did.
+    #[must_use]
+    pub const fn with_client(mut self, client: &'a str) -> Self {
+        self.client = Some(client);
+        self
+    }
+
+    /// attach images to the prompt.
+    #[must_use]
+    pub const fn with_images(mut self, images: &'a [sa_proto::session::ImageAttachment]) -> Self {
+        self.images = images;
+        self
+    }
+
+    /// carry on from the interrupted turn with this id.
+    #[must_use]
+    pub const fn resumed_from(mut self, turn_id: &'a str) -> Self {
+        self.resumed_from = Some(turn_id);
+        self
+    }
 }
 
 /// one turn's inputs, as the task that runs it needs them.
@@ -281,7 +492,7 @@ struct TurnRun {
     model: String,
     effort: String,
     cancel: Arc<AtomicBool>,
-    detach: bool,
+    detach: Detach,
     continue_final: bool,
 }
 
@@ -318,9 +529,12 @@ impl Manager {
     }
 
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, Inner>, ManagerError> {
-        self.inner
-            .lock()
-            .map_err(|_| ManagerError::Rpc(RpcError::new(code::INTERNAL_ERROR, "manager lock")))
+        self.inner.lock().map_err(|err| {
+            ManagerError::Rpc(RpcError::new(
+                code::INTERNAL_ERROR,
+                format!("manager lock: {err}"),
+            ))
+        })
     }
 
     // ---- connections ------------------------------------------------
@@ -329,7 +543,7 @@ impl Manager {
     pub fn register_connection(&self) -> Result<(u64, mpsc::Receiver<Value>), ManagerError> {
         let (tx, rx) = mpsc::channel(CLIENT_QUEUE);
         let mut inner = self.lock()?;
-        inner.next_conn += 1;
+        inner.next_conn = inner.next_conn.saturating_add(1);
         let id = inner.next_conn;
         inner.conns.insert(id, tx);
         Ok((id, rx))
@@ -461,13 +675,10 @@ impl Manager {
 
         // what the model will be given for this directory, recorded so the operator can
         // see it rather than guess.
-        let _ = self.announce_context(&id, &row.cwd);
+        drop(self.announce_context(&id, &row.cwd));
 
         self.announce_sessions();
-        Ok(CreateSessionResult {
-            session_id: id,
-            seq,
-        })
+        Ok(CreateSessionResult::new(id, seq))
     }
 
     /// what the endpoint reports it serves. may be empty until discovery succeeds.
@@ -610,12 +821,21 @@ impl Manager {
             .map(|model| model.unwrap_or_else(|| self.default_model()))
     }
 
-    /// every session summary, with the effort a turn would actually use.
-    pub fn list_sessions(
-        &self,
-        include_deleted: bool,
-    ) -> Result<Vec<SessionSummary>, ManagerError> {
-        let mut sessions = self.store.list_sessions(include_deleted)?;
+    /// every live session summary, with the effort a turn would actually use.
+    pub fn list_sessions(&self) -> Result<Vec<SessionSummary>, ManagerError> {
+        let sessions = self.store.list_sessions()?;
+        Ok(self.with_effective_effort(sessions))
+    }
+
+    /// every session summary including deleted ones, with the effort a turn would use.
+    pub fn list_sessions_including_deleted(&self) -> Result<Vec<SessionSummary>, ManagerError> {
+        let sessions = self.store.list_sessions_including_deleted()?;
+        Ok(self.with_effective_effort(sessions))
+    }
+
+    /// fills in the effort each session would use, so a listing shows what the next turn
+    /// would do rather than a blank.
+    fn with_effective_effort(&self, mut sessions: Vec<SessionSummary>) -> Vec<SessionSummary> {
         for session in &mut sessions {
             // the effort a turn will actually use, not a blank where none was stored: the
             // turn falls back to the daemon's default model, so the listing has to as well
@@ -628,7 +848,7 @@ impl Manager {
                 session.effort = Some(self.default_effort_for(&model));
             }
         }
-        Ok(sessions)
+        sessions
     }
 
     /// resolves a directory to a real path inside the project root, refusing anything else.
@@ -761,7 +981,7 @@ impl Manager {
     pub fn delete_group(&self, group: &str) -> Result<(), crate::project::ProjectError> {
         let path = self.config.projects_dir.join(group);
         let canonical = std::fs::canonicalize(&path).unwrap_or(path);
-        let sessions = self.list_sessions(false).map_err(|err| {
+        let sessions = self.list_sessions().map_err(|err| {
             crate::project::ProjectError::Io(std::io::Error::other(err.to_string()))
         })?;
         let in_use = sessions
@@ -792,7 +1012,7 @@ impl Manager {
             .unwrap_or_else(|_| self.config.projects_dir.clone());
         let path = crate::project::project_path(&root, group, name);
         let path = std::fs::canonicalize(&path).unwrap_or(path);
-        let sessions = self.list_sessions(false).map_err(|err| {
+        let sessions = self.list_sessions().map_err(|err| {
             crate::project::ProjectError::Io(std::io::Error::other(err.to_string()))
         })?;
         let affected: Vec<String> = sessions
@@ -839,7 +1059,7 @@ impl Manager {
         self.store.set_session_cwd(id, &path)?;
         self.append(id, kinds::SESSION_CWD, &json!({"cwd": path}))?;
         // the directory changed, so what applies to it changed too.
-        let _ = self.announce_context(id, &path);
+        drop(self.announce_context(id, &path));
         Ok(path)
     }
 
@@ -990,13 +1210,8 @@ impl Manager {
 
     /// token totals for the session, summed from the log.
     pub fn usage(&self, id: &str) -> Result<Usage, ManagerError> {
-        let mut usage = Usage {
-            prompt_tokens: 0,
-            completion_tokens: 0,
-            cached_tokens: 0,
-            // the endpoint prices nothing, so nothing is claimed: absent, not zero.
-            cost_micros: None,
-        };
+        // the endpoint prices nothing, so nothing is claimed: absent, not zero.
+        let mut usage = Usage::new(0, 0, 0, None);
         // the whole log, a page at a time. one window of the newest events silently
         // under-reported a session that ran past it.
         let mut from_seq = 0;
@@ -1010,12 +1225,17 @@ impl Manager {
                 let Some(u) = event.payload.get("usage") else {
                     continue;
                 };
-                usage.prompt_tokens += u.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(0);
-                usage.completion_tokens += u
-                    .get("completion_tokens")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                usage.cached_tokens += u.get("cached_tokens").and_then(Value::as_u64).unwrap_or(0);
+                usage.prompt_tokens = usage
+                    .prompt_tokens
+                    .saturating_add(u.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(0));
+                usage.completion_tokens = usage.completion_tokens.saturating_add(
+                    u.get("completion_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                );
+                usage.cached_tokens = usage
+                    .cached_tokens
+                    .saturating_add(u.get("cached_tokens").and_then(Value::as_u64).unwrap_or(0));
             }
             if !more {
                 break;
@@ -1040,12 +1260,7 @@ impl Manager {
         };
         let (events, more) = self.store.events_since(session_id, from_seq, limit)?;
         let next_seq = events.last().map_or(from_seq, |e| e.seq);
-        Ok(AttachResult {
-            session: row.summary(),
-            events,
-            more,
-            next_seq,
-        })
+        Ok(AttachResult::new(row.summary(), events, more, next_seq))
     }
 
     /// a page of the session's events, bounded by seq and count.
@@ -1060,11 +1275,7 @@ impl Manager {
             .store
             .events_between(session_id, from_seq, to_seq, limit)?;
         let next_seq = events.last().map_or(from_seq, |e| e.seq);
-        Ok(ReplayResult {
-            events,
-            more,
-            next_seq,
-        })
+        Ok(ReplayResult::new(events, more, next_seq))
     }
 
     /// subscribes a connection to a session's events, returning the subscription id.
@@ -1075,7 +1286,7 @@ impl Manager {
         exclude_kinds: Vec<String>,
     ) -> Result<u64, ManagerError> {
         let mut inner = self.lock()?;
-        inner.next_sub += 1;
+        inner.next_sub = inner.next_sub.saturating_add(1);
         let id = inner.next_sub;
         inner.subs.insert(
             id,
@@ -1102,18 +1313,22 @@ impl Manager {
         self: &Arc<Self>,
         request: &NewTurn<'_>,
     ) -> Result<TurnStartResult, ManagerError> {
-        self.start_turn_queued(request, false)
+        self.start_turn_queued(request, TurnOrigin::Client)
     }
 
     fn start_turn_queued(
         self: &Arc<Self>,
         request: &NewTurn<'_>,
-        from_queue: bool,
+        origin: TurnOrigin,
     ) -> Result<TurnStartResult, ManagerError> {
         let session_id = request.session_id;
         let prompt = request.prompt;
         let images = request.images;
-        let detach = request.detach;
+        let detach = if request.detach {
+            Detach::Detached
+        } else {
+            Detach::Attached
+        };
         let Some(row) = self.store.get_session(session_id)? else {
             return Err(ManagerError::Rpc(not_found(session_id)));
         };
@@ -1144,7 +1359,7 @@ impl Manager {
         {
             let mut inner = self.lock()?;
             if inner.turns.contains_key(session_id)
-                || (!from_queue && inner.starting.contains(session_id))
+                || (origin == TurnOrigin::Client && inner.starting.contains(session_id))
             {
                 return Err(ManagerError::Rpc(RpcError::new(
                     code::SESSION_BUSY,
@@ -1177,16 +1392,18 @@ impl Manager {
                 "images": images,
                 "model": model,
                 "effort": effort,
-                "detach": detach,
+                "detach": detach.is_detached(),
             });
-            if let Some(client) = request.client {
-                payload["client"] = json!(client);
-            }
-            if let Some(resumed_from) = request.resumed_from {
-                payload["resumed_from"] = json!(resumed_from);
-            }
-            if request.continue_final {
-                payload["continue_final"] = json!(true);
+            if let Some(object) = payload.as_object_mut() {
+                if let Some(client) = request.client {
+                    object.insert("client".to_owned(), json!(client));
+                }
+                if let Some(resumed_from) = request.resumed_from {
+                    object.insert("resumed_from".to_owned(), json!(resumed_from));
+                }
+                if request.continue_final {
+                    object.insert("continue_final".to_owned(), json!(true));
+                }
             }
             payload
         });
@@ -1226,7 +1443,7 @@ impl Manager {
                 .await;
         });
 
-        Ok(TurnStartResult { turn_id, seq })
+        Ok(TurnStartResult::new(turn_id, seq))
     }
 
     // the turn's inputs are independent, so they travel as one value rather than as a list
@@ -1253,7 +1470,7 @@ impl Manager {
 
         // an unattended turn never starts without a checkpoint. taken under the gate, so the
         // snapshot is of a tree no other session is halfway through writing.
-        if detach {
+        if detach.is_detached() {
             let _held = match self.gate.acquire(&workspace).await {
                 Ok(guard) => Some(guard),
                 Err(err) => {
@@ -1269,17 +1486,17 @@ impl Manager {
                 seq,
             ) {
                 Ok(checkpoint) => {
-                    let _ = self.append(
+                    drop(self.append(
                         &session_id,
                         kinds::CHECKPOINT,
                         &crate::workspace::checkpoint_payload(&checkpoint),
-                    );
-                    let _ = crate::workspace::prune_checkpoints(
+                    ));
+                    drop(crate::workspace::prune_checkpoints(
                         &workspace,
                         &self.config.checkpoint_dir,
                         &session_id,
                         10,
-                    );
+                    ));
                 }
                 Err(err) => {
                     tracing::warn!(%err, "checkpoint failed");
@@ -1385,11 +1602,14 @@ impl Manager {
                 // a window the endpoint never advertised is absent, not null: a client
                 // that reads null shows a limit it was never told.
                 if let Some(limit) = self.context_limit(&model) {
-                    payload["context"]["limit"] = json!(limit);
+                    if let Some(context) = payload.get_mut("context").and_then(Value::as_object_mut)
+                    {
+                        context.insert("limit".to_owned(), json!(limit));
+                    }
                 }
-                let _ = self.append(&session_id, kinds::TURN_COMPLETED, &payload);
+                drop(self.append(&session_id, kinds::TURN_COMPLETED, &payload));
                 // a queued follow-up continues the session as its next turn.
-                self.continue_with_follow_up(&session_id, detach, true);
+                self.continue_with_follow_up(&session_id, detach, TurnEnd::Completed);
             }
             Err(err) => {
                 self.fail_turn(&session_id, &turn_id, started_seq, detach, &err.to_string());
@@ -1408,31 +1628,36 @@ impl Manager {
         session_id: &str,
         turn_id: &str,
         started_seq: u64,
-        detach: bool,
+        detach: Detach,
         cause: &str,
     ) {
         // a turn abandoned mid-call announced a call it never closed: every request gets
         // exactly one terminal event, or a replay shows a call that never ended.
         self.close_pending_calls(session_id, started_seq, turn_id, cause);
-        let _ = self.append(
+        drop(self.append(
             session_id,
             kinds::TURN_INTERRUPTED,
             &json!({"turn_id": turn_id, "cause": cause}),
-        );
-        self.continue_with_follow_up(session_id, detach, false);
+        ));
+        self.continue_with_follow_up(session_id, detach, TurnEnd::Interrupted);
     }
 
     /// hands a message to the turn that is already running, rather than refusing it.
     pub fn steer(&self, session_id: &str, prompt: &str) -> Result<(), ManagerError> {
-        self.enqueue(session_id, prompt, false)
+        self.enqueue(session_id, prompt, QueueKind::Steering)
     }
 
     /// queues a message for after the running turn finishes.
     pub fn follow_up(&self, session_id: &str, prompt: &str) -> Result<(), ManagerError> {
-        self.enqueue(session_id, prompt, true)
+        self.enqueue(session_id, prompt, QueueKind::FollowUp)
     }
 
-    fn enqueue(&self, session_id: &str, prompt: &str, follow_up: bool) -> Result<(), ManagerError> {
+    fn enqueue(
+        &self,
+        session_id: &str,
+        prompt: &str,
+        queue_kind: QueueKind,
+    ) -> Result<(), ManagerError> {
         let state = {
             let mut inner = self.lock()?;
             if !inner.turns.contains_key(session_id) {
@@ -1445,10 +1670,9 @@ impl Manager {
                 )));
             }
             let queue = inner.queues.entry(session_id.to_owned()).or_default();
-            if follow_up {
-                queue.follow_up.push(prompt.to_owned());
-            } else {
-                queue.steering.push(prompt.to_owned());
+            match queue_kind {
+                QueueKind::Steering => queue.steering.push(prompt.to_owned()),
+                QueueKind::FollowUp => queue.follow_up.push(prompt.to_owned()),
             }
             queue.state()
         };
@@ -1530,8 +1754,8 @@ impl Manager {
         };
         // the delivery is the record: a replay puts the message in the transcript at the
         // point the model actually saw it, not at the point it was typed.
-        let _ = self.append(session_id, kinds::TURN_STEERED, &json!({"prompt": prompt}));
-        let _ = self.append(session_id, kinds::TURN_QUEUED, &json!(state));
+        drop(self.append(session_id, kinds::TURN_STEERED, &json!({"prompt": prompt})));
+        drop(self.append(session_id, kinds::TURN_QUEUED, &json!(state)));
         Some(prompt)
     }
 
@@ -1568,7 +1792,7 @@ impl Manager {
         // about the queue from this event: without it a delivered message stays on screen as
         // though it were still waiting.
         if let Some(state) = state {
-            let _ = self.append(session_id, kinds::TURN_QUEUED, &json!(state));
+            drop(self.append(session_id, kinds::TURN_QUEUED, &json!(state)));
         }
         next
     }
@@ -1578,18 +1802,18 @@ impl Manager {
     /// `completed` says whether the turn actually finished. a cancel, a timeout or a failed
     /// checkpoint is not a reason to press on with a goal, so a nudge is only queued after a
     /// turn that ran to its own end.
-    fn continue_with_follow_up(self: &Arc<Self>, session_id: &str, detach: bool, completed: bool) {
-        if completed {
+    fn continue_with_follow_up(self: &Arc<Self>, session_id: &str, detach: Detach, end: TurnEnd) {
+        if end == TurnEnd::Completed {
             if let Some(nudge) = self.nudge_goal(session_id) {
-                let _ = self.enqueue(session_id, &nudge, true);
+                drop(self.enqueue(session_id, &nudge, QueueKind::FollowUp));
             }
         }
         if let Some(prompt) = self.settle_turn(session_id) {
             let turn = NewTurn {
-                detach,
+                detach: detach.is_detached(),
                 ..NewTurn::new(session_id, &prompt)
             };
-            if let Err(err) = self.start_turn_queued(&turn, true) {
+            if let Err(err) = self.start_turn_queued(&turn, TurnOrigin::Queue) {
                 tracing::warn!(%err, %session_id, "queued message could not start a turn");
                 if let Ok(mut inner) = self.lock() {
                     inner.starting.remove(session_id);
@@ -1619,18 +1843,15 @@ impl Manager {
         let starting = self
             .lock()
             .is_ok_and(|inner| inner.starting.contains(session_id));
-        TurnStatus {
-            state: if running.is_some() || starting {
-                "running"
-            } else {
-                "idle"
-            }
-            .to_owned(),
-            since: running
-                .as_ref()
-                .map_or_else(crate::store::now_seconds, |(_, since)| *since),
-            turn_id: running.map(|(turn_id, _)| turn_id),
-        }
+        let state = if running.is_some() || starting {
+            "running"
+        } else {
+            "idle"
+        };
+        let since = running
+            .as_ref()
+            .map_or_else(crate::store::now_seconds, |(_, since)| *since);
+        TurnStatus::new(running.map(|(turn_id, _)| turn_id), state, since)
     }
 
     // ---- goals ------------------------------------------------------
@@ -1667,21 +1888,35 @@ impl Manager {
         let after = |event: &Option<Event>| event.as_ref().is_some_and(|event| event.seq > set.seq);
         let mut status = GoalStatus {
             active: !after(&done) && !after(&stopped),
-            text: set.payload["text"].as_str().unwrap_or_default().to_owned(),
+            text: set
+                .payload
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
             max_iterations: u32::try_from(
-                set.payload["max_iterations"]
-                    .as_u64()
+                set.payload
+                    .get("max_iterations")
+                    .and_then(Value::as_u64)
                     .unwrap_or_else(|| u64::from(Self::GOAL_MAX_NUDGES)),
             )
             .unwrap_or(Self::GOAL_MAX_NUDGES),
             ..GoalStatus::default()
         };
         if let Some(nudge) = nudged.as_ref().filter(|event| event.seq > set.seq) {
-            let spent = nudge.payload["iteration"].as_u64().unwrap_or_default();
+            let spent = nudge
+                .payload
+                .get("iteration")
+                .and_then(Value::as_u64)
+                .unwrap_or_default();
             status.iterations = u32::try_from(spent).unwrap_or(u32::MAX);
         }
         if let Some(done) = done.as_ref().filter(|event| event.seq > set.seq) {
-            status.summary = done.payload["summary"].as_str().map(str::to_owned);
+            status.summary = done
+                .payload
+                .get("summary")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
         }
         Ok(status)
     }
@@ -1730,11 +1965,11 @@ impl Manager {
             return None;
         }
         if status.iterations >= status.max_iterations {
-            let _ = self.append(
+            drop(self.append(
                 session_id,
                 kinds::GOAL_STOPPED,
                 &json!({"reason": "exhausted"}),
-            );
+            ));
             return None;
         }
         let iteration = status.iterations.saturating_add(1);
@@ -1771,9 +2006,11 @@ impl Manager {
         events.iter().any(|event| {
             event.seq > set.seq
                 && event.kind == kinds::TOOL_COMPLETED
-                && event.payload["exit_code"].as_i64() == Some(0)
-                && event.payload["output"]
-                    .as_str()
+                && event.payload.get("exit_code").and_then(Value::as_i64) == Some(0)
+                && event
+                    .payload
+                    .get("output")
+                    .and_then(Value::as_str)
                     .is_some_and(|output| output.contains(&gate.ok_line))
         })
     }
@@ -1969,12 +2206,12 @@ impl Manager {
             })
             .collect();
         let stop = response.finish_reason();
-        let usage = Usage {
-            prompt_tokens: response.usage.input_tokens.unwrap_or(0),
-            completion_tokens: response.usage.output_tokens.unwrap_or(0),
-            cached_tokens: response.usage.cached_input_tokens.unwrap_or(0),
-            cost_micros: None,
-        };
+        let usage = Usage::new(
+            response.usage.input_tokens.unwrap_or(0),
+            response.usage.output_tokens.unwrap_or(0),
+            response.usage.cached_input_tokens.unwrap_or(0),
+            None,
+        );
         // a summary cut off at the output limit is not usable; an empty one changes nothing.
         if matches!(stop, Some(rig_core::completion::FinishReason::Length))
             || summary.trim().is_empty()
@@ -2090,7 +2327,7 @@ impl Manager {
             return;
         };
         for call_id in pending {
-            let _ = self.append(
+            drop(self.append(
                 session_id,
                 kinds::TOOL_FAILED,
                 &json!({
@@ -2099,7 +2336,7 @@ impl Manager {
                     "error": reason,
                     "class": "interrupted",
                 }),
-            );
+            ));
         }
     }
 
@@ -2171,10 +2408,10 @@ fn finished_by(gate: Option<&Gate>) -> String {
 fn nudge_text(gate: Option<&Gate>, goal: &str, iteration: u32, max: u32) -> String {
     let mut out = String::new();
     if iteration > 1 {
-        let _ = write!(out, "Nudge {iteration} of {max}. ");
+        write!(out, "Nudge {iteration} of {max}. ").unwrap_or(());
     }
-    let _ = write!(out, "Keep working on the goal: {goal}\n\n");
-    let _ = writeln!(
+    write!(out, "Keep working on the goal: {goal}\n\n").unwrap_or(());
+    writeln!(
         out,
         "Do not report exploratory progress (\"investigated\", \"explored as far as \
          possible\") as an outcome. Either keep working toward the goal, or -- when it is \
@@ -2182,17 +2419,19 @@ fn nudge_text(gate: Option<&Gate>, goal: &str, iteration: u32, max: u32) -> Stri
          {}. If a blocker makes the goal impossible, call goal_done and say exactly what \
          blocks it.",
         finished_by(gate)
-    );
+    )
+    .unwrap_or(());
     if iteration > 1 {
         out.push_str(
             "If the same approach has already failed, change it rather than repeating it.\n",
         );
     }
     if max.saturating_sub(iteration) <= 2 {
-        let _ = writeln!(
+        writeln!(
             out,
             "The loop stops after {max} nudges; this is one of the last."
-        );
+        )
+        .unwrap_or(());
     }
     out
 }

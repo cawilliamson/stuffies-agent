@@ -3,7 +3,7 @@
 //! the workspace lock exists to keep two writers out of one working tree. held for a whole
 //! turn it serialised the model calls too, so a window with several tabs had exactly one
 //! tab doing anything at all.
-#![allow(clippy::expect_used, clippy::panic)]
+#![expect(clippy::expect_used, reason = "tests assert by panicking")]
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -33,7 +33,7 @@ impl Provider for BarrierProvider {
         let (tx, rx) = mpsc::channel(8);
         tokio::spawn(async move {
             barrier.wait().await;
-            let _ = tx.send(done("stop", 1, 1, 0)).await;
+            tx.send(done("stop", 1, 1, 0)).await.unwrap_or(());
         });
         model_from_receiver(model, rx)
     }
@@ -43,26 +43,26 @@ fn manager(root: &std::path::Path, provider: Arc<dyn Provider>) -> Arc<Manager> 
     let store = Store::open(&root.join("sa.db")).expect("store");
     Arc::new(Manager::new(
         store,
-        Arc::new(ManagerConfig {
-            host_fingerprint: "test-host".to_owned(),
-            provider,
-            max_tokens: None,
-            lock_dir: root.join("locks"),
-            checkpoint_dir: root.join("checkpoints"),
-            spill_dir: root.join("spill"),
-            projects_dir: root
-                .parent()
-                .and_then(std::path::Path::parent)
-                .map_or_else(|| root.to_path_buf(), std::path::Path::to_path_buf),
-            context_dir: root.join("context"),
-            turn_timeout_secs: 30,
-            aux_budget_secs: 5,
-            tool_timeout_secs: 600,
-            models: Arc::new(std::sync::Mutex::new(Vec::new())),
-            mcp: Arc::new(sa_core::mcp::Hub::empty()),
-            lsp: Arc::new(sa_core::lsp::Hub::new()),
-            gate: None,
-        }),
+        Arc::new(
+            ManagerConfig::new("test-host".to_owned(), provider)
+                .with_max_tokens(None)
+                .with_lock_dir(root.join("locks"))
+                .with_checkpoint_dir(root.join("checkpoints"))
+                .with_spill_dir(root.join("spill"))
+                .with_projects_dir(
+                    root.parent()
+                        .and_then(std::path::Path::parent)
+                        .map_or_else(|| root.to_path_buf(), std::path::Path::to_path_buf),
+                )
+                .with_context_dir(root.join("context"))
+                .with_turn_timeout_secs(30)
+                .with_tool_timeout_secs(600)
+                .with_aux_budget_secs(5)
+                .with_models(Arc::new(std::sync::Mutex::new(Vec::new())))
+                .with_mcp(Arc::new(sa_core::mcp::Hub::empty()))
+                .with_lsp(Arc::new(sa_core::lsp::Hub::new()))
+                .with_gate(None),
+        ),
     ))
 }
 
@@ -162,22 +162,22 @@ async fn a_read_runs_while_a_write_holds_the_workspace() {
     );
     let held = gate.acquire(&workspace).await.expect("gate");
 
-    let read = ToolCall {
-        id: "c1".to_owned(),
-        name: "read".to_owned(),
-        arguments: json!({"path": "main.rs"}).to_string(),
-    };
+    let read = ToolCall::new(
+        "c1".to_owned(),
+        "read".to_owned(),
+        json!({"path": "main.rs"}).to_string(),
+    );
     let outcome = tokio::time::timeout(Duration::from_secs(5), tools.execute(read))
         .await
         .expect("a read must not wait on the gate")
         .expect("read");
     assert!(outcome.output.contains("fn main()"), "{}", outcome.output);
 
-    let write = ToolCall {
-        id: "c2".to_owned(),
-        name: "write".to_owned(),
-        arguments: json!({"path": "note.txt", "content": "x\n"}).to_string(),
-    };
+    let write = ToolCall::new(
+        "c2".to_owned(),
+        "write".to_owned(),
+        json!({"path": "note.txt", "content": "x\n"}).to_string(),
+    );
     let blocked = tokio::time::timeout(Duration::from_millis(200), tools.execute(write)).await;
     assert!(blocked.is_err(), "a write ran while the workspace was held");
 

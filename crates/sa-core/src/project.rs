@@ -8,6 +8,7 @@ use std::sync::atomic::AtomicBool;
 
 /// why a project operation failed.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum ProjectError {
     /// the group or name is not a safe path component.
     #[error("invalid project name {0:?}: use a plain directory name")]
@@ -37,6 +38,7 @@ pub enum ProjectError {
 
 /// one project, as a group and a name under the projects root.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Project {
     /// the group directory, e.g. `work`.
     pub group: String,
@@ -162,9 +164,9 @@ pub fn count_entries(root: &Path) -> (u64, u64) {
             continue;
         }
         if entry.file_type().is_some_and(|kind| kind.is_dir()) {
-            folders += 1;
+            folders = folders.saturating_add(1);
         } else {
-            files += 1;
+            files = files.saturating_add(1);
         }
     }
     (files, folders)
@@ -229,7 +231,7 @@ pub fn create_with_progress(
     let url = url.map(str::trim).filter(|url| !url.is_empty());
     if let Some(url) = url {
         if let Err(err) = clone_with_progress(url, &path, &mut progress) {
-            let _ = std::fs::remove_dir_all(&path);
+            drop(std::fs::remove_dir_all(&path));
             return Err(err);
         }
     } else {
@@ -303,6 +305,7 @@ pub fn delete(root: &Path, group: &str, name: &str) -> Result<(), ProjectError> 
 
 /// what happened when a project was checked for the latest upstream commit.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Update {
     /// the project is not a git repository, so there is nothing to pull.
     NotRepository,
@@ -517,7 +520,7 @@ fn clone_with_progress(
 }
 
 #[cfg(test)]
-#[allow(clippy::expect_used)]
+#[expect(clippy::expect_used, reason = "tests assert by panicking")]
 mod tests {
     use super::*;
 

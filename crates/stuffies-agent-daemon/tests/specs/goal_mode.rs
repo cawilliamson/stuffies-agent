@@ -90,10 +90,7 @@ pub(crate) async fn a_cancelled_turn_under_a_goal(world: &mut Spec) {
     world.script = Vec::new();
     let manager = world.ensure_manager();
     manager
-        .start_turn(&sa_core::manager::NewTurn {
-            detach: true,
-            ..sa_core::manager::NewTurn::new(&id, "go")
-        })
+        .start_turn(&sa_core::manager::NewTurn::new(&id, "go").detached())
         .expect("start");
     manager.cancel_turn(&id).expect("cancel");
     world.wait_for_idle().await;
@@ -160,10 +157,7 @@ async fn futures_block(world: &mut Spec, prompt: &str) {
     let manager = world.ensure_manager();
     world.feed_script();
     manager
-        .start_turn(&sa_core::manager::NewTurn {
-            detach: true,
-            ..sa_core::manager::NewTurn::new(&id, prompt)
-        })
+        .start_turn(&sa_core::manager::NewTurn::new(&id, prompt).detached())
         .expect("start");
     world.wait_for_idle().await;
 }

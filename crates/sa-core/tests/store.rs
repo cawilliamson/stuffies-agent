@@ -1,5 +1,9 @@
 //! behaviour tests for the event log.
-#![allow(clippy::expect_used, clippy::panic)]
+#![expect(
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    reason = "tests assert by panicking"
+)]
 
 use sa_core::store::{NewSession, Store, BLOB_THRESHOLD};
 use sa_proto::session::SessionState;
@@ -7,16 +11,13 @@ use serde_json::json;
 
 fn session(store: &Store, id: &str) -> sa_core::store::SessionRow {
     store
-        .create_session(&NewSession {
-            id: id.to_owned(),
-            title: "test".to_owned(),
-            cwd: "/tmp".to_owned(),
-            repo_id: None,
-            model: None,
-            effort: None,
-            owner_host: "host".to_owned(),
-            owner_epoch: 0,
-        })
+        .create_session(&NewSession::new(
+            id.to_owned(),
+            "test".to_owned(),
+            "/tmp".to_owned(),
+            "host".to_owned(),
+            0,
+        ))
         .expect("create session")
 }
 
@@ -117,10 +118,10 @@ fn deleted_session_is_hidden_by_default() {
         .set_session_state("s1", SessionState::Deleted)
         .expect("delete");
 
-    let visible = store.list_sessions(false).expect("list");
+    let visible = store.list_sessions().expect("list");
     assert!(visible.is_empty(), "tombstone must be hidden");
 
-    let all = store.list_sessions(true).expect("list");
+    let all = store.list_sessions_including_deleted().expect("list");
     assert_eq!(all.len(), 1);
     assert_eq!(all[0].state, SessionState::Deleted);
 }

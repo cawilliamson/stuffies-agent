@@ -1,6 +1,11 @@
 //! what the model actually receives over http, against a scripted openai-compatible
 //! endpoint: streaming, tool rounds, multiple turns and a long session's history.
-#![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
+#![expect(
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic,
+    reason = "tests assert by panicking"
+)]
 
 mod common;
 
@@ -21,12 +26,7 @@ fn manager_against(endpoint: &str, dir: &Path, context_limit: Option<u64>) -> Ar
     manager_with(
         endpoint,
         dir,
-        vec![ModelInfo {
-            id: MODEL.to_owned(),
-            context_limit,
-            effort_levels: Vec::new(),
-            default_effort: None,
-        }],
+        vec![ModelInfo::new(MODEL.to_owned(), context_limit, Vec::new())],
         None,
     )
 }
@@ -41,26 +41,29 @@ fn manager_with(
     let store = Store::open(&dir.join("sa.db")).expect("store");
     Arc::new(Manager::new(
         store,
-        Arc::new(ManagerConfig {
-            host_fingerprint: "test-host".to_owned(),
-            provider: Arc::new(provider) as Arc<dyn Provider>,
-            max_tokens,
-            lock_dir: dir.join("locks"),
-            checkpoint_dir: dir.join("checkpoints"),
-            spill_dir: dir.join("spill"),
-            projects_dir: dir
-                .parent()
-                .and_then(std::path::Path::parent)
-                .map_or_else(|| dir.to_path_buf(), std::path::Path::to_path_buf),
-            context_dir: dir.join("context"),
-            turn_timeout_secs: 30,
-            aux_budget_secs: 5,
-            tool_timeout_secs: 600,
-            models: Arc::new(Mutex::new(models)),
-            mcp: Arc::new(sa_core::mcp::Hub::empty()),
-            lsp: Arc::new(sa_core::lsp::Hub::new()),
-            gate: None,
-        }),
+        Arc::new(
+            ManagerConfig::new(
+                "test-host".to_owned(),
+                Arc::new(provider) as Arc<dyn Provider>,
+            )
+            .with_lock_dir(dir.join("locks"))
+            .with_checkpoint_dir(dir.join("checkpoints"))
+            .with_spill_dir(dir.join("spill"))
+            .with_projects_dir(
+                dir.parent()
+                    .and_then(std::path::Path::parent)
+                    .map_or_else(|| dir.to_path_buf(), std::path::Path::to_path_buf),
+            )
+            .with_context_dir(dir.join("context"))
+            .with_max_tokens(max_tokens)
+            .with_turn_timeout_secs(30)
+            .with_tool_timeout_secs(600)
+            .with_aux_budget_secs(5)
+            .with_models(Arc::new(Mutex::new(models)))
+            .with_mcp(Arc::new(sa_core::mcp::Hub::empty()))
+            .with_lsp(Arc::new(sa_core::lsp::Hub::new()))
+            .with_gate(None),
+        ),
     ))
 }
 
@@ -273,10 +276,7 @@ async fn a_continued_turn_asks_the_endpoint_to_carry_on_the_answer() {
 
     run_turn(&manager, &session, "write a haiku").await;
     manager
-        .start_turn(&NewTurn {
-            continue_final: true,
-            ..NewTurn::new(&session, ".")
-        })
+        .start_turn(&NewTurn::new(&session, ".").continuing_final())
         .expect("continued turn");
     for _ in 0..500 {
         if manager.turn_status(&session).state == "idle" {
@@ -999,7 +999,8 @@ async fn a_flooding_tool_result_is_capped_and_spilled_on_the_wire() {
         assert!(
             text.contains("30000"),
             "the tail of the output is what is kept: {:?}",
-            &text[text.len().saturating_sub(80)..]
+            text.get(text.len().saturating_sub(80)..)
+                .unwrap_or_default()
         );
     }
     let spill = std::fs::read_dir(dir.path().join("spill")).expect("spill dir");
@@ -1066,16 +1067,13 @@ async fn a_user_image_is_carried_into_later_turns() {
     .await;
     let manager = manager_against(mock.endpoint(), dir.path(), None);
     let session = session(&manager, dir.path());
-    let images = vec![ImageAttachment {
-        media_type: "image/png".to_owned(),
-        data: "QUJD".to_owned(),
-        name: Some("shot.png".to_owned()),
-    }];
+    let images = vec![ImageAttachment::new(
+        "image/png",
+        "QUJD",
+        Some("shot.png".to_owned()),
+    )];
     manager
-        .start_turn(&NewTurn {
-            images: &images,
-            ..NewTurn::new(&session, "look at this")
-        })
+        .start_turn(&NewTurn::new(&session, "look at this").with_images(&images))
         .expect("start");
     for _ in 0..500 {
         if manager.turn_status(&session).state == "idle" {
@@ -1288,18 +1286,14 @@ async fn per_session_model_effort_and_output_cap_reach_the_wire() {
         mock.endpoint(),
         dir.path(),
         vec![
-            ModelInfo {
-                id: "alpha".to_owned(),
-                context_limit: None,
-                effort_levels: vec!["low".to_owned(), "high".to_owned()],
-                default_effort: Some("low".to_owned()),
-            },
-            ModelInfo {
-                id: "beta".to_owned(),
-                context_limit: None,
-                effort_levels: vec!["high".to_owned()],
-                default_effort: Some("high".to_owned()),
-            },
+            ModelInfo::new(
+                "alpha".to_owned(),
+                None,
+                vec!["low".to_owned(), "high".to_owned()],
+            )
+            .with_default_effort("low".to_owned()),
+            ModelInfo::new("beta".to_owned(), None, vec!["high".to_owned()])
+                .with_default_effort("high".to_owned()),
         ],
         Some(512),
     );
@@ -1440,10 +1434,7 @@ async fn a_continued_turn_stops_asking_to_continue_after_a_tool_call_on_the_wire
         )
         .expect("append");
     manager
-        .start_turn(&NewTurn {
-            continue_final: true,
-            ..NewTurn::new(&session, ".")
-        })
+        .start_turn(&NewTurn::new(&session, ".").continuing_final())
         .expect("continued turn");
     for _ in 0..500 {
         if manager.turn_status(&session).state == "idle" {
@@ -1539,12 +1530,7 @@ async fn a_second_compaction_carries_the_previous_summary_on_the_wire() {
     let manager = manager_with(
         mock.endpoint(),
         dir.path(),
-        vec![ModelInfo {
-            id: MODEL.to_owned(),
-            context_limit: Some(4_000),
-            effort_levels: Vec::new(),
-            default_effort: None,
-        }],
+        vec![ModelInfo::new(MODEL.to_owned(), Some(4_000), Vec::new())],
         None,
     );
     let session = session(&manager, dir.path());
@@ -1611,12 +1597,7 @@ async fn a_truncated_summary_is_discarded_and_the_full_history_is_sent() {
     let manager = manager_with(
         mock.endpoint(),
         dir.path(),
-        vec![ModelInfo {
-            id: MODEL.to_owned(),
-            context_limit: Some(4_000),
-            effort_levels: Vec::new(),
-            default_effort: None,
-        }],
+        vec![ModelInfo::new(MODEL.to_owned(), Some(4_000), Vec::new())],
         None,
     );
     let session = session(&manager, dir.path());

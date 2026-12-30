@@ -313,7 +313,7 @@ pub(crate) async fn a_died_summarisation(world: &mut Spec) {
     many_turns(world, 8);
     let id = world.session.clone().expect("a session");
     let manager = world.ensure_manager();
-    let _ = manager.maybe_compact(&id, "small").await;
+    drop(manager.maybe_compact(&id, "small").await);
     world.rendered = Some("survived".to_owned());
 }
 

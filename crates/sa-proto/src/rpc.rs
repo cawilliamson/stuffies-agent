@@ -13,6 +13,7 @@ pub const DAEMON_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// the mandatory `"jsonrpc": "2.0"` member.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct JsonRpc;
 
 impl Serialize for JsonRpc {
@@ -37,6 +38,7 @@ impl<'de> Deserialize<'de> for JsonRpc {
 /// a request identifier. absent on notifications.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
+#[non_exhaustive]
 pub enum Id {
     /// a numeric request id.
     Number(i64),
@@ -46,6 +48,7 @@ pub enum Id {
 
 /// one json-rpc request or notification.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Request {
     /// always `"2.0"`.
     pub jsonrpc: JsonRpc,
@@ -80,6 +83,7 @@ impl Request {
 
 /// one json-rpc response: a result or an error, never both.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Response {
     /// always `"2.0"`.
     pub jsonrpc: JsonRpc,
@@ -137,6 +141,7 @@ impl Response {
 
 /// parameters of the mandatory first message on every connection.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct HelloParams {
     /// the protocol version the client speaks.
     pub protocol: u32,
@@ -146,8 +151,25 @@ pub struct HelloParams {
     pub client_version: String,
 }
 
+impl HelloParams {
+    /// the parameters a client sends to open a connection.
+    #[must_use]
+    pub fn new(
+        protocol: u32,
+        client: impl Into<String>,
+        client_version: impl Into<String>,
+    ) -> Self {
+        Self {
+            protocol,
+            client: client.into(),
+            client_version: client_version.into(),
+        }
+    }
+}
+
 /// the daemon's answer to `hello`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct HelloResult {
     /// the protocol version the daemon speaks.
     pub protocol: u32,
@@ -161,8 +183,27 @@ pub struct HelloResult {
     pub instance_id: String,
 }
 
+impl HelloResult {
+    /// the daemon's answer to a client's `hello`.
+    #[must_use]
+    pub fn new(
+        protocol: u32,
+        version: impl Into<String>,
+        build_rev: impl Into<String>,
+        instance_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            protocol,
+            version: version.into(),
+            build_rev: build_rev.into(),
+            instance_id: instance_id.into(),
+        }
+    }
+}
+
 /// `ping` result. `uptime_seconds` is monotonic daemon uptime, not wall clock.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct PingResult {
     /// the daemon's package version.
     pub version: String,
@@ -175,8 +216,26 @@ pub struct PingResult {
     pub build_rev: String,
 }
 
+impl PingResult {
+    /// the daemon's answer to `ping`.
+    #[must_use]
+    pub fn new(
+        version: impl Into<String>,
+        uptime_seconds: u64,
+        sessions: u64,
+        build_rev: impl Into<String>,
+    ) -> Self {
+        Self {
+            version: version.into(),
+            uptime_seconds,
+            sessions,
+            build_rev: build_rev.into(),
+        }
+    }
+}
+
 #[cfg(test)]
-#[allow(clippy::expect_used)]
+#[expect(clippy::expect_used, reason = "tests assert by panicking")]
 mod tests {
     use super::*;
     use serde_json::json;

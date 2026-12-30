@@ -6,16 +6,31 @@
 //!
 //! the allowances below are the test vocabulary's, not the daemon's: a step asserts, so it
 //! panics and unwraps, and a helper takes `&mut Spec` whether or not that step mutates it.
-#![allow(
+#![expect(
     clippy::assert_is_empty,
+    clippy::indexing_slicing,
+    reason = "the test vocabulary asserts with messages"
+)]
+#![expect(
     clippy::doc_markdown,
+    reason = "requirement text is quoted verbatim in doc comments"
+)]
+#![expect(
     clippy::expect_used,
-    clippy::needless_pass_by_ref_mut,
-    clippy::needless_pass_by_value,
     clippy::panic,
-    clippy::print_stderr,
+    reason = "tests assert by panicking"
+)]
+#![expect(
+    clippy::needless_pass_by_ref_mut,
+    reason = "the test vocabulary takes &mut uniformly"
+)]
+#![expect(
+    clippy::needless_pass_by_value,
+    reason = "test helper takes owned values for readability"
+)]
+#![expect(
     clippy::redundant_pub_crate,
-    clippy::too_many_lines
+    reason = "the scenario modules are crate-private by design"
 )]
 
 mod client_library;

@@ -44,6 +44,7 @@ pub mod code {
 
 /// an error carried in a json-rpc `error` member.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct RpcError {
     /// the code from [`code`].
     pub code: i32,
@@ -91,7 +92,7 @@ impl std::fmt::Display for RpcError {
 impl std::error::Error for RpcError {}
 
 #[cfg(test)]
-#[allow(clippy::expect_used)]
+#[expect(clippy::expect_used, reason = "tests assert by panicking")]
 mod tests {
     use super::*;
 
@@ -147,7 +148,6 @@ mod tests {
 }
 
 #[cfg(test)]
-#[allow(clippy::expect_used)]
 mod display_tests {
     use super::*;
 

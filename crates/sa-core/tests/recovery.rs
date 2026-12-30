@@ -1,5 +1,5 @@
 //! an interrupted session must be resumable.
-#![allow(clippy::expect_used, clippy::panic)]
+#![expect(clippy::expect_used, reason = "tests assert by panicking")]
 
 use std::sync::Arc;
 
@@ -14,27 +14,25 @@ fn manager(dir: &std::path::Path, script: Vec<Vec<ScriptEvent>>) -> Arc<Manager>
     let provider: Arc<dyn Provider> = Arc::new(ScriptedProvider::new(script));
     Arc::new(Manager::new(
         store,
-        Arc::new(ManagerConfig {
-            host_fingerprint: "test-host".to_owned(),
-            provider,
-            max_tokens: None,
-            lock_dir: dir.join("locks"),
-            checkpoint_dir: dir.join("checkpoints"),
-            spill_dir: dir.join("spill"),
-            projects_dir: dir
-                .parent()
-                .and_then(std::path::Path::parent)
-                .map_or_else(|| dir.to_path_buf(), std::path::Path::to_path_buf),
-            context_dir: dir.join("context"),
-            turn_timeout_secs: 30,
-            aux_budget_secs: 5,
-            tool_timeout_secs: 600,
-            models: Arc::new(std::sync::Mutex::new(Vec::new())),
-            mcp: Arc::new(sa_core::mcp::Hub::empty()),
-            lsp: Arc::new(sa_core::lsp::Hub::new()),
-            // no gate: these scenarios are not about the goal loop.
-            gate: None,
-        }),
+        Arc::new(
+            ManagerConfig::new("test-host".to_owned(), provider)
+                .with_max_tokens(None)
+                .with_lock_dir(dir.join("locks"))
+                .with_checkpoint_dir(dir.join("checkpoints"))
+                .with_spill_dir(dir.join("spill"))
+                .with_projects_dir(
+                    dir.parent()
+                        .and_then(std::path::Path::parent)
+                        .map_or_else(|| dir.to_path_buf(), std::path::Path::to_path_buf),
+                )
+                .with_context_dir(dir.join("context"))
+                .with_turn_timeout_secs(30)
+                .with_tool_timeout_secs(600)
+                .with_aux_budget_secs(5)
+                .with_models(Arc::new(std::sync::Mutex::new(Vec::new())))
+                .with_mcp(Arc::new(sa_core::mcp::Hub::empty()))
+                .with_lsp(Arc::new(sa_core::lsp::Hub::new())),
+        ),
     ))
 }
 
@@ -63,10 +61,7 @@ async fn an_interrupted_session_can_take_a_new_turn() {
         .set_session_state(&session, SessionState::Interrupted)
         .expect("interrupt");
 
-    let started = manager.start_turn(&NewTurn {
-        detach: true,
-        ..NewTurn::new(&session, "keep going")
-    });
+    let started = manager.start_turn(&NewTurn::new(&session, "keep going").detached());
     assert!(
         started.is_ok(),
         "an interrupted session must accept a turn: {:?}",
@@ -96,10 +91,7 @@ async fn a_relocated_session_still_refuses_a_turn() {
         .set_session_state(&session, SessionState::Relocated)
         .expect("relocate");
 
-    let started = manager.start_turn(&NewTurn {
-        detach: true,
-        ..NewTurn::new(&session, "nope")
-    });
+    let started = manager.start_turn(&NewTurn::new(&session, "nope").detached());
     assert!(started.is_err(), "a relocated session is read-only");
 }
 
@@ -113,18 +105,18 @@ async fn attached_images_do_not_inflate_the_context_estimate() {
         .session_id;
 
     let before = manager.estimate_tokens(&session);
-    let image = sa_proto::session::ImageAttachment {
-        media_type: "image/png".to_owned(),
-        // a picture big enough to dwarf the prompt in the log.
-        data: "A".repeat(400_000),
-        name: Some("shot.png".to_owned()),
-    };
+    // a picture big enough to dwarf the prompt in the log.
+    let image = sa_proto::session::ImageAttachment::new(
+        "image/png",
+        "A".repeat(400_000),
+        Some("shot.png".to_owned()),
+    );
     manager
-        .start_turn(&NewTurn {
-            detach: true,
-            images: &[image],
-            ..NewTurn::new(&session, "look")
-        })
+        .start_turn(
+            &NewTurn::new(&session, "look")
+                .detached()
+                .with_images(&[image]),
+        )
         .expect("start");
 
     let after = manager.estimate_tokens(&session);

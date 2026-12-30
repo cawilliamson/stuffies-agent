@@ -16,6 +16,7 @@ pub const fn check_uid(expected: u32, actual: u32) -> Result<(), PeerError> {
 
 /// why a peer was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum PeerError {
     /// the peer's uid differs from the daemon's.
     #[error("peer uid {actual} does not match daemon uid {expected}")]
@@ -28,7 +29,7 @@ pub enum PeerError {
 }
 
 #[cfg(test)]
-#[allow(clippy::expect_used)]
+#[expect(clippy::expect_used, reason = "tests assert by panicking")]
 mod tests {
     use super::*;
 

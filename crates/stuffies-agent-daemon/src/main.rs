@@ -6,7 +6,10 @@
 //!
 //! this is also what makes the crate-boundary rule enforceable: `ci/check-deps.sh` asks that
 //! `sa-daemon` pull no terminal crate, and the package now contains the binary that runs.
-#![allow(clippy::print_stderr)]
+#![expect(
+    clippy::print_stderr,
+    reason = "startup errors go to stderr before logging exists"
+)]
 
 use std::process::ExitCode;
 use std::sync::Arc;

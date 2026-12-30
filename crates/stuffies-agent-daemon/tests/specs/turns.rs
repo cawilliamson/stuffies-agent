@@ -6,12 +6,11 @@ use crate::world::{says, Spec};
 
 pub(crate) fn turn_start_while_running(world: &mut Spec) {
     let id = world.ensure_session();
-    let _ = world
-        .ensure_manager()
-        .start_turn(&sa_core::manager::NewTurn {
-            detach: true,
-            ..sa_core::manager::NewTurn::new(&id, "first")
-        });
+    drop(
+        world
+            .ensure_manager()
+            .start_turn(&sa_core::manager::NewTurn::new(&id, "first").detached()),
+    );
     world.rpc("turn.start", json!({"session_id": id, "prompt": "second"}));
 }
 
@@ -29,10 +28,7 @@ pub(crate) fn a_later_turn_is_accepted(world: &mut Spec) {
     world.script = vec![says("again")];
     let started = world
         .ensure_manager()
-        .start_turn(&sa_core::manager::NewTurn {
-            detach: true,
-            ..sa_core::manager::NewTurn::new(&id, "again")
-        });
+        .start_turn(&sa_core::manager::NewTurn::new(&id, "again").detached());
     assert!(
         started.is_ok(),
         "the session would not take a turn: {started:?}"
@@ -63,18 +59,18 @@ pub(crate) fn turn_started_pins_the_model(world: &mut Spec) {
 pub(crate) fn a_turn_with_an_image(world: &mut Spec) {
     let id = world.ensure_session();
     world.script = vec![says("seen")];
-    let images = vec![sa_proto::session::ImageAttachment {
-        media_type: "image/png".to_owned(),
-        data: "AAAA".to_owned(),
-        name: Some("shot.png".to_owned()),
-    }];
+    let images = vec![sa_proto::session::ImageAttachment::new(
+        "image/png",
+        "AAAA",
+        Some("shot.png".to_owned()),
+    )];
     world
         .ensure_manager()
-        .start_turn(&sa_core::manager::NewTurn {
-            detach: true,
-            images: &images,
-            ..sa_core::manager::NewTurn::new(&id, "look")
-        })
+        .start_turn(
+            &sa_core::manager::NewTurn::new(&id, "look")
+                .detached()
+                .with_images(&images),
+        )
         .expect("start");
 }
 
@@ -97,11 +93,11 @@ pub(crate) async fn a_continued_turn(world: &mut Spec) {
     world.script = vec![says("second")];
     world
         .ensure_manager()
-        .start_turn(&sa_core::manager::NewTurn {
-            detach: true,
-            continue_final: true,
-            ..sa_core::manager::NewTurn::new(&id, "")
-        })
+        .start_turn(
+            &sa_core::manager::NewTurn::new(&id, "")
+                .detached()
+                .continuing_final(),
+        )
         .expect("start");
 }
 
@@ -197,10 +193,7 @@ pub(crate) async fn a_turn_with_a_long_command(world: &mut Spec) {
     let id = world.ensure_session();
     world
         .ensure_manager()
-        .start_turn(&sa_core::manager::NewTurn {
-            detach: true,
-            ..sa_core::manager::NewTurn::new(&id, "go")
-        })
+        .start_turn(&sa_core::manager::NewTurn::new(&id, "go").detached())
         .expect("start");
     // this turn opens with a tool call rather than with text, so the event that proves it is
     // in flight is the call, not a delta.
@@ -222,10 +215,7 @@ pub(crate) async fn a_cancel_after_text(world: &mut Spec) {
     world.feed_script();
     world
         .ensure_manager()
-        .start_turn(&sa_core::manager::NewTurn {
-            detach: true,
-            ..sa_core::manager::NewTurn::new(&id, "go")
-        })
+        .start_turn(&sa_core::manager::NewTurn::new(&id, "go").detached())
         .expect("start");
     world
         .wait_for_event(sa_proto::session::kinds::LLM_DELTA)
@@ -269,10 +259,7 @@ pub(crate) async fn the_provider_stalls(world: &mut Spec) {
     let id = world.ensure_session();
     world
         .ensure_manager()
-        .start_turn(&sa_core::manager::NewTurn {
-            detach: true,
-            ..sa_core::manager::NewTurn::new(&id, "go")
-        })
+        .start_turn(&sa_core::manager::NewTurn::new(&id, "go").detached())
         .expect("start");
     world.wait_for_idle().await;
 }
@@ -303,10 +290,7 @@ pub(crate) async fn status_while_running(world: &mut Spec) {
     let id = world.ensure_session();
     world
         .ensure_manager()
-        .start_turn(&sa_core::manager::NewTurn {
-            detach: true,
-            ..sa_core::manager::NewTurn::new(&id, "go")
-        })
+        .start_turn(&sa_core::manager::NewTurn::new(&id, "go").detached())
         .expect("start");
     world
         .wait_for_event(sa_proto::session::kinds::TOOL_REQUESTED)
@@ -391,10 +375,7 @@ pub(crate) async fn a_steered_message(world: &mut Spec) {
     let id = world.ensure_session();
     world
         .ensure_manager()
-        .start_turn(&sa_core::manager::NewTurn {
-            detach: true,
-            ..sa_core::manager::NewTurn::new(&id, "go")
-        })
+        .start_turn(&sa_core::manager::NewTurn::new(&id, "go").detached())
         .expect("start");
     world
         .ensure_manager()
@@ -428,10 +409,7 @@ pub(crate) async fn two_steers(world: &mut Spec) {
     let id = world.ensure_session();
     let manager = world.ensure_manager();
     manager
-        .start_turn(&sa_core::manager::NewTurn {
-            detach: true,
-            ..sa_core::manager::NewTurn::new(&id, "go")
-        })
+        .start_turn(&sa_core::manager::NewTurn::new(&id, "go").detached())
         .expect("start");
     manager.steer(&id, "first").expect("steer");
     manager.steer(&id, "second").expect("steer");
@@ -454,10 +432,7 @@ pub(crate) async fn a_follow_up_queued(world: &mut Spec) {
     world.script = vec![says("first"), says("second")];
     world
         .ensure_manager()
-        .start_turn(&sa_core::manager::NewTurn {
-            detach: true,
-            ..sa_core::manager::NewTurn::new(&id, "go")
-        })
+        .start_turn(&sa_core::manager::NewTurn::new(&id, "go").detached())
         .expect("start");
     world
         .ensure_manager()
@@ -483,10 +458,7 @@ pub(crate) async fn a_follow_up_after_a_cancel(world: &mut Spec) {
     world.script = Vec::new();
     let manager = world.ensure_manager();
     manager
-        .start_turn(&sa_core::manager::NewTurn {
-            detach: true,
-            ..sa_core::manager::NewTurn::new(&id, "go")
-        })
+        .start_turn(&sa_core::manager::NewTurn::new(&id, "go").detached())
         .expect("start");
     manager.follow_up(&id, "still wanted").expect("queue");
     manager.cancel_turn(&id).expect("cancel");
@@ -503,10 +475,7 @@ pub(crate) async fn a_message_is_queued(world: &mut Spec) {
     world.script = Vec::new();
     let manager = world.ensure_manager();
     manager
-        .start_turn(&sa_core::manager::NewTurn {
-            detach: true,
-            ..sa_core::manager::NewTurn::new(&id, "go")
-        })
+        .start_turn(&sa_core::manager::NewTurn::new(&id, "go").detached())
         .expect("start");
     manager.steer(&id, "steer me").expect("steer");
     manager.follow_up(&id, "follow me").expect("follow");
@@ -525,10 +494,7 @@ pub(crate) async fn a_queued_message_is_delivered(world: &mut Spec) {
     world.script = vec![says("first"), says("second")];
     let manager = world.ensure_manager();
     manager
-        .start_turn(&sa_core::manager::NewTurn {
-            detach: true,
-            ..sa_core::manager::NewTurn::new(&id, "go")
-        })
+        .start_turn(&sa_core::manager::NewTurn::new(&id, "go").detached())
         .expect("start");
     manager.follow_up(&id, "later").expect("queue");
     world.wait_for_idle().await;
@@ -553,10 +519,7 @@ pub(crate) fn dequeue(world: &mut Spec) {
     world.script = Vec::new();
     let manager = world.ensure_manager();
     manager
-        .start_turn(&sa_core::manager::NewTurn {
-            detach: true,
-            ..sa_core::manager::NewTurn::new(&id, "go")
-        })
+        .start_turn(&sa_core::manager::NewTurn::new(&id, "go").detached())
         .expect("start");
     manager.steer(&id, "s").expect("steer");
     manager.follow_up(&id, "f").expect("follow");
@@ -582,10 +545,7 @@ pub(crate) fn drop_from_steering(world: &mut Spec) {
     world.script = Vec::new();
     let manager = world.ensure_manager();
     manager
-        .start_turn(&sa_core::manager::NewTurn {
-            detach: true,
-            ..sa_core::manager::NewTurn::new(&id, "go")
-        })
+        .start_turn(&sa_core::manager::NewTurn::new(&id, "go").detached())
         .expect("start");
     manager.steer(&id, "droppable").expect("steer");
     world.rpc(
@@ -643,16 +603,16 @@ pub(crate) async fn three_tool_calls(world: &mut Spec) {
 
 pub(crate) fn the_calls_are_serialised(world: &mut Spec) {
     let events = world.events();
-    let mut announced = 0;
-    let mut terminated = 0;
+    let mut announced = 0_usize;
+    let mut terminated = 0_usize;
     for event in &events {
         match event.kind.as_str() {
             sa_proto::session::kinds::TOOL_REQUESTED => {
                 assert_eq!(announced, terminated, "a call overlapped another");
-                announced += 1;
+                announced = announced.saturating_add(1);
             }
             sa_proto::session::kinds::TOOL_COMPLETED | sa_proto::session::kinds::TOOL_FAILED => {
-                terminated += 1;
+                terminated = terminated.saturating_add(1);
             }
             _ => {}
         }

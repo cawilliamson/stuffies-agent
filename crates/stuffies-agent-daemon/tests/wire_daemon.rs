@@ -1,6 +1,11 @@
 //! the daemon end to end against a real http llm endpoint: startup catalog discovery,
 //! effort probing and turns over the socket.
-#![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
+#![expect(
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic,
+    reason = "tests assert by panicking"
+)]
 
 mod common;
 #[path = "../../sa-core/tests/common/mod.rs"]

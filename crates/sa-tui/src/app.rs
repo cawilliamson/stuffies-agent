@@ -253,9 +253,7 @@ pub fn short_id(id: &str) -> &str {
 /// the question a timeline answers is "how far back is this", not "what date was that".
 #[must_use]
 pub fn when(at: u64) -> String {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |since| since.as_secs());
+    let now = crate::clock::now_seconds();
     let ago = now.saturating_sub(at);
     match ago {
         0..=59 => "just now".to_owned(),
@@ -364,6 +362,7 @@ pub fn present_participle(tool: &str) -> String {
 /// which daemon a tab is attached to. both run this same program on different hosts, so
 /// this is what decides where the tab's files are.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
 pub enum Daemon {
     /// the daemon on this machine, reached over its unix socket.
     #[default]
@@ -403,6 +402,7 @@ impl Daemon {
 
 /// who a transcript entry came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Role {
     /// the operator's prompt.
     User,
@@ -422,6 +422,7 @@ pub enum Role {
 
 /// one line of the transcript, with what produced it.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct Entry {
     /// who it came from.
     pub role: Role,
@@ -472,7 +473,7 @@ impl Entry {
     #[must_use]
     pub fn elapsed(&self) -> Option<std::time::Duration> {
         let started = self.started?;
-        let ended = self.finished.unwrap_or_else(std::time::Instant::now);
+        let ended = self.finished.unwrap_or_else(crate::clock::now);
         Some(ended.saturating_duration_since(started))
     }
 
@@ -492,6 +493,7 @@ impl Entry {
 
 /// what an endpoint reports about one model it serves.
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct ServedModel {
     /// the context window the endpoint reports, when it reports one.
     pub context_limit: Option<u64>,
@@ -499,8 +501,20 @@ pub struct ServedModel {
     pub effort_levels: Vec<String>,
 }
 
+impl ServedModel {
+    /// what an endpoint reports about the model it serves.
+    #[must_use]
+    pub const fn new(context_limit: Option<u64>, effort_levels: Vec<String>) -> Self {
+        Self {
+            context_limit,
+            effort_levels,
+        }
+    }
+}
+
 /// a rendered transcript, reused until its content or width changes. rebuilding it on every
 /// scroll keypress is what made scrolling crawl.
+#[non_exhaustive]
 pub struct Cache {
     /// matches [`Tab::content_rev`]: the render is reused while these agree.
     pub content_rev: u64,
@@ -512,6 +526,7 @@ pub struct Cache {
 
 /// what the status bar shows.
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct Status {
     /// the model this tab is pinned to.
     pub model: String,
@@ -531,6 +546,7 @@ pub struct Status {
 
 /// one step of the plan the model recorded with the `todo` tool.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Todo {
     /// what the step is.
     pub content: String,
@@ -548,6 +564,7 @@ impl Todo {
 
 /// a message waiting for the running turn.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Queued {
     /// which queue it is in.
     pub kind: QueuedKind,
@@ -558,6 +575,7 @@ pub struct Queued {
 /// which queue a message is in. the two are delivered at different points, so they are
 /// shown under their own headings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum QueuedKind {
     /// delivered between model round-trips.
     Steering,
@@ -1163,7 +1181,7 @@ impl Tab {
 
     /// advances the animations to now.
     pub fn tick(&mut self) {
-        self.tick_at(std::time::Instant::now());
+        self.tick_at(crate::clock::now());
     }
 
     /// records a scroll. the bar appears on the first one and the tick clears it.
@@ -1182,7 +1200,7 @@ impl Tab {
     }
 
     fn scrolled(&mut self) {
-        self.scroll_touched = Some(std::time::Instant::now());
+        self.scroll_touched = Some(crate::clock::now());
         self.touch();
     }
 
@@ -1280,14 +1298,14 @@ impl Tab {
 
     /// a live event from the daemon.
     pub fn on_event(&mut self, kind: &str, payload: &Value) {
-        self.apply_event(kind, payload, std::time::Instant::now(), true);
+        self.apply_event(kind, payload, crate::clock::now(), true);
     }
 
     /// a replayed event, on the way back from disk. it rebuilds the transcript and the
     /// status, but never touches the rate: a replay is not generation, and timing one
     /// produces the nonsense four-figure rates that made the bar untrustworthy.
     pub fn on_replay(&mut self, kind: &str, payload: &Value) {
-        self.apply_event(kind, payload, std::time::Instant::now(), false);
+        self.apply_event(kind, payload, crate::clock::now(), false);
     }
 
     /// applies one live event, stamped as arriving at `now`.
@@ -1646,6 +1664,7 @@ impl Tab {
 
 /// an image attached to the next prompt. `protocol` is the terminal's own encoding, so
 /// the preview is drawn without decoding twice.
+#[non_exhaustive]
 pub struct Attachment {
     /// the path as typed, so the list can follow the composer.
     pub path: String,
@@ -1662,6 +1681,7 @@ pub struct Attachment {
 /// a picture already in the transcript, rendered as half-block cells so it scrolls with
 /// the conversation and needs no terminal image protocol.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct Thumb {
     /// the file name shown above the picture.
     pub name: String,
@@ -1864,6 +1884,7 @@ pub fn git_head(cwd: &str) -> Option<String> {
 
 /// one project the operator can select, as its group and directory name.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ProjectItem {
     /// the group directory, e.g. `work`.
     pub group: String,
@@ -1878,6 +1899,24 @@ pub struct ProjectItem {
 }
 
 impl ProjectItem {
+    /// one project under its group directory.
+    #[must_use]
+    pub fn new(
+        group: impl Into<String>,
+        name: impl Into<String>,
+        path: impl Into<String>,
+        files: u64,
+        folders: u64,
+    ) -> Self {
+        Self {
+            group: group.into(),
+            name: name.into(),
+            path: path.into(),
+            files,
+            folders,
+        }
+    }
+
     /// the `group/name` key the interface uses.
     #[must_use]
     pub fn key(&self) -> String {
@@ -1910,6 +1949,7 @@ pub fn group_summary(group: &str, count: usize) -> String {
 /// the add-new-project form: a group chosen from the daemon's list, a project name and an
 /// optional git url.
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct ProjectForm {
     /// the daemon the project lives on.
     pub daemon: Daemon,
@@ -1927,6 +1967,7 @@ pub struct ProjectForm {
 
 /// the create-group form: just the new group's directory name.
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct GroupForm {
     /// the daemon the group is created on.
     pub daemon: Daemon,
@@ -1938,6 +1979,7 @@ pub struct GroupForm {
 
 /// the progress of a clone running on a daemon.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct CloneProgress {
     /// the daemon job this progress belongs to.
     pub job_id: String,
@@ -1953,8 +1995,31 @@ pub struct CloneProgress {
     pub started: std::time::Instant,
 }
 
+impl CloneProgress {
+    /// the progress screen for one clone job.
+    #[must_use]
+    pub fn new(
+        job_id: impl Into<String>,
+        group: impl Into<String>,
+        name: impl Into<String>,
+        url: impl Into<String>,
+        stage: impl Into<String>,
+        started: std::time::Instant,
+    ) -> Self {
+        Self {
+            job_id: job_id.into(),
+            group: group.into(),
+            name: name.into(),
+            url: url.into(),
+            stage: stage.into(),
+            started,
+        }
+    }
+}
+
 /// the typed confirmation before a project or group is deleted.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct DeleteConfirm {
     /// the daemon the project or group lives on.
     pub daemon: Daemon,
@@ -1972,6 +2037,7 @@ pub struct DeleteConfirm {
 
 /// one selectable row in a picker.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct PickerItem {
     /// the id the chosen action carries.
     pub id: String,
@@ -1979,8 +2045,20 @@ pub struct PickerItem {
     pub label: String,
 }
 
+impl PickerItem {
+    /// one selectable row in a picker.
+    #[must_use]
+    pub fn new(id: impl Into<String>, label: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            label: label.into(),
+        }
+    }
+}
+
 /// what a picker is choosing, so its result can be routed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum PickerKind {
     /// a session to bring back.
     Resume,
@@ -1994,6 +2072,7 @@ pub enum PickerKind {
 
 /// a list the operator chooses from, drawn over the interface.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct Picker {
     /// what is being chosen.
     pub kind: PickerKind,
@@ -2007,6 +2086,7 @@ pub struct Picker {
 
 /// what a key or click asked the caller to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Action {
     /// nothing to do.
     None,
@@ -2070,6 +2150,7 @@ pub enum Action {
 }
 
 /// the terminal interface's whole state: tabs, overlays and what the pointer is doing.
+#[non_exhaustive]
 pub struct App {
     /// every open tab, in strip order.
     pub tabs: Vec<Tab>,
@@ -3231,7 +3312,7 @@ impl App {
                 let tab = self.tab_mut();
                 tab.status.turn_running = false;
                 tab.tool_running = false;
-                tab.settle_tool(std::time::Instant::now());
+                tab.settle_tool(crate::clock::now());
                 tab.touch();
                 Action::Cancel
             }

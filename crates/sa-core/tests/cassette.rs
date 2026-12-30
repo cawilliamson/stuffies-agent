@@ -1,5 +1,9 @@
 //! recorded provider traffic: a turn replays offline from a committed cassette.
-#![allow(clippy::expect_used, clippy::panic)]
+#![expect(
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    reason = "tests assert by panicking"
+)]
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -22,7 +26,7 @@ impl EventSink for RecordingSink {
     fn append(&self, kind: &str, payload: &Value) -> Result<u64, StoreError> {
         self.events
             .lock()
-            .map_err(|_| StoreError::Lock)?
+            .map_err(|err| StoreError::Lock(err.to_string()))?
             .push((kind.to_owned(), payload.clone()));
         Ok(0)
     }
@@ -36,25 +40,19 @@ struct NoteTool;
 
 impl ToolExecutor for NoteTool {
     fn specs(&self) -> Vec<ToolSpec> {
-        vec![ToolSpec {
-            name: "read".to_owned(),
-            description: "read a file".to_owned(),
-            parameters: json!({
+        vec![ToolSpec::new(
+            "read".to_owned(),
+            "read a file".to_owned(),
+            json!({
                 "type": "object",
                 "properties": {"path": {"type": "string"}},
                 "required": ["path"]
             }),
-        }]
+        )]
     }
 
     fn execute(&self, _call: ToolCall) -> BoxFuture<'_, Result<ToolOutcome, String>> {
-        Box::pin(async {
-            Ok(ToolOutcome {
-                output: "note content".to_owned(),
-                exit_code: None,
-                images: Vec::new(),
-            })
-        })
+        Box::pin(async { Ok(ToolOutcome::new("note content".to_owned())) })
     }
 }
 
@@ -90,7 +88,7 @@ impl MockUpstream {
                         }
                         buf.extend_from_slice(&chunk[..read]);
                         if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                            break pos + 4;
+                            break pos.saturating_add(4);
                         }
                     };
                     let headers = String::from_utf8_lossy(&buf[..header_end]).into_owned();
@@ -103,7 +101,7 @@ impl MockUpstream {
                                 .flatten()
                         })
                         .unwrap_or(0);
-                    while buf.len() < header_end + length {
+                    while buf.len() < header_end.saturating_add(length) {
                         let read = socket.read(&mut chunk).await.expect("read body");
                         if read == 0 {
                             break;
@@ -125,7 +123,7 @@ impl MockUpstream {
                             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                             body.len()
                         );
-                        let _ = socket.write_all(reply.as_bytes()).await;
+                        socket.write_all(reply.as_bytes()).await.unwrap_or(());
                         return;
                     }
                     let number = count.fetch_add(1, Ordering::SeqCst);
@@ -169,7 +167,7 @@ impl MockUpstream {
                         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
                     );
-                    let _ = socket.write_all(reply.as_bytes()).await;
+                    socket.write_all(reply.as_bytes()).await.unwrap_or(());
                 });
             }
         });
@@ -200,20 +198,12 @@ fn fixture_path() -> PathBuf {
 }
 
 fn request() -> TurnRequest {
-    TurnRequest {
-        turn_id: "t1".to_owned(),
-        prompt: "check note.txt".to_owned(),
-        model: MODEL.to_owned(),
-        workspace: "/tmp/cassette-ws".to_owned(),
-        history: Vec::new(),
-        compaction_summary: None,
-        context: None,
-        max_tokens: None,
-        reasoning_effort: None,
-        continue_final: false,
-        spill_dir: None,
-        images: Vec::new(),
-    }
+    TurnRequest::new(
+        "t1".to_owned(),
+        "check note.txt".to_owned(),
+        MODEL.to_owned(),
+        "/tmp/cassette-ws".to_owned(),
+    )
 }
 
 /// the recorded turn replays from the cassette without contacting a provider: the same

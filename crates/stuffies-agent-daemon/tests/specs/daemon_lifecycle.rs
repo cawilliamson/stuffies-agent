@@ -188,10 +188,7 @@ pub(crate) fn a_detached_turn(world: &mut Spec) {
     let id = world.ensure_session();
     world
         .ensure_manager()
-        .start_turn(&sa_core::manager::NewTurn {
-            detach: true,
-            ..sa_core::manager::NewTurn::new(&id, "go")
-        })
+        .start_turn(&sa_core::manager::NewTurn::new(&id, "go").detached())
         .expect("start");
     world.rendered = Some("detached".to_owned());
 }

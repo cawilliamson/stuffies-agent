@@ -6,11 +6,15 @@
 //! replays a scripted or dynamic reply, streamed or unary as the request asked. the
 //! recorded requests keep method, path and headers as well as the json body, so the whole
 //! wire contract is assertable, not just the messages.
-#![allow(
+#![expect(
+    clippy::indexing_slicing,
     dead_code,
-    clippy::expect_used,
+    reason = "shared test helper is used by only some integration tests"
+)]
+#![expect(clippy::expect_used, reason = "tests assert by panicking")]
+#![expect(
     clippy::needless_pass_by_value,
-    clippy::panic
+    reason = "test helper takes owned values for readability"
 )]
 
 use std::collections::VecDeque;
@@ -368,7 +372,7 @@ async fn serve(mut socket: tokio::net::TcpStream, state: Arc<State>) {
         };
         buf.extend_from_slice(&chunk[..read]);
         if let Some(pos) = buf.windows(4).position(|window| window == b"\r\n\r\n") {
-            break pos + 4;
+            break pos.saturating_add(4);
         }
     };
     let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
@@ -395,13 +399,13 @@ async fn serve(mut socket: tokio::net::TcpStream, state: Arc<State>) {
         .find(|(name, _)| name == "content-length")
         .and_then(|(_, value)| value.parse::<usize>().ok())
         .unwrap_or(0);
-    while buf.len() < header_end + length {
+    while buf.len() < header_end.saturating_add(length) {
         match socket.read(&mut chunk).await {
             Ok(0) | Err(_) => break,
             Ok(read) => buf.extend_from_slice(&chunk[..read]),
         }
     }
-    let end = (header_end + length).min(buf.len());
+    let end = header_end.saturating_add(length).min(buf.len());
     let raw = &buf[header_end.min(end)..end];
     let body = if raw.is_empty() {
         None
@@ -497,9 +501,9 @@ async fn write_reply(
         "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
-    let _ = socket.write_all(head.as_bytes()).await;
-    let _ = socket.write_all(body.as_bytes()).await;
-    let _ = socket.shutdown().await;
+    socket.write_all(head.as_bytes()).await.unwrap_or(());
+    socket.write_all(body.as_bytes()).await.unwrap_or(());
+    socket.shutdown().await.unwrap_or(());
 }
 
 async fn write_sse(socket: &mut tokio::net::TcpStream, body: &str) {
@@ -508,6 +512,10 @@ async fn write_sse(socket: &mut tokio::net::TcpStream, body: &str) {
 
 /// the streamed events one reply becomes: reasoning first, then text in parts, then tool
 /// calls, and a final chunk carrying the finish reason and usage.
+#[expect(
+    clippy::integer_division,
+    reason = "splitting a fixture argument in half; the divisor is the constant 2"
+)]
 fn sse_chunks(model: &str, reply: &Reply) -> Vec<Value> {
     let mut events: Vec<Value> = Vec::new();
     for part in split_text(&reply.reasoning) {
@@ -609,7 +617,7 @@ fn usage(reply: &Reply) -> Value {
     json!({
         "prompt_tokens": reply.prompt_tokens,
         "completion_tokens": reply.completion_tokens,
-        "total_tokens": reply.prompt_tokens + reply.completion_tokens,
+        "total_tokens": reply.prompt_tokens.saturating_add(reply.completion_tokens),
         "prompt_tokens_details": {"cached_tokens": reply.cached_tokens},
     })
 }
@@ -671,6 +679,10 @@ fn sse(chunks: &[Value]) -> String {
 
 /// splits a long reply into parts on char boundaries, so a test exercises assembly of
 /// deltas rather than a single chunk.
+#[expect(
+    clippy::integer_division,
+    reason = "splitting a fixture text into thirds; the divisors are the constants 3"
+)]
 fn split_text(text: &str) -> Vec<String> {
     let count = text.chars().count();
     if count <= 60 {
@@ -683,14 +695,16 @@ fn split_text(text: &str) -> Vec<String> {
         .collect();
     let at_third = boundaries.get(count / 3).copied().unwrap_or(text.len());
     let at_two_thirds = boundaries
-        .get((count * 2) / 3)
+        .get(count.saturating_mul(2) / 3)
         .copied()
         .unwrap_or(text.len());
     let cuts = [0, at_third, at_two_thirds, text.len()];
     cuts.windows(2)
         .filter_map(|pair| {
             let (start, end) = (pair[0], pair[1]);
-            (start < end).then(|| text[start..end].to_owned())
+            (start < end)
+                .then(|| text.get(start..end).map(str::to_owned))
+                .flatten()
         })
         .collect()
 }
