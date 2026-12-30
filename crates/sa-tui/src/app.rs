@@ -2699,15 +2699,6 @@ impl App {
 
     fn on_picker_key(&mut self, key: KeyEvent) -> Action {
         match key.code {
-            KeyCode::Left
-                if self
-                    .picker
-                    .as_ref()
-                    .is_some_and(|picker| picker.kind == PickerKind::Project) =>
-            {
-                self.open_group_picker();
-                Action::None
-            }
             KeyCode::Up => {
                 if let Some(picker) = self.picker.as_mut() {
                     picker.selected = previous_selectable(picker, picker.selected);
@@ -2804,6 +2795,14 @@ impl App {
                 Action::None
             }
             KeyCode::Esc => {
+                if self
+                    .picker
+                    .as_ref()
+                    .is_some_and(|picker| picker.kind == PickerKind::Project)
+                {
+                    self.open_group_picker();
+                    return Action::None;
+                }
                 self.picker = None;
                 self.pending_group = None;
                 self.pending_daemon = None;

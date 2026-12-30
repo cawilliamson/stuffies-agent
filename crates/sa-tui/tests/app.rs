@@ -3759,7 +3759,7 @@ fn deleting_a_group_asks_for_its_name() {
 }
 
 #[test]
-fn left_arrow_in_the_project_picker_returns_to_the_group_list() {
+fn escape_in_the_project_picker_returns_to_the_group_list() {
     let mut app = App::new("session-abcdef", "m");
     app.set_projects(
         Daemon::Local,
@@ -3782,8 +3782,17 @@ fn left_arrow_in_the_project_picker_returns_to_the_group_list() {
         Some(PickerKind::Project)
     );
 
-    // left goes back to the group list so another group can be chosen.
+    let shown = screen(&mut app, 100, 20);
+    assert!(!shown.contains("back \u{2190}"), "{shown}");
+
+    // left is not a back key; escape goes back to the group list instead.
     assert_eq!(app.on_key(key(KeyCode::Left)), Action::None);
+    assert_eq!(
+        app.picker.as_ref().map(|picker| picker.kind),
+        Some(PickerKind::Project),
+        "left no longer hops back"
+    );
+    assert_eq!(app.on_key(key(KeyCode::Esc)), Action::None);
     assert_eq!(
         app.picker.as_ref().map(|picker| picker.kind),
         Some(PickerKind::Group)
