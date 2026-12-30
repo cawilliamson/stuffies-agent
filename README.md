@@ -85,10 +85,10 @@ bar names it), because that is what decides whose files the turn edits.
 `ctrl+p` (or `/project`) lists every attached daemon's groups under its host heading, so the same group
 name on local and remote is chosen with the host it belongs to. Selecting a group shows the
 projects from that group on that host; choosing a project opens it in the current tab when it
-is empty, or a new tab when the tab already has a conversation. Checking into a project fetches
-its upstream branch and fast-forwards to the latest commit when the worktree is clean; pending
-local changes, a diverged branch or an unavailable remote leave the worktree untouched and the
-result is reported in the transcript.
+is empty, or a new tab when the tab already has a conversation. Checking into a project starts
+a background fetch and fast-forward in a timed `git` tool call; the project opens immediately
+while pending local changes, a diverged branch or an unavailable remote leave the worktree
+untouched and the result appears under the tool call when it finishes.
 
 `/project` opens the active tab's daemon's group list, with a `<Create Group>` row even when
 the list is empty (pressing `c` does the same). Picking a group shows that group's projects with

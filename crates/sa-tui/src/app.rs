@@ -521,6 +521,9 @@ pub struct Entry {
     pub started: Option<std::time::Instant>,
     /// when this step ended. `None` while it is still going, so the clock keeps moving.
     pub finished: Option<std::time::Instant>,
+    /// for a background job started by the interface (such as a git update), its daemon job
+    /// id. such entries are not part of the conversation and are never settled by turn events.
+    pub job: Option<String>,
 }
 
 impl Entry {
@@ -537,6 +540,7 @@ impl Entry {
             running: false,
             started: None,
             finished: None,
+            job: None,
         }
     }
 
@@ -864,11 +868,66 @@ impl Tab {
     pub fn has_content(&self) -> bool {
         !self.input_text().trim().is_empty()
             || self.transcript.iter().any(|entry| {
-                matches!(
-                    entry.role,
-                    Role::User | Role::Assistant | Role::Thinking | Role::Tool | Role::ToolOutput
-                )
+                entry.job.is_none()
+                    && matches!(
+                        entry.role,
+                        Role::User
+                            | Role::Assistant
+                            | Role::Thinking
+                            | Role::Tool
+                            | Role::ToolOutput
+                    )
             })
+    }
+
+    /// starts a background git update as a normal tool entry, timed while it runs.
+    pub fn start_git_tool(
+        &mut self,
+        job_id: impl Into<String>,
+        key: &str,
+        now: std::time::Instant,
+    ) {
+        let mut entry = Entry::new(Role::Tool, key);
+        entry.tool = Some("git".to_owned());
+        entry.running = true;
+        entry.started = Some(now);
+        entry.job = Some(job_id.into());
+        self.push_entry(entry);
+    }
+
+    /// finishes a background git update, freezing its timer and placing the result directly
+    /// under the tool call so the frame pairs them.
+    pub fn finish_git_tool(&mut self, job_id: &str, output: &str, now: std::time::Instant) {
+        let Some(index) = self
+            .transcript
+            .iter()
+            .rposition(|entry| entry.job.as_deref() == Some(job_id))
+        else {
+            return;
+        };
+        if let Some(entry) = self.transcript.get_mut(index) {
+            entry.running = false;
+            entry.close(now);
+        }
+        let Some(after) = index.checked_add(1) else {
+            return;
+        };
+        let mut result = Entry::new(Role::ToolOutput, output);
+        result.job = Some(job_id.to_owned());
+        self.transcript.insert(after, result);
+        if self.follow {
+            self.scroll = self.max_scroll;
+        }
+        self.content_rev = self.content_rev.wrapping_add(1);
+        self.cache = None;
+        self.touch();
+    }
+
+    /// records a git update that could not even be started, with a zero-length timer.
+    pub fn failed_git_tool(&mut self, key: &str, output: &str, now: std::time::Instant) {
+        let job = format!("failed:{key}:{}", self.transcript.len());
+        self.start_git_tool(job.clone(), key, now);
+        self.finish_git_tool(&job, output, now);
     }
 
     /// puts `text` in the composer with the cursor at the end.
@@ -1680,6 +1739,9 @@ impl Tab {
     /// that was still going has its clock frozen at `now`.
     fn settle_tool(&mut self, now: std::time::Instant) {
         for entry in &mut self.transcript {
+            if entry.job.is_some() {
+                continue;
+            }
             entry.running = false;
             entry.close(now);
         }
@@ -1692,7 +1754,7 @@ impl Tab {
             .transcript
             .iter_mut()
             .rev()
-            .find(|entry| entry.is_open())
+            .find(|entry| entry.is_open() && entry.job.is_none())
         {
             entry.close(now);
         }
@@ -1706,7 +1768,7 @@ impl Tab {
         let streamed = self
             .transcript
             .last()
-            .is_some_and(|entry| entry.role == Role::ToolOutput);
+            .is_some_and(|entry| entry.role == Role::ToolOutput && entry.job.is_none());
         if streamed {
             if let Some(entry) = self.transcript.last_mut() {
                 entry.text = output.to_owned();
@@ -2155,6 +2217,30 @@ impl CloneProgress {
     }
 }
 
+/// a background git update started when checking into a project.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct GitJob {
+    /// the daemon running the update.
+    pub daemon: Daemon,
+    /// the tab that opened the project and displays the git tool call.
+    pub session: String,
+    /// the `group/name` key the update belongs to.
+    pub key: String,
+}
+
+impl GitJob {
+    /// a job for one session's project.
+    #[must_use]
+    pub fn new(daemon: Daemon, session: impl Into<String>, key: impl Into<String>) -> Self {
+        Self {
+            daemon,
+            session: session.into(),
+            key: key.into(),
+        }
+    }
+}
+
 /// the typed confirmation before a project or group is deleted.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
@@ -2312,6 +2398,8 @@ pub struct App {
     pub group_form: Option<GroupForm>,
     /// a clone running on a daemon, shown as a progress screen.
     pub clone: Option<CloneProgress>,
+    /// background git updates by daemon job id, so their result finds the right tab.
+    pub git_jobs: std::collections::HashMap<String, GitJob>,
     /// the group whose project list the picker is showing.
     pub pending_group: Option<String>,
     /// the daemon the group/project picker is working on.
@@ -2370,6 +2458,7 @@ impl App {
             project_form: None,
             group_form: None,
             clone: None,
+            git_jobs: std::collections::HashMap::new(),
             delete_confirm: None,
             pending_group: None,
             pending_daemon: None,

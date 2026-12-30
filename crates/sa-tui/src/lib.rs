@@ -1194,39 +1194,105 @@ async fn list_projects(
     Ok((projects, groups))
 }
 
-/// fast-forwards the project to its latest upstream commit when it can, returning the
-/// notice the operator should see when anything worth saying happened.
-///
-/// the daemon skips the update when local changes are pending, so this never overwrites
-/// work in progress; a failure is reported without blocking the switch into the project.
-async fn sync_project(client: &mut Client, key: &str) -> Option<String> {
+/// starts a background git update for the active tab's project. the daemon fetches and
+/// fast-forwards out of band and notifies this connection when the job finishes; the tool
+/// call and its timer are drawn immediately so checking in never waits on the remote.
+#[expect(
+    clippy::future_not_send,
+    reason = "the tui editor holds an rc clipboard, so this future runs on the main task and is never spawned"
+)]
+async fn start_git_update(client: &mut Client, app: &mut App, daemon: Daemon, key: &str) {
     let (group, name) = key.split_once('/').unwrap_or((key, key));
-    let update = match client
-        .call("project.update", json!({"group": group, "name": name}))
-        .await
+    match rpc(
+        client,
+        "project.update",
+        json!({"group": group, "name": name}),
+    )
+    .await
     {
-        Ok(update) => update,
-        Err(err) => return Some(format!("project: {key} update failed: {err}")),
-    };
-    match update.get("status").and_then(Value::as_str) {
-        Some("updated") => {
-            let from = update
-                .get("from")
+        Ok(started) => {
+            let Some(job_id) = started
+                .get("job_id")
                 .and_then(Value::as_str)
-                .unwrap_or_default();
-            let to = update.get("to").and_then(Value::as_str).unwrap_or_default();
-            Some(format!(
-                "project: {key} updated {}..{}",
-                app::short_id(from),
-                app::short_id(to)
-            ))
+                .filter(|id| !id.is_empty())
+            else {
+                return;
+            };
+            let session = app.tab().session.clone();
+            app.git_jobs.insert(
+                job_id.to_owned(),
+                app::GitJob::new(daemon, session.clone(), key),
+            );
+            let now = crate::clock::now();
+            if let Some(tab) = app
+                .tabs
+                .iter_mut()
+                .find(|tab| tab.daemon == daemon && tab.session == session)
+            {
+                tab.start_git_tool(job_id, key, now);
+            }
+            app.touch();
         }
-        Some("dirty") => Some(format!("project: {key} not updated: uncommitted changes")),
-        Some("diverged") => Some(format!(
-            "project: {key} not updated: branch has diverged from upstream"
-        )),
-        _ => None,
+        Err(err) => {
+            let now = crate::clock::now();
+            app.tab_mut()
+                .failed_git_tool(key, &format!("failed: {err}"), now);
+            app.touch();
+        }
     }
+}
+
+/// applies a finished or failed background git update to its tab, closing the tool timer
+/// and placing the result directly under the tool call.
+fn finish_git_job(app: &mut App, frame: &Value, error: Option<&str>) {
+    let job = frame
+        .pointer("/params/job_id")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let Some(git_job) = app.git_jobs.remove(job) else {
+        return;
+    };
+    let output = error.map_or_else(
+        || match frame.pointer("/params/status").and_then(Value::as_str) {
+            Some("updated") => {
+                let from = frame
+                    .pointer("/params/from")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let to = frame
+                    .pointer("/params/to")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                format!(
+                    "fast-forwarded {}..{}",
+                    app::short_id(from),
+                    app::short_id(to)
+                )
+            }
+            Some("up_to_date") => "already up to date".to_owned(),
+            Some("dirty") => "skipped: uncommitted changes".to_owned(),
+            Some("diverged") => "skipped: branch has diverged from upstream".to_owned(),
+            Some("no_upstream") => "skipped: no upstream branch".to_owned(),
+            Some("detached") => "skipped: detached head".to_owned(),
+            Some("not_repository") => "skipped: not a git repository".to_owned(),
+            other => other.unwrap_or("done").to_owned(),
+        },
+        |error| format!("failed: {error}"),
+    );
+    let now = crate::clock::now();
+    if let Some(tab) = app
+        .tabs
+        .iter_mut()
+        .find(|tab| tab.daemon == git_job.daemon && tab.session == git_job.session)
+    {
+        tab.finish_git_tool(job, &output, now);
+        if git_job.daemon == Daemon::Local {
+            if let Some(branch) = app::git_head(&tab.cwd) {
+                tab.branch = Some(branch);
+            }
+        }
+    }
+    app.touch();
 }
 
 /// changes the active tab to a project on its own daemon.
@@ -1235,7 +1301,6 @@ async fn sync_project(client: &mut Client, key: &str) -> Option<String> {
     reason = "the tui editor holds an rc clipboard, so this future runs on the main task and is never spawned"
 )]
 async fn set_project(client: &mut Client, app: &mut App, daemon: Daemon, key: &str, path: &str) {
-    let update = sync_project(client, key).await;
     let sid = app.tab().session.clone();
     match rpc(
         client,
@@ -1259,9 +1324,7 @@ async fn set_project(client: &mut Client, app: &mut App, daemon: Daemon, key: &s
             app.touch();
             app.tab_mut()
                 .push(app::Role::System, format!("project: {key}"));
-            if let Some(notice) = update {
-                app.tab_mut().push(app::Role::System, notice);
-            }
+            start_git_update(client, app, daemon, key).await;
         }
         Err(err) => app.tab_mut().push(app::Role::Error, err),
     }
@@ -1290,7 +1353,6 @@ async fn enter_project(
         }
         return;
     }
-    let update = sync_project(client, key).await;
     match create_session(client, path).await {
         Ok(id) => {
             if let Err(err) = sync_tabs(client, app, fallback_model, path, daemon).await {
@@ -1301,9 +1363,7 @@ async fn enter_project(
                 app.switch_tab(index);
                 app.tab_mut()
                     .push(app::Role::System, format!("project: {key}"));
-                if let Some(notice) = update {
-                    app.tab_mut().push(app::Role::System, notice);
-                }
+                start_git_update(client, app, daemon, key).await;
             }
         }
         Err(err) => app.tab_mut().push(app::Role::Error, err),
@@ -1503,7 +1563,6 @@ async fn replace_active_tab_with_project(
     key: &str,
     path: &str,
 ) {
-    let update = sync_project(client, key).await;
     let cwd = path.to_owned();
     let rows = match list_sessions(client).await {
         Ok(rows) => rows,
@@ -1538,9 +1597,7 @@ async fn replace_active_tab_with_project(
         .position(|tab| tab.daemon == daemon && tab.session == id)
     {
         app.switch_tab(index);
-        if let Some(notice) = update {
-            app.tab_mut().push(app::Role::System, notice);
-        }
+        start_git_update(client, app, daemon, key).await;
         return;
     }
     let index = app.active.min(app.tabs.len().saturating_sub(1));
@@ -1551,9 +1608,7 @@ async fn replace_active_tab_with_project(
     }
     app.touch();
     open_tab(client, app, &row, fallback_model, daemon).await;
-    if let Some(notice) = update {
-        app.tab_mut().push(app::Role::System, notice);
-    }
+    start_git_update(client, app, daemon, key).await;
 }
 
 /// the directory the active tab works in.
@@ -3337,6 +3392,17 @@ async fn apply_frame(
                 app.tab_mut().push(app::Role::Error, err);
             }
         }
+        "project.update.done" => finish_git_job(app, frame, None),
+        "project.update.error" => finish_git_job(
+            app,
+            frame,
+            Some(
+                frame
+                    .pointer("/params/error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("update failed"),
+            ),
+        ),
         "project.clone" => {
             let job = frame
                 .pointer("/params/job_id")

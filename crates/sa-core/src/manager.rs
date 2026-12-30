@@ -952,16 +952,20 @@ impl Manager {
         job_id
     }
 
-    /// fetches the project's upstream and fast-forwards to it when the worktree is clean.
+    /// starts an asynchronous fetch and fast-forward of a project, pushing
+    /// `project.update.done` or `project.update.error` to `conn` when it finishes.
+    ///
+    /// returns the job id at once so checking into a project does not wait for the remote.
     ///
     /// # Errors
     ///
-    /// an invalid or missing project, or a git/io failure while updating.
-    pub fn update_project(
-        &self,
+    /// an invalid or missing project.
+    pub fn start_update(
+        self: &Arc<Self>,
+        conn: u64,
         group: &str,
         name: &str,
-    ) -> Result<crate::project::Update, crate::project::ProjectError> {
+    ) -> Result<String, crate::project::ProjectError> {
         crate::project::parse_key(&format!("{group}/{name}"))?;
         let path = crate::project::project_path(&self.config.projects_dir, group, name);
         if !path.is_dir() {
@@ -969,7 +973,35 @@ impl Manager {
                 "{group}/{name}"
             )));
         }
-        crate::project::update(&path)
+        let job_id = uuid::Uuid::new_v4().to_string();
+        let manager = Arc::clone(self);
+        let job = job_id.clone();
+        tokio::task::spawn_blocking(move || match crate::project::update(&path) {
+            Ok(update) => {
+                let status = match update {
+                    crate::project::Update::NotRepository => json!({"status": "not_repository"}),
+                    crate::project::Update::UpToDate => json!({"status": "up_to_date"}),
+                    crate::project::Update::Dirty => json!({"status": "dirty"}),
+                    crate::project::Update::Diverged => json!({"status": "diverged"}),
+                    crate::project::Update::NoUpstream => json!({"status": "no_upstream"}),
+                    crate::project::Update::Detached => json!({"status": "detached"}),
+                    crate::project::Update::Updated { from, to } => {
+                        json!({"status": "updated", "from": from, "to": to})
+                    }
+                };
+                let mut payload = status;
+                if let Some(map) = payload.as_object_mut() {
+                    map.insert("job_id".to_owned(), json!(job));
+                }
+                manager.notify(conn, "project.update.done", &payload);
+            }
+            Err(err) => manager.notify(
+                conn,
+                "project.update.error",
+                &json!({"job_id": job, "error": err.to_string()}),
+            ),
+        });
+        Ok(job_id)
     }
 
     /// creates an empty project group directory on this host.

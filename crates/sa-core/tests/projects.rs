@@ -319,6 +319,47 @@ fn update_refuses_to_rewrite_a_diverged_branch() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn updating_runs_in_the_background_and_notifies() {
+    let (source, app, path) = cloned_project();
+    std::fs::write(source.path().join("file.txt"), "two\n").expect("write");
+    let latest = commit_all(source.path(), "two");
+    let _ = path;
+    let manager = manager(app.path());
+    let (conn, mut rx) = manager.register_connection().expect("connection");
+    let job = manager
+        .start_update(conn, "work", "demo")
+        .expect("start update");
+    assert!(!job.is_empty(), "the job id comes back immediately");
+    let frame = tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv())
+        .await
+        .expect("notification within deadline")
+        .expect("notification");
+    assert_eq!(
+        frame.get("method").and_then(serde_json::Value::as_str),
+        Some("project.update.done"),
+        "{frame}"
+    );
+    assert_eq!(
+        frame
+            .pointer("/params/job_id")
+            .and_then(serde_json::Value::as_str),
+        Some(job.as_str())
+    );
+    assert_eq!(
+        frame
+            .pointer("/params/status")
+            .and_then(serde_json::Value::as_str),
+        Some("updated")
+    );
+    assert_eq!(
+        frame
+            .pointer("/params/to")
+            .and_then(serde_json::Value::as_str),
+        Some(latest.as_str())
+    );
+}
+
 #[test]
 fn update_ignores_a_plain_directory() {
     let app = app_dir();
