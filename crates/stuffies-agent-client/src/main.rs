@@ -25,14 +25,26 @@ async fn main() -> ExitCode {
     let default_level = "warn";
     // the tui owns the terminal, so a log line written to stderr is drawn over the
     // interface. while it is up, the log goes to a file instead.
-    let screen = wants_the_screen(parsed.command.as_ref())
+    let screen = if wants_the_screen(parsed.command.as_ref())
         && std::io::stdin().is_terminal()
-        && std::io::stdout().is_terminal();
+        && std::io::stdout().is_terminal()
+    {
+        Screen::Owned
+    } else {
+        Screen::Terminal
+    };
     init_tracing(default_level, screen);
 
     let result = match parsed.command {
         // no subcommand means attach: `sa` on its own should get you working.
-        None => commands::attach(None, false, false).await,
+        None => {
+            commands::attach(commands::AttachRequest {
+                session: None,
+                new: false,
+                line: false,
+            })
+            .await
+        }
         Some(Command::Ping) => ping().await,
         Some(Command::Rpc { stdio }) => {
             if stdio {
@@ -42,7 +54,9 @@ async fn main() -> ExitCode {
             }
         }
         Some(Command::Run { prompt }) => commands::run_once(&prompt).await,
-        Some(Command::Attach { session, new, line }) => commands::attach(session, new, line).await,
+        Some(Command::Attach { session, new, line }) => {
+            commands::attach(commands::AttachRequest { session, new, line }).await
+        }
         Some(Command::Sessions) => commands::sessions().await,
         Some(Command::Lsp) => commands::lsp().await,
         Some(Command::Mcp) => commands::mcp().await,
@@ -58,6 +72,15 @@ async fn main() -> ExitCode {
     }
 }
 
+/// where log lines go: the terminal, or a file while the tui owns the screen.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Screen {
+    /// the invocation prints lines to the terminal.
+    Terminal,
+    /// the tui owns the terminal; a log line would corrupt the display.
+    Owned,
+}
+
 /// whether this invocation can hand the terminal to the tui.
 const fn wants_the_screen(command: Option<&Command>) -> bool {
     match command {
@@ -69,7 +92,7 @@ const fn wants_the_screen(command: Option<&Command>) -> bool {
 }
 
 /// the log filter. `screen` says the tui is about to own the terminal.
-fn filter_for(level: &str, screen: bool) -> tracing_subscriber::EnvFilter {
+fn filter_for(level: &str, screen: Screen) -> tracing_subscriber::EnvFilter {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(level));
     quiet_markdown(filter, screen)
@@ -83,10 +106,10 @@ fn filter_for(level: &str, screen: bool) -> tracing_subscriber::EnvFilter {
 /// else the crate keeps its voice.
 fn quiet_markdown(
     filter: tracing_subscriber::EnvFilter,
-    screen: bool,
+    screen: Screen,
 ) -> tracing_subscriber::EnvFilter {
     match (screen, "tui_markdown=error".parse()) {
-        (true, Ok(directive)) => filter.add_directive(directive),
+        (Screen::Owned, Ok(directive)) => filter.add_directive(directive),
         _ => filter,
     }
 }
@@ -95,8 +118,11 @@ fn quiet_markdown(
 ///
 /// when the tui owns the terminal, a line written to stderr is drawn over the interface,
 /// so the log goes to a file instead. a dependency's warning must never corrupt the display.
-fn init_tracing(level: &str, screen: bool) {
-    let Some(file) = screen.then(|| log_file_in(&log_dir())).flatten() else {
+fn init_tracing(level: &str, screen: Screen) {
+    let Some(file) = (screen == Screen::Owned)
+        .then(|| log_file_in(&log_dir()))
+        .flatten()
+    else {
         tracing_subscriber::fmt()
             .with_writer(std::io::stderr)
             .with_env_filter(filter_for(level, screen))
@@ -160,12 +186,14 @@ async fn proxy_stdio() -> Result<(), String> {
     // shut down explicitly.
     let upstream = async {
         let copied = tokio::io::copy(&mut stdin, &mut sock_write).await;
-        let _ = sock_write.shutdown().await;
+        sock_write.shutdown().await.unwrap_or(());
         copied
     };
     let downstream = async {
         let copied = tokio::io::copy(&mut sock_read, &mut stdout).await;
-        let _ = tokio::io::AsyncWriteExt::flush(&mut stdout).await;
+        tokio::io::AsyncWriteExt::flush(&mut stdout)
+            .await
+            .unwrap_or(());
         copied
     };
 
@@ -225,7 +253,7 @@ mod tests {
         let quiet = tracing_subscriber::fmt()
             .with_env_filter(quiet_markdown(
                 tracing_subscriber::EnvFilter::new("warn"),
-                true,
+                Screen::Owned,
             ))
             .finish();
         tracing::subscriber::with_default(quiet, || {
@@ -239,7 +267,7 @@ mod tests {
         let loud = tracing_subscriber::fmt()
             .with_env_filter(quiet_markdown(
                 tracing_subscriber::EnvFilter::new("warn"),
-                false,
+                Screen::Terminal,
             ))
             .finish();
         tracing::subscriber::with_default(loud, || {

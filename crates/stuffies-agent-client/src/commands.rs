@@ -100,14 +100,14 @@ impl Renderer {
             "llm.delta" => {
                 if let Some(text) = payload.get("text").and_then(Value::as_str) {
                     print!("{text}");
-                    let _ = std::io::stdout().flush();
+                    std::io::stdout().flush().unwrap_or(());
                 }
             }
             "llm.reasoning" => {
                 if self.show_reasoning {
                     if let Some(text) = payload.get("text").and_then(Value::as_str) {
                         print!("\x1b[2m{text}\x1b[0m");
-                        let _ = std::io::stdout().flush();
+                        std::io::stdout().flush().unwrap_or(());
                     }
                 }
             }
@@ -210,7 +210,7 @@ impl Renderer {
             }
             print!("{line}");
         }
-        let _ = std::io::stdout().flush();
+        std::io::stdout().flush().unwrap_or(());
     }
 
     fn tool_completed(&self, payload: &Value) {
@@ -289,10 +289,14 @@ async fn project_cwd(client: &mut Client) -> Result<String> {
         .call("project.list", json!({}))
         .await
         .map_err(|e| format!("project.list failed: {e}"))?;
-    let projects = listed["projects"].as_array().cloned().unwrap_or_default();
+    let projects = listed
+        .get("projects")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
     if let Some(path) = projects
         .first()
-        .and_then(|project| project["path"].as_str())
+        .and_then(|project| project.get("path").and_then(Value::as_str))
     {
         return Ok(path.to_owned());
     }
@@ -303,8 +307,9 @@ async fn project_cwd(client: &mut Client) -> Result<String> {
         )
         .await
         .map_err(|e| format!("project.add failed: {e}"))?;
-    Ok(added["path"]
-        .as_str()
+    Ok(added
+        .get("path")
+        .and_then(Value::as_str)
         .map_or_else(String::new, str::to_owned))
 }
 
@@ -318,8 +323,9 @@ async fn create_session_at(client: &mut Client, cwd: &str) -> Result<String> {
         .call("session.create", json!({"cwd": cwd}))
         .await
         .map_err(|e| format!("session.create failed: {e}"))?;
-    response["session_id"]
-        .as_str()
+    response
+        .get("session_id")
+        .and_then(Value::as_str)
         .map(str::to_owned)
         .ok_or_else(|| "session.create returned no id".to_owned())
 }
@@ -346,15 +352,25 @@ async fn session_for_cwd(client: &mut Client, cwd: &str) -> Result<Option<String
         .map(str::to_owned))
 }
 
+/// what the operator asked to attach to, and how.
+pub struct AttachRequest {
+    /// the session to attach to, when one was named.
+    pub session: Option<String>,
+    /// start a fresh session rather than attaching to an existing one.
+    pub new: bool,
+    /// write plain lines to stdout instead of handing the terminal to the tui.
+    pub line: bool,
+}
+
 /// the session attach lands on: the named one, a fresh one on `--new`, or the project's
 /// active session, making one where none exists.
-async fn attach_session(client: &mut Client, session: Option<String>, new: bool) -> Result<String> {
+async fn attach_session(client: &mut Client, request: &AttachRequest) -> Result<String> {
     let target = project_cwd(client).await?;
-    if new {
+    if request.new {
         return create_session_at(client, &target).await;
     }
-    if let Some(id) = session {
-        return Ok(id);
+    if let Some(id) = &request.session {
+        return Ok(id.clone());
     }
     match session_for_cwd(client, &target).await? {
         Some(id) => Ok(id),
@@ -404,7 +420,7 @@ fn render_context_roots(roots: &[std::path::PathBuf]) -> String {
     let mut out = String::new();
     out.push_str("context roots, global then group then project:\n");
     for root in roots {
-        let _ = writeln!(out, "  {}", root.display());
+        writeln!(out, "  {}", root.display()).unwrap_or(());
     }
 
     let files = sa_core::workspace::context_files_in(roots);
@@ -413,13 +429,14 @@ fn render_context_roots(roots: &[std::path::PathBuf]) -> String {
     } else {
         out.push_str("\ncontext files, outermost scope first:\n");
         for file in &files {
-            let _ = writeln!(
+            writeln!(
                 out,
                 "  {:<18} {} ({} bytes)",
                 file.name,
                 file.path.display(),
                 file.body.len()
-            );
+            )
+            .unwrap_or(());
         }
     }
 
@@ -427,13 +444,14 @@ fn render_context_roots(roots: &[std::path::PathBuf]) -> String {
     if !skills.is_empty() {
         out.push_str("\nskills:\n");
         for skill in &skills {
-            let _ = writeln!(
+            writeln!(
                 out,
                 "  {:<18} {} — {}",
                 skill.name,
                 skill.path.display(),
                 skill.summary
-            );
+            )
+            .unwrap_or(());
         }
     }
     out
@@ -469,7 +487,7 @@ fn render_sessions(response: &Value) -> String {
         "ID", "STATE", "EFFORT", "AGE"
     );
     for session in sessions {
-        let _ = writeln!(
+        writeln!(
             out,
             "{:<38} {:<10} {:<8} {:<6} {}",
             session["id"].as_str().unwrap_or("-"),
@@ -477,15 +495,20 @@ fn render_sessions(response: &Value) -> String {
             session["effort"].as_str().unwrap_or("-"),
             age(session["updated_at"].as_i64().unwrap_or_default()),
             session["title"].as_str().unwrap_or("-"),
-        );
+        )
+        .unwrap_or(());
     }
     out
 }
 
 /// how long since the session last changed, in the shortest unit that reads as an age. a
 /// session is resumed by recency, so the age is the part of the row that decides it.
+#[expect(
+    clippy::integer_division,
+    reason = "splitting an age in seconds into minutes, hours and days; the divisors are constants"
+)]
 fn age(changed: i64) -> String {
-    let seconds = (sa_core::store::now_seconds() - changed).max(0);
+    let seconds = sa_core::store::now_seconds().saturating_sub(changed).max(0);
     match seconds {
         0..=59 => format!("{seconds}s"),
         60..=3599 => format!("{}m", seconds / 60),
@@ -537,13 +560,14 @@ fn render_lsp(response: &Value, config: &std::path::Path) -> String {
             .as_str()
             .filter(|version| !version.is_empty())
             .map_or_else(String::new, |version| format!(" \x1b[2m({version})\x1b[0m"));
-        let _ = writeln!(out, "{ink}{name:<28}\x1b[0m {state}{version}");
+        writeln!(out, "{ink}{name:<28}\x1b[0m {state}{version}").unwrap_or(());
     }
-    let _ = writeln!(
+    writeln!(
         out,
         "\nthe table is {}; an entry there is merged over the built-in servers.",
         config.display()
-    );
+    )
+    .unwrap_or(());
     let searched = response["search_path"]
         .as_array()
         .map(|paths| {
@@ -554,7 +578,7 @@ fn render_lsp(response: &Value, config: &std::path::Path) -> String {
                 .join(":")
         })
         .unwrap_or_default();
-    let _ = writeln!(out, "searched: {searched}");
+    writeln!(out, "searched: {searched}").unwrap_or(());
     out
 }
 
@@ -591,13 +615,13 @@ fn render_mcp(response: &Value, config: &std::path::Path) -> String {
         let name = server["name"].as_str().unwrap_or("-");
         let transport = server["transport"].as_str().unwrap_or("-");
         if let Some(error) = server["error"].as_str() {
-            let _ = writeln!(out, "{name:<20} {transport:<6} unavailable: {error}");
+            writeln!(out, "{name:<20} {transport:<6} unavailable: {error}").unwrap_or(());
         } else {
             let tools = server["tools"].as_array().map_or(0, Vec::len);
-            let _ = writeln!(out, "{name:<20} {transport:<6} {tools} tools");
+            writeln!(out, "{name:<20} {transport:<6} {tools} tools").unwrap_or(());
             for tool in server["tools"].as_array().into_iter().flatten() {
                 if let Some(tool) = tool.as_str() {
-                    let _ = writeln!(out, "    {tool}");
+                    writeln!(out, "    {tool}").unwrap_or(());
                 }
             }
         }
@@ -631,7 +655,11 @@ pub async fn run_once_with(client: &mut Client, prompt: &str) -> Result<()> {
         )
         .await
         .map_err(|e| format!("turn.start failed: {e}"))?;
-    let turn_id = started["turn_id"].as_str().unwrap_or_default().to_owned();
+    let turn_id = started
+        .get("turn_id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
 
     let renderer = Renderer::default();
     loop {
@@ -642,20 +670,26 @@ pub async fn run_once_with(client: &mut Client, prompt: &str) -> Result<()> {
         if frame.get("method").and_then(Value::as_str) != Some("event") {
             continue;
         }
-        let params = &frame["params"];
+        let Some(params) = frame.get("params") else {
+            continue;
+        };
         let kind = params
             .get("kind")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        renderer.event(kind, &params["payload"]);
+        renderer.event(kind, params.get("payload").unwrap_or(&Value::Null));
         if kind == "turn.completed" || kind == "turn.interrupted" {
-            let matches = params["payload"]["turn_id"].as_str() == Some(turn_id.as_str());
+            let matches = params.pointer("/payload/turn_id").and_then(Value::as_str)
+                == Some(turn_id.as_str());
             if matches || turn_id.is_empty() {
                 println!();
                 // a turn that did not reach its own end is a failure the exit status has to
                 // carry: a script watching `sa run` sees nothing else.
                 if kind == "turn.interrupted" {
-                    let cause = params["payload"]["cause"].as_str().unwrap_or("interrupted");
+                    let cause = params
+                        .pointer("/payload/cause")
+                        .and_then(Value::as_str)
+                        .unwrap_or("interrupted");
                     return Err(format!("turn interrupted: {cause}"));
                 }
                 return Ok(());
@@ -700,7 +734,10 @@ async fn goal_command(client: &mut Client, session_id: &str, arg: &str) -> Resul
             .call("goal.stop", json!({"session_id": session_id}))
             .await
             .map_err(|e| format!("goal.stop failed: {e}"))?;
-        let summary = status["summary"].as_str().unwrap_or("stopped by you");
+        let summary = status
+            .get("summary")
+            .and_then(Value::as_str)
+            .unwrap_or("stopped by you");
         println!("sa: goal loop stopped · {summary}");
         return Ok(None);
     }
@@ -708,7 +745,10 @@ async fn goal_command(client: &mut Client, session_id: &str, arg: &str) -> Resul
         .call("goal.set", json!({"session_id": session_id, "text": arg}))
         .await
         .map_err(|e| format!("goal.set failed: {e}"))?;
-    let max = status["max_iterations"].as_u64().unwrap_or_default();
+    let max = status
+        .get("max_iterations")
+        .and_then(Value::as_u64)
+        .unwrap_or_default();
     println!("sa: goal set · stops after {max} nudges · /goal status · /goal stop");
     Ok(Some(arg.to_owned()))
 }
@@ -815,8 +855,8 @@ async fn slash_command(
                 println!("no checkpoints in this workspace");
             }
             for row in rows {
-                let id = row["id"].as_str().unwrap_or("?");
-                let at = row["at"].as_u64().unwrap_or_default();
+                let id = row.get("id").and_then(Value::as_str).unwrap_or("?");
+                let at = row.get("at").and_then(Value::as_u64).unwrap_or_default();
                 println!(
                     "{} \u{b7} {}",
                     sa_tui::app::short_id(id),
@@ -832,7 +872,7 @@ async fn slash_command(
                 )
                 .await
                 .map_err(|e| format!("checkpoint.rewind failed: {e}"))?;
-            let files = done["files"].as_u64().unwrap_or(0);
+            let files = done.get("files").and_then(Value::as_u64).unwrap_or(0);
             println!(
                 "rewound to {} \u{b7} {files} files restored",
                 sa_tui::app::short_id(id)
@@ -862,7 +902,12 @@ async fn slash_command(
                 .map_err(|e| format!("session.usage failed: {e}"))?;
             println!(
                 "{} in ({} cached) / {} out",
-                usage["prompt_tokens"], usage["cached_tokens"], usage["completion_tokens"]
+                usage.get("prompt_tokens").cloned().unwrap_or(Value::Null),
+                usage.get("cached_tokens").cloned().unwrap_or(Value::Null),
+                usage
+                    .get("completion_tokens")
+                    .cloned()
+                    .unwrap_or(Value::Null)
             );
         }
         ("reasoning", arg) => {
@@ -883,12 +928,12 @@ async fn slash_command(
     clippy::future_not_send,
     reason = "the tui editor holds an rc clipboard, so this future runs on the main task and is never spawned"
 )]
-pub async fn attach(session: Option<String>, new: bool, line: bool) -> Result<()> {
+pub async fn attach(request: AttachRequest) -> Result<()> {
     // a terminal gets the whole window: every session is a tab in it, so there is nothing
     // to choose here beyond which tab to land on. the window holds both daemons, so the
     // remote one is connected first when one is configured: a host that does not answer
     // leaves the window working locally and saying why.
-    if !line && std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+    if !request.line && std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
         let local = connect_local().await?;
         let mut daemons = sa_tui::Daemons::local(local);
         if let Some(addr) = crate::cli::remote_addr() {
@@ -897,13 +942,13 @@ pub async fn attach(session: Option<String>, new: bool, line: bool) -> Result<()
                 Err(err) => daemons.with_remote_error(err),
             };
         }
-        return sa_tui::run(&mut daemons, session, new).await;
+        return sa_tui::run(&mut daemons, request.session, request.new).await;
     }
 
     let mut client = connect().await?;
 
     // a pipe gets plain lines for one session, which is also what the tests drive.
-    let mut session_id = attach_session(&mut client, session, new).await?;
+    let mut session_id = attach_session(&mut client, &request).await?;
 
     let attached = client
         .call(
@@ -914,7 +959,7 @@ pub async fn attach(session: Option<String>, new: bool, line: bool) -> Result<()
         .map_err(|e| format!("attach failed: {e}"))?;
 
     let mut renderer = Renderer::default();
-    if let Some(events) = attached["events"].as_array() {
+    if let Some(events) = attached.get("events").and_then(Value::as_array) {
         render_history(&renderer, events);
     }
 
@@ -1019,12 +1064,14 @@ pub async fn attach(session: Option<String>, new: bool, line: bool) -> Result<()
                     .unwrap_or_default();
                 match method {
                     "event" => {
-                        let params = &frame["params"];
+                        let Some(params) = frame.get("params") else {
+                            continue;
+                        };
                         let kind = params
                             .get("kind")
                             .and_then(Value::as_str)
                             .unwrap_or_default();
-                        renderer.event(kind, &params["payload"]);
+                        renderer.event(kind, params.get("payload").unwrap_or(&Value::Null));
                         // a turn the daemon started by itself, as a goal nudge does, is
                         // still a turn: typing during it steers rather than queueing.
                         if kind == "turn.started" {
@@ -1080,12 +1127,19 @@ mod tests {
                     break;
                 };
                 seen.push(request.clone());
-                let method = request["method"].as_str().unwrap_or_default();
+                let method = request
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
                 let result = replies
                     .iter()
                     .find(|(name, _)| *name == method)
                     .map_or_else(|| json!({}), |(_, value)| value.clone());
-                let reply = json!({"jsonrpc": "2.0", "id": request["id"], "result": result});
+                let reply = json!({
+                    "jsonrpc": "2.0",
+                    "id": request.get("id").cloned().unwrap_or(Value::Null),
+                    "result": result
+                });
                 if write
                     .write_all(format!("{reply}\n").as_bytes())
                     .await
@@ -1331,9 +1385,10 @@ mod tests {
             .iter()
             .find(|r| r["method"] == "turn.start")
             .expect("turn.start");
-        assert_eq!(started["params"]["prompt"], "say hello");
+        assert_eq!(started.pointer("/params/prompt"), Some(&json!("say hello")));
         assert_eq!(
-            started["params"]["detach"], true,
+            started.pointer("/params/detach"),
+            Some(&json!(true)),
             "a one-shot turn is detached"
         );
     }

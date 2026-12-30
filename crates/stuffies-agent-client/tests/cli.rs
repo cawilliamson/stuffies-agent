@@ -1,6 +1,7 @@
 //! end-to-end tests for the v1.0 cli client.
 #![expect(
     clippy::expect_used,
+    clippy::indexing_slicing,
     clippy::panic,
     reason = "tests assert by panicking"
 )]
@@ -8,7 +9,7 @@
 use std::io::{BufRead, BufReader, Read as _, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const CLIENT: &str = env!("CARGO_BIN_EXE_sa");
 
@@ -40,6 +41,10 @@ impl Daemon {
         clippy::zombie_processes,
         reason = "the child is waited on in Drop, which the lint cannot see"
     )]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a synchronous test helper polls for the daemon socket with a short sleep"
+    )]
     fn start() -> Self {
         let dir = tempfile::tempdir().expect("tempdir");
         let socket = dir.path().join("daemon.sock");
@@ -66,8 +71,10 @@ impl Daemon {
             .spawn()
             .expect("spawn daemon");
 
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while Instant::now() < deadline {
+        let deadline = sa_core::clock::now()
+            .checked_add(Duration::from_secs(10))
+            .expect("deadline");
+        while sa_core::clock::now() < deadline {
             if socket.exists() {
                 return Self { child, socket, dir };
             }
@@ -86,8 +93,8 @@ impl Daemon {
 
 impl Drop for Daemon {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        drop(self.child.kill());
+        drop(self.child.wait());
     }
 }
 
@@ -193,7 +200,7 @@ fn stdio_proxy_serves_ping() {
     assert_eq!(ping["result"]["sessions"], 0);
 
     drop(stdin);
-    let _ = child.wait();
+    drop(child.wait());
 }
 
 #[test]
@@ -224,7 +231,7 @@ fn stdio_proxy_relays_errors_verbatim() {
     assert_eq!(value["error"]["code"], -32003, "{line}");
 
     drop(stdin);
-    let _ = child.wait();
+    drop(child.wait());
 }
 
 #[test]
@@ -405,6 +412,10 @@ fn an_absent_mcp_config_lists_no_servers() {
 
 /// there is no `sa init`: the daemon makes its own runtime and state directories.
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a synchronous test helper polls for the daemon socket with a short sleep"
+)]
 fn first_run_needs_no_setup() {
     let dir = tempfile::tempdir().expect("tempdir");
     let runtime = dir.path().join("run/nested");
@@ -429,8 +440,10 @@ fn first_run_needs_no_setup() {
         .spawn()
         .expect("spawn daemon");
 
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < deadline && !socket.exists() {
+    let deadline = sa_core::clock::now()
+        .checked_add(Duration::from_secs(10))
+        .expect("deadline");
+    while sa_core::clock::now() < deadline && !socket.exists() {
         std::thread::sleep(Duration::from_millis(20));
     }
     assert!(
@@ -443,8 +456,8 @@ fn first_run_needs_no_setup() {
         "the daemon did not create its state directory at {}",
         state.display()
     );
-    let _ = child.kill();
-    let _ = child.wait();
+    drop(child.kill());
+    drop(child.wait());
 }
 
 /// a missing token is an error at start: the daemon refuses to run rather than serving
@@ -457,6 +470,10 @@ fn first_run_needs_no_setup() {
 /// alone or an environment file with an `OPENAI_API_TOKEN` or `VLLM_API_KEY` line, quoted or bare.
 /// Clients SHALL never see a key.
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a synchronous test helper polls the daemon child with a short sleep"
+)]
 fn a_missing_token_is_an_error_at_start() {
     let dir = tempfile::tempdir().expect("tempdir");
     let mut child = Command::new(daemon_bin())
@@ -474,19 +491,21 @@ fn a_missing_token_is_an_error_at_start() {
 
     // a daemon that started anyway would run for ever, so the wait is bounded and the child
     // is killed rather than left behind.
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = sa_core::clock::now()
+        .checked_add(Duration::from_secs(10))
+        .expect("deadline");
     let status = loop {
         if let Some(status) = child.try_wait().expect("try_wait") {
             break Some(status);
         }
-        if Instant::now() >= deadline {
+        if sa_core::clock::now() >= deadline {
             break None;
         }
         std::thread::sleep(Duration::from_millis(20));
     };
     let Some(status) = status else {
-        let _ = child.kill();
-        let _ = child.wait();
+        drop(child.kill());
+        drop(child.wait());
         panic!("the daemon started without a token and kept running");
     };
     assert!(!status.success(), "a missing token must fail the start");
