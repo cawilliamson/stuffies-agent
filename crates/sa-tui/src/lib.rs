@@ -2266,7 +2266,7 @@ mod daemon_tests {
         assert!(text.starts_with("projects on local:"), "{text}");
         assert!(text.contains("empty (0 projects):"), "{text}");
         assert!(text.contains("work (1 project):"), "{text}");
-        assert!(text.contains("sa (2 files, 1 folder)"), "{text}");
+        assert!(text.contains("sa (1 folder, 2 files)"), "{text}");
     }
 
     fn deleting_project_replies() -> (Client, tokio::task::JoinHandle<Vec<Value>>) {

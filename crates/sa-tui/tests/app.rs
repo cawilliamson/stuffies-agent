@@ -3686,7 +3686,7 @@ fn the_group_picker_lists_groups_and_create_group_then_projects() {
     assert_eq!(app.on_key(key(KeyCode::Enter)), Action::None);
     let projects_shown = screen(&mut app, 100, 20);
     assert!(
-        projects_shown.contains("alpha (0 files, 0 folders)"),
+        projects_shown.contains("alpha (0 folders, 0 files)"),
         "{projects_shown}"
     );
     assert!(
@@ -3907,7 +3907,7 @@ fn a_project_row_shows_its_file_and_folder_counts() {
     );
     app.open_project_picker(Daemon::Local, "work");
     let shown = screen(&mut app, 100, 20);
-    assert!(shown.contains("alpha (12 files, 3 folders)"), "{shown}");
+    assert!(shown.contains("alpha (3 folders, 12 files)"), "{shown}");
 }
 
 #[test]

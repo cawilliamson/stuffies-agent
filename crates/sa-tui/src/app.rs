@@ -1888,12 +1888,12 @@ impl ProjectItem {
     #[must_use]
     pub fn summary(&self) -> String {
         format!(
-            "{} ({} file{}, {} folder{})",
+            "{} ({} folder{}, {} file{})",
             self.name,
-            self.files,
-            if self.files == 1 { "" } else { "s" },
             self.folders,
-            if self.folders == 1 { "" } else { "s" }
+            if self.folders == 1 { "" } else { "s" },
+            self.files,
+            if self.files == 1 { "" } else { "s" }
         )
     }
 }

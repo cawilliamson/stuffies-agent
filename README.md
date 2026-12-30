@@ -96,7 +96,7 @@ retires its sessions; a tab working in it closes, and when it was the last tab a
 opens on the first remaining project of that host (or `personal/default`) while the picker
 returns to host selection. In the group picker `d` deletes an empty group after typing its
 name; non-empty groups must have their projects deleted first. Groups show how many projects
-they contain, projects show how many files and folders they hold, and `/projects` prints the
+they contain, projects show how many folders and files they hold, and `/projects` prints the
 grouped list for the active tab's host with those counts. `/project <group>/<name>` switches
 directly and tab-completes like a directory would.
 
