@@ -22,22 +22,25 @@ async fn main() {
         )
     )
     .is_ok();
-    let _ = writeln!(file, "pushed={pushed}");
+    writeln!(file, "pushed={pushed}").unwrap_or(());
 
     let mut stream = EventStream::new();
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(25);
+    let deadline = tokio::time::Instant::now()
+        .checked_add(std::time::Duration::from_secs(25))
+        .expect("deadline");
     while tokio::time::Instant::now() < deadline {
         if let Ok(Some(Ok(event))) =
             tokio::time::timeout(std::time::Duration::from_millis(200), stream.next()).await
         {
-            let _ = writeln!(file, "{event:?}");
-            let _ = file.flush();
+            writeln!(file, "{event:?}").unwrap_or(());
+            file.flush().unwrap_or(());
         }
     }
 
-    let _ = crossterm::execute!(
+    crossterm::execute!(
         std::io::stdout(),
         crossterm::event::PopKeyboardEnhancementFlags
-    );
-    let _ = crossterm::terminal::disable_raw_mode();
+    )
+    .unwrap_or(());
+    crossterm::terminal::disable_raw_mode().unwrap_or(());
 }

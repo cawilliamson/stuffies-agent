@@ -9,7 +9,8 @@
 #![expect(
     clippy::assert_is_empty,
     clippy::indexing_slicing,
-    reason = "the test vocabulary asserts with messages"
+    clippy::missing_assert_message,
+    reason = "a scenario step is one claim named by its requirement doc, so bare asserts name the claim by where they fail"
 )]
 #![expect(
     clippy::doc_markdown,

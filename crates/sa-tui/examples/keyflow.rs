@@ -21,11 +21,13 @@ fn main() {
         )
     )
     .is_ok();
-    let _ = writeln!(log, "pushed={pushed}");
+    writeln!(log, "pushed={pushed}").unwrap_or(());
 
     let mut app = sa_tui::app::App::new("session-abcdef", "m");
-    let deadline = std::time::Instant::now() + Duration::from_secs(20);
-    while std::time::Instant::now() < deadline {
+    let deadline = sa_tui::clock::now()
+        .checked_add(Duration::from_secs(20))
+        .expect("deadline");
+    while sa_tui::clock::now() < deadline {
         if !event::poll(Duration::from_millis(200)).unwrap_or(false) {
             continue;
         }
@@ -33,16 +35,18 @@ fn main() {
             continue;
         };
         let action = app.on_key(key);
-        let _ = writeln!(
+        writeln!(
             log,
             "{key:?} -> {action:?} input={:?}",
             app.tab().input_text()
-        );
-        let _ = log.flush();
+        )
+        .unwrap_or(());
+        log.flush().unwrap_or(());
     }
-    let _ = crossterm::execute!(
+    crossterm::execute!(
         std::io::stdout(),
         crossterm::event::PopKeyboardEnhancementFlags
-    );
-    let _ = crossterm::terminal::disable_raw_mode();
+    )
+    .unwrap_or(());
+    crossterm::terminal::disable_raw_mode().unwrap_or(());
 }

@@ -20,6 +20,25 @@ use ratatui::Terminal;
 use sa_client::Client;
 use serde_json::{json, Value};
 
+/// which session the window lands on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Landing {
+    /// the session named, or the most recent when none is named.
+    Existing(Option<String>),
+    /// a fresh session, ignoring any named one.
+    New,
+}
+
+/// whether taking the queue back also interrupts the running turn.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Cancel {
+    /// interrupt the running turn.
+    Turn,
+    /// leave the turn running.
+    Keep,
+}
+
 /// the fastest a frame may be rebuilt. streamed deltas invalidate the render on every
 /// token, so an unthrottled loop spends all its time rebuilding the transcript and the UI
 /// stops answering keys.
@@ -215,7 +234,7 @@ pub fn draw<B: ratatui::backend::Backend>(
     clippy::future_not_send,
     reason = "the tui editor holds an rc clipboard, so this future runs on the main task and is never spawned"
 )]
-pub async fn run(daemons: &mut Daemons, session: Option<String>, new: bool) -> Result<(), String> {
+pub async fn run(daemons: &mut Daemons, landing: Landing) -> Result<(), String> {
     crossterm::terminal::enable_raw_mode().map_err(|e| e.to_string())?;
     crossterm::execute!(
         std::io::stdout(),
@@ -267,7 +286,7 @@ pub async fn run(daemons: &mut Daemons, session: Option<String>, new: bool) -> R
     let backend = CrosstermBackend::new(std::io::stdout());
     let mut terminal = Terminal::new(backend).map_err(|e| e.to_string())?;
     terminal.clear().map_err(|e| e.to_string())?;
-    run_with(daemons, session, new, &mut terminal, EventStream::new()).await
+    run_with(daemons, landing, &mut terminal, EventStream::new()).await
 }
 
 /// everything the window loads from the daemons before the first frame is drawn.
@@ -289,11 +308,7 @@ struct Startup {
 }
 
 /// loads every attached daemon's models, projects and sessions, and picks a landing session.
-async fn startup(
-    daemons: &mut Daemons,
-    session: Option<String>,
-    new: bool,
-) -> Result<Startup, String> {
+async fn startup(daemons: &mut Daemons, landing: &Landing) -> Result<Startup, String> {
     let attached = daemons.attached();
     let mut served: std::collections::HashMap<String, app::ServedModel> =
         std::collections::HashMap::new();
@@ -326,7 +341,7 @@ async fn startup(
         }
     }
 
-    let landing = landing_session(daemons, &rows, session, new, &mut project_map).await?;
+    let landing = landing_session(daemons, &rows, landing, &mut project_map).await?;
     Ok(Startup {
         attached,
         served,
@@ -342,12 +357,12 @@ async fn startup(
 async fn landing_session(
     daemons: &mut Daemons,
     rows: &[(Daemon, Value)],
-    session: Option<String>,
-    new: bool,
+    landing: &Landing,
     project_map: &mut std::collections::HashMap<Daemon, Vec<app::ProjectItem>>,
 ) -> Result<String, String> {
-    if !new {
+    if let Landing::Existing(session) = landing {
         let chosen = session
+            .clone()
             .filter(|id| rows.iter().any(|(_, row)| row["id"] == *id))
             .or_else(|| {
                 rows.iter()
@@ -373,7 +388,11 @@ async fn landing_session(
             json!({"group": "personal", "name": "default"}),
         )
         .await?;
-        added["path"].as_str().unwrap_or_default().to_owned()
+        added
+            .get("path")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
     };
     let id = create_session(client, &cwd).await?;
     if let Ok((projects, _groups)) = list_projects(client).await {
@@ -391,8 +410,7 @@ async fn landing_session(
 )]
 async fn run_with<S, B>(
     daemons: &mut Daemons,
-    session: Option<String>,
-    new: bool,
+    landing: Landing,
     terminal: &mut Terminal<B>,
     mut keys: S,
 ) -> Result<(), String>
@@ -408,7 +426,7 @@ where
         mut rows,
         landing,
         group_map,
-    } = startup(daemons, session, new).await?;
+    } = startup(daemons, &landing).await?;
 
     // the strip is ordered by creation time so tabs never shuffle under the operator.
     rows.sort_by_key(|(_, row)| row["created_at"].as_i64().unwrap_or_default());
@@ -416,10 +434,16 @@ where
         return Err("the daemon reported no sessions".to_owned());
     };
     let mut app = App::new(
-        first["id"].as_str().unwrap_or_default().to_owned(),
+        first
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
         tab_model(first, &fallback_model),
     );
-    app.tabs[0].daemon = *first_daemon;
+    if let Some(tab) = app.tabs.first_mut() {
+        tab.daemon = *first_daemon;
+    }
     app.image_picker = ratatui_image::picker::Picker::from_query_stdio().ok();
     app.served = served;
     app.projects = project_map;
@@ -599,7 +623,7 @@ fn close_deleted_project_tabs(app: &mut app::App, daemon: Daemon, key: &str) {
         app.active = if active_removed {
             active
                 .saturating_sub(removed_before)
-                .min(app.tabs.len() - 1)
+                .min(app.tabs.len().saturating_sub(1))
         } else {
             active.saturating_sub(removed_before)
         };
@@ -630,14 +654,20 @@ async fn fresh_session_after_delete(
             json!({"group": "personal", "name": "default"}),
         )
         .await?;
-        added["path"].as_str().unwrap_or_default().to_owned()
+        added
+            .get("path")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
     };
     let id = create_session(client, &cwd).await?;
     let row = json!({"id": id, "cwd": cwd, "state": "active"});
     let model = tab_model(&row, fallback_model);
     if app.tabs.is_empty() {
-        app.add_tab(id, model);
-        app.tabs[0].daemon = daemon;
+        let first = app.add_tab(id, model);
+        if let Some(tab) = app.tabs.get_mut(first) {
+            tab.daemon = daemon;
+        }
     } else {
         app.replace_active(id, model);
         app.tab_mut().daemon = daemon;
@@ -772,7 +802,11 @@ async fn apply_project_action(
                 {
                     Ok(started) => {
                         app.clone = Some(app::CloneProgress {
-                            job_id: started["job_id"].as_str().unwrap_or_default().to_owned(),
+                            job_id: started
+                                .get("job_id")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_owned(),
                             group,
                             name,
                             url: trimmed,
@@ -797,8 +831,16 @@ async fn apply_project_action(
             }
             match rpc(client, "project.add", json!({"group": group, "name": name})).await {
                 Ok(added) => {
-                    let key = added["key"].as_str().unwrap_or_default().to_owned();
-                    let path = added["path"].as_str().unwrap_or_default().to_owned();
+                    let key = added
+                        .get("key")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    let path = added
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
                     if let Ok((projects, groups)) = list_projects(client).await {
                         app.set_projects(daemon, projects, groups);
                     }
@@ -836,12 +878,12 @@ async fn apply_queue_action(
         // pi's escape: take the queue back into the editor, then interrupt.
         Action::Cancel => {
             if let Some(client) = daemons.client(app.tab().daemon) {
-                take_back(client, app, true).await;
+                take_back(client, app, Cancel::Turn).await;
             }
         }
         Action::Dequeue => {
             if let Some(client) = daemons.client(app.tab().daemon) {
-                take_back(client, app, false).await;
+                take_back(client, app, Cancel::Keep).await;
             }
         }
         Action::QueueFocus => app.focus_queue(),
@@ -1121,25 +1163,27 @@ async fn list_projects(
     client: &mut Client,
 ) -> Result<(Vec<app::ProjectItem>, Vec<String>), String> {
     let listed = rpc(client, "project.list", json!({})).await?;
-    let projects = listed["projects"]
-        .as_array()
+    let projects = listed
+        .get("projects")
+        .and_then(Value::as_array)
         .map(|projects| {
             projects
                 .iter()
                 .filter_map(|project| {
                     Some(app::ProjectItem {
-                        group: project["group"].as_str()?.to_owned(),
-                        name: project["name"].as_str()?.to_owned(),
-                        path: project["path"].as_str()?.to_owned(),
-                        files: project["files"].as_u64().unwrap_or(0),
-                        folders: project["folders"].as_u64().unwrap_or(0),
+                        group: project.get("group").and_then(Value::as_str)?.to_owned(),
+                        name: project.get("name").and_then(Value::as_str)?.to_owned(),
+                        path: project.get("path").and_then(Value::as_str)?.to_owned(),
+                        files: project.get("files").and_then(Value::as_u64).unwrap_or(0),
+                        folders: project.get("folders").and_then(Value::as_u64).unwrap_or(0),
                     })
                 })
                 .collect()
         })
         .unwrap_or_default();
-    let groups = listed["groups"]
-        .as_array()
+    let groups = listed
+        .get("groups")
+        .and_then(Value::as_array)
         .map(|groups| {
             groups
                 .iter()
@@ -1164,10 +1208,13 @@ async fn sync_project(client: &mut Client, key: &str) -> Option<String> {
         Ok(update) => update,
         Err(err) => return Some(format!("project: {key} update failed: {err}")),
     };
-    match update["status"].as_str() {
+    match update.get("status").and_then(Value::as_str) {
         Some("updated") => {
-            let from = update["from"].as_str().unwrap_or_default();
-            let to = update["to"].as_str().unwrap_or_default();
+            let from = update
+                .get("from")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let to = update.get("to").and_then(Value::as_str).unwrap_or_default();
             Some(format!(
                 "project: {key} updated {}..{}",
                 app::short_id(from),
@@ -1198,7 +1245,11 @@ async fn set_project(client: &mut Client, app: &mut App, daemon: Daemon, key: &s
     .await
     {
         Ok(result) => {
-            let cwd = result["cwd"].as_str().unwrap_or(path).to_owned();
+            let cwd = result
+                .get("cwd")
+                .and_then(Value::as_str)
+                .unwrap_or(path)
+                .to_owned();
             let branch = (daemon == Daemon::Local)
                 .then(|| app::git_head(&cwd))
                 .flatten();
@@ -1281,8 +1332,9 @@ fn tab_model(row: &Value, fallback: &str) -> String {
 /// creates a session rooted at `cwd` and returns its id.
 async fn create_session(client: &mut Client, cwd: &str) -> Result<String, String> {
     let created = rpc(client, "session.create", json!({"cwd": cwd})).await?;
-    created["session_id"]
-        .as_str()
+    created
+        .get("session_id")
+        .and_then(Value::as_str)
         .map(str::to_owned)
         .ok_or_else(|| "session.create returned no id".to_owned())
 }
@@ -1315,7 +1367,9 @@ async fn open_tab(
     }
     if !app.tabs.iter().any(|tab| tab.session == id) {
         let index = app.add_tab(id.to_owned(), tab_model(row, fallback_model));
-        app.tabs[index].daemon = daemon;
+        if let Some(tab) = app.tabs.get_mut(index) {
+            tab.daemon = daemon;
+        }
     }
     if let Some(tab) = app.tab_for(id) {
         tab.daemon = daemon;
@@ -1349,11 +1403,14 @@ async fn open_tab(
                 break;
             }
         };
-        let Some(events) = replay["events"].as_array() else {
+        let Some(events) = replay.get("events").and_then(Value::as_array) else {
             break;
         };
         for event in events {
-            let kind = event["kind"].as_str().unwrap_or_default();
+            let kind = event
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
             match kind {
                 "turn.started" => running = Some(true),
                 "turn.completed" | "turn.interrupted" => running = Some(false),
@@ -1361,11 +1418,14 @@ async fn open_tab(
             }
             if let Some(tab) = app.tab_for(id) {
                 // history, not generation: it must not touch the rate meter.
-                tab.on_replay(kind, &event["payload"]);
+                tab.on_replay(kind, event.get("payload").unwrap_or(&Value::Null));
             }
         }
-        let more = replay["more"].as_bool().unwrap_or(false);
-        let next = replay["next_seq"].as_u64().unwrap_or(from_seq);
+        let more = replay.get("more").and_then(Value::as_bool).unwrap_or(false);
+        let next = replay
+            .get("next_seq")
+            .and_then(Value::as_u64)
+            .unwrap_or(from_seq);
         if !more || next <= from_seq {
             break;
         }
@@ -1468,7 +1528,7 @@ async fn replace_active_tab_with_project(
             }
         }
     };
-    let Some(id) = row["id"].as_str().map(str::to_owned) else {
+    let Some(id) = row.get("id").and_then(Value::as_str).map(str::to_owned) else {
         return;
     };
     // that session is already open as a tab: land on it rather than showing it twice.
@@ -1485,8 +1545,10 @@ async fn replace_active_tab_with_project(
     }
     let index = app.active.min(app.tabs.len().saturating_sub(1));
     let model = tab_model(&row, fallback_model);
-    app.tabs[index] = app::Tab::new(id, model);
-    app.tabs[index].daemon = daemon;
+    if let Some(tab) = app.tabs.get_mut(index) {
+        *tab = app::Tab::new(id, model);
+        tab.daemon = daemon;
+    }
     app.touch();
     open_tab(client, app, &row, fallback_model, daemon).await;
     if let Some(notice) = update {
@@ -1511,12 +1573,12 @@ const RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
     clippy::future_not_send,
     reason = "the tui editor holds an rc clipboard, so this future runs on the main task and is never spawned"
 )]
-async fn take_back(client: &mut Client, app: &mut App, cancel: bool) {
+async fn take_back(client: &mut Client, app: &mut App, cancel: Cancel) {
     let sid = app.tab().session.clone();
     if let Some(texts) = take_back_queue(client, &sid).await {
         restore_queue(app, &texts);
     }
-    if cancel {
+    if cancel == Cancel::Turn {
         drop(rpc(client, "turn.cancel", json!({"session_id": sid})).await);
     }
 }
@@ -1532,8 +1594,9 @@ async fn take_back_queue(client: &mut Client, session_id: &str) -> Option<Vec<St
     let mut texts: Vec<String> = Vec::new();
     for key in ["steering", "follow_up"] {
         texts.extend(
-            queue[key]
-                .as_array()
+            queue
+                .get(key)
+                .and_then(Value::as_array)
                 .into_iter()
                 .flatten()
                 .filter_map(|value| value.as_str().map(str::to_owned)),
@@ -1683,9 +1746,21 @@ mod tests {
 }
 
 #[cfg(test)]
-#[expect(clippy::expect_used, reason = "tests assert by panicking")]
+#[expect(
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    reason = "tests assert by panicking"
+)]
 mod daemon_tests {
     use super::*;
+    /// whether a scripted daemon answers a method in call order or by match.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ReplyOrder {
+        /// each request takes the next scripted reply.
+        Sequential,
+        /// each request finds the reply named for its method.
+        Matching,
+    }
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::UnixStream;
 
@@ -1695,7 +1770,7 @@ mod daemon_tests {
     fn daemon(
         replies: Vec<(&'static str, Value)>,
     ) -> (Client, tokio::task::JoinHandle<Vec<Value>>) {
-        serve(replies, false)
+        serve(replies, ReplyOrder::Matching)
     }
 
     /// a daemon that answers in the order it was given, so a method called twice can be
@@ -1703,12 +1778,12 @@ mod daemon_tests {
     fn daemon_ordered(
         replies: Vec<(&'static str, Value)>,
     ) -> (Client, tokio::task::JoinHandle<Vec<Value>>) {
-        serve(replies, true)
+        serve(replies, ReplyOrder::Sequential)
     }
 
     fn serve(
         replies: Vec<(&'static str, Value)>,
-        ordered: bool,
+        order: ReplyOrder,
     ) -> (Client, tokio::task::JoinHandle<Vec<Value>>) {
         let (ours, theirs) = UnixStream::pair().expect("socketpair");
         let handle = tokio::spawn(async move {
@@ -1721,10 +1796,13 @@ mod daemon_tests {
                     break;
                 };
                 seen.push(request.clone());
-                let method = request["method"].as_str().unwrap_or_default();
-                let result = if ordered {
+                let method = request
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let result = if order == ReplyOrder::Sequential {
                     let reply = replies.get(served).map(|(_, value)| value.clone());
-                    served += 1;
+                    served = served.saturating_add(1);
                     reply
                 } else {
                     replies
@@ -1732,7 +1810,11 @@ mod daemon_tests {
                         .find(|(name, _)| *name == method)
                         .map(|(_, value)| value.clone())
                 };
-                let reply = json!({"jsonrpc": "2.0", "id": request["id"], "result": result.unwrap_or_else(|| json!({}))});
+                let reply = json!({
+                    "jsonrpc": "2.0",
+                    "id": request.get("id").cloned().unwrap_or(Value::Null),
+                    "result": result.unwrap_or_else(|| json!({}))
+                });
                 if write
                     .write_all(format!("{reply}\n").as_bytes())
                     .await
@@ -1797,8 +1879,7 @@ mod daemon_tests {
         ));
         run_with(
             &mut Daemons::local(client),
-            Some("beta".to_owned()),
-            false,
+            Landing::Existing(Some("beta".to_owned())),
             &mut terminal,
             keys(vec![quit]),
         )
@@ -2025,8 +2106,7 @@ mod daemon_tests {
 
         run_with(
             &mut Daemons::local(client),
-            Some("s1".to_owned()),
-            false,
+            Landing::Existing(Some("s1".to_owned())),
             &mut terminal,
             keys(stream),
         )
@@ -2075,8 +2155,7 @@ mod daemon_tests {
 
         run_with(
             &mut Daemons::local(client),
-            Some("s1".to_owned()),
-            false,
+            Landing::Existing(Some("s1".to_owned())),
             &mut terminal,
             keys(stream),
         )
@@ -2117,8 +2196,7 @@ mod daemon_tests {
         ));
         run_with(
             &mut Daemons::local(client),
-            Some("s1".to_owned()),
-            false,
+            Landing::Existing(Some("s1".to_owned())),
             &mut terminal,
             keys(vec![quit]),
         )
@@ -2154,8 +2232,7 @@ mod daemon_tests {
         ));
         run_with(
             &mut Daemons::local(client),
-            Some("s1".to_owned()),
-            false,
+            Landing::Existing(Some("s1".to_owned())),
             &mut terminal,
             keys(vec![quit]),
         )
@@ -2490,8 +2567,7 @@ mod daemon_tests {
         stream.push(press(crossterm::event::KeyCode::Enter));
         run_with(
             &mut daemons,
-            Some("s1".to_owned()),
-            false,
+            Landing::Existing(Some("s1".to_owned())),
             &mut terminal,
             keys(stream),
         )
@@ -2527,8 +2603,7 @@ mod daemon_tests {
         stream.push(press(crossterm::event::KeyCode::Enter));
         run_with(
             &mut Daemons::local(client),
-            Some("s1".to_owned()),
-            false,
+            Landing::Existing(Some("s1".to_owned())),
             &mut terminal,
             keys(stream),
         )
@@ -2563,8 +2638,7 @@ mod daemon_tests {
         stream.push(quit);
         run_with(
             &mut Daemons::local(client),
-            Some("s1".to_owned()),
-            false,
+            Landing::Existing(Some("s1".to_owned())),
             &mut terminal,
             keys(stream),
         )
@@ -2614,8 +2688,7 @@ mod daemon_tests {
 
         run_with(
             &mut Daemons::local(client),
-            Some("s1".to_owned()),
-            false,
+            Landing::Existing(Some("s1".to_owned())),
             &mut terminal,
             keys(stream),
         )
@@ -2657,8 +2730,7 @@ mod daemon_tests {
 
         run_with(
             &mut Daemons::local(client),
-            Some("s1".to_owned()),
-            false,
+            Landing::Existing(Some("s1".to_owned())),
             &mut terminal,
             keys(stream),
         )
@@ -2689,8 +2761,7 @@ mod daemon_tests {
 
         run_with(
             &mut Daemons::local(client),
-            Some("s1".to_owned()),
-            false,
+            Landing::Existing(Some("s1".to_owned())),
             &mut terminal,
             keys(stream),
         )
@@ -2715,8 +2786,7 @@ mod daemon_tests {
         stream.push(press(crossterm::event::KeyCode::Enter));
         run_with(
             &mut Daemons::local(client),
-            Some("s1".to_owned()),
-            false,
+            Landing::Existing(Some("s1".to_owned())),
             &mut terminal,
             keys(stream),
         )
@@ -2744,8 +2814,7 @@ mod daemon_tests {
         stream.push(press(crossterm::event::KeyCode::Enter));
         run_with(
             &mut Daemons::local(client),
-            Some("s1".to_owned()),
-            false,
+            Landing::Existing(Some("s1".to_owned())),
             &mut terminal,
             keys(stream),
         )
@@ -2916,7 +2985,11 @@ async fn run_command(
             .await
             {
                 Ok(result) => {
-                    let id = result["term_id"].as_str().unwrap_or_default().to_owned();
+                    let id = result
+                        .get("term_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
                     app.open_term(id, cols, rows);
                 }
                 Err(err) => app.tab_mut().push(app::Role::Error, err),
@@ -2928,7 +3001,11 @@ async fn run_command(
         // one command is one answer: a reply is a single entry, however many rows it lists.
         "/lsp" => match rpc(client, "lsp.list", json!({})).await {
             Ok(list) => {
-                let servers = list["servers"].as_array().cloned().unwrap_or_default();
+                let servers = list
+                    .get("servers")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
                 let rows: Vec<String> = servers
                     .iter()
                     .map(|row| {
@@ -3014,7 +3091,7 @@ async fn run_command(
             .await
             {
                 Ok(done) => {
-                    let files = done["files"].as_u64().unwrap_or(0);
+                    let files = done.get("files").and_then(Value::as_u64).unwrap_or(0);
                     app.tab_mut().push(
                         app::Role::System,
                         format!("rewound to {} · {files} files restored", app::short_id(arg)),
@@ -3236,10 +3313,19 @@ async fn apply_frame(
         .unwrap_or_default();
     match method {
         "event" => {
-            let sid = frame["params"]["session_id"].as_str().unwrap_or_default();
-            let kind = frame["params"]["kind"].as_str().unwrap_or_default();
+            let sid = frame
+                .pointer("/params/session_id")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let kind = frame
+                .pointer("/params/kind")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
             if let Some(tab) = app.tab_for(sid) {
-                tab.on_event(kind, &frame["params"]["payload"]);
+                tab.on_event(
+                    kind,
+                    frame.pointer("/params/payload").unwrap_or(&Value::Null),
+                );
             }
         }
         "sessions.changed" => {
@@ -3252,25 +3338,34 @@ async fn apply_frame(
             }
         }
         "project.clone" => {
-            let job = frame["params"]["job_id"].as_str().unwrap_or_default();
+            let job = frame
+                .pointer("/params/job_id")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
             if let Some(clone) = app.clone.as_mut().filter(|clone| clone.job_id == job) {
-                clone.stage = frame["params"]["stage"]
-                    .as_str()
+                clone.stage = frame
+                    .pointer("/params/stage")
+                    .and_then(Value::as_str)
                     .unwrap_or(clone.stage.as_str())
                     .to_owned();
                 app.touch();
             }
         }
         "project.clone.done" => {
-            let job = frame["params"]["job_id"].as_str().unwrap_or_default();
+            let job = frame
+                .pointer("/params/job_id")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
             if app.clone.as_ref().is_some_and(|clone| clone.job_id == job) {
                 app.clone = None;
-                let key = frame["params"]["key"]
-                    .as_str()
+                let key = frame
+                    .pointer("/params/key")
+                    .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_owned();
-                let path = frame["params"]["path"]
-                    .as_str()
+                let path = frame
+                    .pointer("/params/path")
+                    .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_owned();
                 if let Ok((projects, groups)) = list_projects(client).await {
@@ -3283,10 +3378,14 @@ async fn apply_frame(
             }
         }
         "project.clone.error" => {
-            let job = frame["params"]["job_id"].as_str().unwrap_or_default();
+            let job = frame
+                .pointer("/params/job_id")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
             if let Some(clone) = app.clone.take().filter(|clone| clone.job_id == job) {
-                let error = frame["params"]["error"]
-                    .as_str()
+                let error = frame
+                    .pointer("/params/error")
+                    .and_then(Value::as_str)
                     .unwrap_or("clone failed")
                     .to_owned();
                 app.tab_mut().push(app::Role::Error, error.clone());
@@ -3303,9 +3402,15 @@ async fn apply_frame(
         }
         // the daemon's shell said something: parse it into the screen and draw.
         "term.output" => {
-            let id = frame["params"]["term_id"].as_str().unwrap_or_default();
+            let id = frame
+                .pointer("/params/term_id")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
             if let Some(term) = app.term.as_mut().filter(|term| term.id == id) {
-                let data = frame["params"]["data"].as_str().unwrap_or_default();
+                let data = frame
+                    .pointer("/params/data")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
                 if let Ok(bytes) =
                     base64::Engine::decode(&base64::engine::general_purpose::STANDARD, data)
                 {
@@ -3316,7 +3421,10 @@ async fn apply_frame(
         }
         // the shell exited on its own: nothing is left to type into.
         "term.exited" => {
-            let id = frame["params"]["term_id"].as_str().unwrap_or_default();
+            let id = frame
+                .pointer("/params/term_id")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
             if app.term.as_ref().is_some_and(|term| term.id == id) {
                 app.term = None;
                 app.touch();

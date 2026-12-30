@@ -20,6 +20,66 @@ const RATE_WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
 const FLASH_DURATION: std::time::Duration = std::time::Duration::from_millis(2400);
 const FLASH_PHASE: std::time::Duration = std::time::Duration::from_millis(400);
 
+/// whether an event arrived from the daemon's stream or came back from a replay.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Source {
+    /// an event that arrived live, so its timing counts as generation.
+    Live,
+    /// an event replayed from the log; its timing does not count.
+    Replay,
+}
+
+impl Source {
+    const fn is_live(self) -> bool {
+        matches!(self, Self::Live)
+    }
+}
+
+/// how a body section is rendered.
+#[derive(Clone, Copy)]
+struct BodyStyle {
+    /// render the text as markdown; plain text is shown as it came.
+    markdown: bool,
+    /// slant the text.
+    italic: bool,
+}
+
+impl BodyStyle {
+    /// plain monospace text.
+    const PLAIN: Self = Self {
+        markdown: false,
+        italic: false,
+    };
+    /// text rendered as markdown.
+    const MARKDOWN: Self = Self {
+        markdown: true,
+        italic: false,
+    };
+    /// markdown rendered as an aside.
+    const ITALIC: Self = Self {
+        markdown: true,
+        italic: true,
+    };
+}
+
+/// whether a tool frame shows its whole output or only the preview.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Expansion {
+    /// the whole output.
+    Expanded,
+    /// the preview, with a hint to expand.
+    Collapsed,
+}
+
+/// what a path completion may return.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CompletionKind {
+    /// files and directories.
+    Any,
+    /// directories only, for the arguments that can only name a directory.
+    Directories,
+}
+
 /// the context a session was given, as one tree rooted at the project it applies to.
 ///
 /// the tree names the project as `<host>:<group>/<project>` and groups its files by the
@@ -84,7 +144,7 @@ pub fn context_summary(host: &str, cwd: &str, groups: &[Value]) -> String {
         let mut files = files;
         files.sort_by(|left, right| left.1.cmp(&right.1));
         for (file, relative, tokens) in files {
-            total += tokens;
+            total = total.saturating_add(tokens);
             let provider_scope = file["provider"].as_str().and_then(scope_of);
             let scope = provider_scope.or(group_scope);
             let mut path = scope_cursor(&mut root, scope);
@@ -96,7 +156,10 @@ pub fn context_summary(host: &str, cwd: &str, groups: &[Value]) -> String {
                 continue;
             };
             for part in parts {
-                let children = &mut node_at(&mut root, &path).children;
+                let Some(node) = node_at(&mut root, &path) else {
+                    break;
+                };
+                let children = &mut node.children;
                 let index = children.iter().position(|node| node.label == part);
                 let index = index.unwrap_or_else(|| {
                     children.push(ContextNode {
@@ -105,16 +168,18 @@ pub fn context_summary(host: &str, cwd: &str, groups: &[Value]) -> String {
                         children: Vec::new(),
                         fixed: false,
                     });
-                    children.len() - 1
+                    children.len().saturating_sub(1)
                 });
                 path.push(index);
             }
-            node_at(&mut root, &path).children.push(ContextNode {
-                label: name.to_owned(),
-                tokens: Some(tokens),
-                children: Vec::new(),
-                fixed: false,
-            });
+            if let Some(node) = node_at(&mut root, &path) {
+                node.children.push(ContextNode {
+                    label: name.to_owned(),
+                    tokens: Some(tokens),
+                    children: Vec::new(),
+                    fixed: false,
+                });
+            }
         }
     }
 
@@ -149,7 +214,7 @@ fn scope_cursor(root: &mut ContextNode, scope: Option<&str>) -> Vec<usize> {
                 children: Vec::new(),
                 fixed: true,
             });
-            children.len() - 1
+            children.len().saturating_sub(1)
         });
     vec![index]
 }
@@ -166,12 +231,12 @@ struct ContextNode {
 
 /// walks to the entry a cursor points at, so the tree can be built without holding a
 /// borrow across iterations.
-fn node_at<'a>(root: &'a mut ContextNode, cursor: &[usize]) -> &'a mut ContextNode {
+fn node_at<'a>(root: &'a mut ContextNode, cursor: &[usize]) -> Option<&'a mut ContextNode> {
     let mut node = root;
-    for index in cursor {
-        node = &mut node.children[*index];
+    for &index in cursor {
+        node = node.children.get_mut(index)?;
     }
-    node
+    Some(node)
 }
 
 /// folds a directory that holds nothing but one other directory into a single line, so a
@@ -180,7 +245,10 @@ fn collapse(node: ContextNode) -> ContextNode {
     let mut node = node;
     // a directory that holds one thing is that thing's path: `i-have-adhd/SKILL.md`
     // rather than a folder with a single line under it.
-    while node.tokens.is_none() && node.children.len() == 1 && !node.children[0].fixed {
+    while node.tokens.is_none()
+        && node.children.len() == 1
+        && node.children.first().is_some_and(|child| !child.fixed)
+    {
         let only = node.children.remove(0);
         node.label = format!("{}/{}", node.label, only.label);
         if only.tokens.is_some() {
@@ -234,7 +302,7 @@ fn with_thousands(value: u64) -> String {
     let digits = value.to_string();
     let mut out = String::new();
     for (index, digit) in digits.chars().enumerate() {
-        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+        if index > 0 && digits.len().saturating_sub(index).is_multiple_of(3) {
             out.push(',');
         }
         out.push(digit);
@@ -252,6 +320,10 @@ pub fn short_id(id: &str) -> &str {
 /// how long ago a checkpoint was made, as a timeline shows it. relative rather than absolute:
 /// the question a timeline answers is "how far back is this", not "what date was that".
 #[must_use]
+#[expect(
+    clippy::integer_division,
+    reason = "splitting an age in seconds into minutes, hours and days; the divisors are constants"
+)]
 pub fn when(at: u64) -> String {
     let now = crate::clock::now_seconds();
     let ago = now.saturating_sub(at);
@@ -830,7 +902,7 @@ impl Tab {
         self.queue_focus = self
             .queue_focus
             .filter(|_| !self.queued.is_empty())
-            .map(|index| index.min(self.queued.len() - 1));
+            .map(|index| index.min(self.queued.len().saturating_sub(1)));
     }
 
     /// where a flat queue index sits within its own queue.
@@ -872,19 +944,29 @@ impl Tab {
             .char_indices()
             .nth(cursor)
             .map_or(text.len(), |(index, _)| index);
-        let before = &text[..byte];
+        let Some(before) = text.get(..byte) else {
+            return false;
+        };
         let start = before
             .char_indices()
             .rev()
             .find(|(_, character)| character.is_whitespace())
-            .map_or(0, |(index, character)| index + character.len_utf8());
-        let token = &text[start..byte];
-        let Some(completed) = complete_token(token, false) else {
+            .map_or(0, |(index, character)| {
+                index.saturating_add(character.len_utf8())
+            });
+        let (Some(token), Some(head), Some(tail)) =
+            (text.get(start..byte), text.get(..start), text.get(byte..))
+        else {
             return false;
         };
-        let replacement = completed;
-        let new_text = format!("{}{}{}", &text[..start], replacement, &text[byte..]);
-        let new_cursor = text[..start].chars().count() + replacement.chars().count();
+        let Some(replacement) = complete_token(token, CompletionKind::Any) else {
+            return false;
+        };
+        let new_text = format!("{head}{replacement}{tail}");
+        let new_cursor = head
+            .chars()
+            .count()
+            .saturating_add(replacement.chars().count());
         self.set_input(&new_text);
         self.cursor_to(new_cursor);
         true
@@ -902,12 +984,12 @@ impl Tab {
     fn cursor_offset(&self) -> usize {
         let (line, column) = (self.editor.cursor.row, self.editor.cursor.col);
         let text = self.input_text();
-        let mut offset = 0;
+        let mut offset = 0_usize;
         for (index, row) in text.split('\n').enumerate() {
             if index == line {
-                return offset + column.min(row.chars().count());
+                return offset.saturating_add(column.min(row.chars().count()));
             }
-            offset += row.chars().count() + 1;
+            offset = offset.saturating_add(row.chars().count()).saturating_add(1);
         }
         text.chars().count()
     }
@@ -922,7 +1004,7 @@ impl Tab {
                 self.editor.cursor = edtui::Index2::new(index, remaining);
                 return;
             }
-            remaining -= width + 1;
+            remaining = remaining.saturating_sub(width.saturating_add(1));
         }
         self.cursor_to_end();
     }
@@ -947,7 +1029,8 @@ impl Tab {
         for (index, character) in text.chars().enumerate() {
             if index == cursor {
                 let line = lines.len().saturating_sub(1);
-                at = Some((line, lines[line].chars().count()));
+                let column = lines.get(line).map_or(0, |text| text.chars().count());
+                at = Some((line, column));
             }
             if character == '\n' {
                 lines.push(String::new());
@@ -957,7 +1040,8 @@ impl Tab {
         }
         let (line, column) = at.unwrap_or_else(|| {
             let line = lines.len().saturating_sub(1);
-            (line, lines[line].chars().count())
+            let column = lines.get(line).map_or(0, |text| text.chars().count());
+            (line, column)
         });
         (lines, line, column)
     }
@@ -1071,14 +1155,15 @@ impl Tab {
         let index = match self.history_at {
             None => {
                 self.history_draft = self.input_text();
-                self.history.len() - 1
+                self.history.len().saturating_sub(1)
             }
             Some(0) => 0,
-            Some(index) => index - 1,
+            Some(index) => index.saturating_sub(1),
         };
         self.history_at = Some(index);
-        let text = self.history[index].clone();
-        self.set_input(&text);
+        if let Some(text) = self.history.get(index).cloned() {
+            self.set_input(&text);
+        }
     }
 
     /// the next prompt. past the newest one, the composer goes back to what was being typed
@@ -1087,10 +1172,12 @@ impl Tab {
         let Some(index) = self.history_at else {
             return;
         };
-        if index + 1 < self.history.len() {
-            self.history_at = Some(index + 1);
-            let text = self.history[index + 1].clone();
-            self.set_input(&text);
+        let next = index.saturating_add(1);
+        if next < self.history.len() {
+            self.history_at = Some(next);
+            if let Some(text) = self.history.get(next).cloned() {
+                self.set_input(&text);
+            }
             return;
         }
         self.history_at = None;
@@ -1124,7 +1211,9 @@ impl Tab {
         }
         if let Some(last) = self.last_delta {
             // a stall between deltas is the model doing nothing: it is not counted.
-            self.stream_elapsed += now.saturating_duration_since(last).min(STALL_GAP);
+            self.stream_elapsed = self
+                .stream_elapsed
+                .saturating_add(now.saturating_duration_since(last).min(STALL_GAP));
         }
         self.last_delta = Some(now);
         self.streaming = true;
@@ -1146,7 +1235,9 @@ impl Tab {
     /// gap so a burst followed by a pause does not read as an absurd rate.
     fn end_stream(&mut self, now: std::time::Instant) {
         if let Some(last) = self.last_delta.take() {
-            self.stream_elapsed += now.saturating_duration_since(last).min(STALL_GAP);
+            self.stream_elapsed = self
+                .stream_elapsed
+                .saturating_add(now.saturating_duration_since(last).min(STALL_GAP));
         }
         self.streaming = false;
         // the live window restarts when text resumes, so a pause cannot dilute it.
@@ -1233,7 +1324,13 @@ impl Tab {
                 self.tok_per_sec = rate;
             } else {
                 self.tok_per_sec = rate;
-                let phase = (elapsed.as_millis() / FLASH_PHASE.as_millis().max(1)) % 2;
+                let period = FLASH_PHASE.as_millis().max(1);
+                let phase = elapsed
+                    .as_millis()
+                    .checked_div(period)
+                    .unwrap_or(0)
+                    .checked_rem(2)
+                    .unwrap_or(0);
                 self.flash_highlight = phase == 0;
             }
         } else {
@@ -1298,22 +1395,28 @@ impl Tab {
 
     /// a live event from the daemon.
     pub fn on_event(&mut self, kind: &str, payload: &Value) {
-        self.apply_event(kind, payload, crate::clock::now(), true);
+        self.apply_event(kind, payload, crate::clock::now(), Source::Live);
     }
 
     /// a replayed event, on the way back from disk. it rebuilds the transcript and the
     /// status, but never touches the rate: a replay is not generation, and timing one
     /// produces the nonsense four-figure rates that made the bar untrustworthy.
     pub fn on_replay(&mut self, kind: &str, payload: &Value) {
-        self.apply_event(kind, payload, crate::clock::now(), false);
+        self.apply_event(kind, payload, crate::clock::now(), Source::Replay);
     }
 
     /// applies one live event, stamped as arriving at `now`.
     pub fn on_event_at(&mut self, kind: &str, payload: &Value, now: std::time::Instant) {
-        self.apply_event(kind, payload, now, true);
+        self.apply_event(kind, payload, now, Source::Live);
     }
 
-    fn apply_event(&mut self, kind: &str, payload: &Value, now: std::time::Instant, live: bool) {
+    fn apply_event(
+        &mut self,
+        kind: &str,
+        payload: &Value,
+        now: std::time::Instant,
+        source: Source,
+    ) {
         match kind {
             "checkpoint" => {
                 // the transcript is the timeline: a checkpoint is drawn where the turn made
@@ -1341,26 +1444,26 @@ impl Tab {
                 );
             }
             "llm.completed" => {
-                if live {
+                if source.is_live() {
                     self.end_stream(now);
                 }
                 self.close_last(now);
             }
             "llm.delta" => {
                 let text = payload.get("text").and_then(Value::as_str).unwrap_or("");
-                if live {
+                if source.is_live() {
                     self.note_delta(text, now);
                 }
-                self.append_stream_as(Role::Assistant, text, now, live);
+                self.append_stream_as(Role::Assistant, text, now, source);
             }
             "llm.reasoning" => {
                 let text = payload.get("text").and_then(Value::as_str).unwrap_or("");
                 // thinking is the model producing tokens, so it counts. only silence is
                 // excluded, and the gap logic already handles that.
-                if live {
+                if source.is_live() {
                     self.note_delta(text, now);
                 }
-                self.append_stream_as(Role::Thinking, text, now, live);
+                self.append_stream_as(Role::Thinking, text, now, source);
             }
             "session.cwd" => {
                 if let Some(cwd) = payload.get("cwd").and_then(Value::as_str) {
@@ -1383,7 +1486,7 @@ impl Tab {
                 let text = payload.get("text").and_then(Value::as_str).unwrap_or("");
                 if !text.is_empty() {
                     self.tool_running = true;
-                    self.append_stream_as(Role::ToolOutput, text, now, live);
+                    self.append_stream_as(Role::ToolOutput, text, now, source);
                 }
             }
             "tool.failed" => {
@@ -1396,7 +1499,7 @@ impl Tab {
                 self.push(Role::Error, error.to_owned());
             }
             "tool.requested" => {
-                if live {
+                if source.is_live() {
                     self.end_stream(now);
                 }
                 let tool = payload
@@ -1413,7 +1516,7 @@ impl Tab {
                 entry.tool = Some(tool.to_owned());
                 entry.running = true;
                 // a replayed call is not running now: timing it would invent a duration.
-                if live {
+                if source.is_live() {
                     entry.started = Some(now);
                 }
                 self.close_last(now);
@@ -1424,22 +1527,34 @@ impl Tab {
                 self.status.turn_running = false;
                 self.tool_running = false;
                 self.settle_tool(now);
-                let reported = payload["usage"]["completion_tokens"].as_u64();
-                if live {
+                let reported = payload
+                    .pointer("/usage/completion_tokens")
+                    .and_then(Value::as_u64);
+                if source.is_live() {
                     self.finish_message(now, reported);
                 }
                 self.note_truncation(payload);
-                self.status.prompt_tokens +=
-                    payload["usage"]["prompt_tokens"].as_u64().unwrap_or(0);
-                self.status.completion_tokens +=
-                    payload["usage"]["completion_tokens"].as_u64().unwrap_or(0);
+                self.status.prompt_tokens = self.status.prompt_tokens.saturating_add(
+                    payload
+                        .pointer("/usage/prompt_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                );
+                self.status.completion_tokens = self.status.completion_tokens.saturating_add(
+                    payload
+                        .pointer("/usage/completion_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                );
                 if let Some(context) = payload.get("context") {
-                    self.status.context_tokens = context["tokens"]
-                        .as_u64()
+                    self.status.context_tokens = context
+                        .get("tokens")
+                        .and_then(Value::as_u64)
                         .unwrap_or(self.status.context_tokens);
                     // a null limit means the endpoint never said: clear it rather than
                     // keeping a figure from another model.
-                    self.status.context_limit = context["limit"].as_u64().unwrap_or(0);
+                    self.status.context_limit =
+                        context.get("limit").and_then(Value::as_u64).unwrap_or(0);
                 }
                 self.touch();
             }
@@ -1453,7 +1568,7 @@ impl Tab {
                 self.status.turn_running = false;
                 self.tool_running = false;
                 self.settle_tool(now);
-                if live {
+                if source.is_live() {
                     self.finish_message(now, None);
                 }
                 let cause = payload.get("cause").and_then(Value::as_str).unwrap_or("");
@@ -1509,7 +1624,7 @@ impl Tab {
                 }
                 // a new turn starts a clean meter. a replay of an old turn must not wipe
                 // a figure that belongs to what is happening now.
-                if live {
+                if source.is_live() {
                     self.status.turn_running = true;
                     self.stream_tokens = 0.0;
                     self.stream_elapsed = std::time::Duration::ZERO;
@@ -1624,7 +1739,13 @@ impl Tab {
         self.push(Role::System, format!("turn ended early: {why}"));
     }
 
-    fn append_stream_as(&mut self, role: Role, text: &str, now: std::time::Instant, live: bool) {
+    fn append_stream_as(
+        &mut self,
+        role: Role,
+        text: &str,
+        now: std::time::Instant,
+        source: Source,
+    ) {
         // a streamed delta belongs to the message being streamed, whatever the delta ends
         // with. splitting on a trailing newline turned every line of a code block into its
         // own entry, and entries are drawn apart from one another.
@@ -1644,7 +1765,7 @@ impl Tab {
                 self.close_last(now);
             }
             let mut entry = Entry::new(role, text);
-            if timed && live {
+            if timed && source.is_live() {
                 entry.started = Some(now);
             }
             if role == Role::Assistant {
@@ -1726,24 +1847,34 @@ fn thumb_lines(bytes: &[u8]) -> Option<Vec<Line<'static>>> {
         return None;
     }
     let mut cols = THUMB_COLS.min(width);
-    let mut rows = (cols * height / width).max(2);
-    let max_rows = THUMB_ROWS * 2;
+    let mut rows = cols
+        .saturating_mul(height)
+        .checked_div(width)
+        .unwrap_or(2)
+        .max(2);
+    let max_rows = THUMB_ROWS.saturating_mul(2);
     if rows > max_rows {
         rows = max_rows;
-        cols = (rows * width / height).max(1);
+        cols = rows
+            .saturating_mul(width)
+            .checked_div(height)
+            .unwrap_or(1)
+            .max(1);
     }
     // whole cell rows only: each row paints two pixel rows.
-    rows -= rows % 2;
+    rows = rows.saturating_sub(rows.checked_rem(2).unwrap_or(0));
 
     let scaled = image
         .resize_exact(cols, rows, image::imageops::FilterType::Triangle)
         .to_rgba8();
     let mut lines = Vec::new();
-    for row in 0..rows / 2 {
+    for row in 0..rows >> 1 {
         let spans: Vec<Span<'static>> = (0..cols)
             .map(|col| {
-                let top = scaled.get_pixel(col, row * 2).0;
-                let bottom = scaled.get_pixel(col, row * 2 + 1).0;
+                let top = scaled.get_pixel(col, row.saturating_mul(2)).0;
+                let bottom = scaled
+                    .get_pixel(col, row.saturating_mul(2).saturating_add(1))
+                    .0;
                 Span::styled(
                     "\u{2580}",
                     Style::default().fg(blend(top)).bg(blend(bottom)),
@@ -1761,7 +1892,10 @@ fn blend(pixel: [u8; 4]) -> Color {
     const BG: [u16; 3] = [0x10, 0x14, 0x1a];
     let alpha = u16::from(pixel[3]);
     let mix = |channel: u8, under: u16| {
-        u8::try_from((u16::from(channel) * alpha + under * (255 - alpha)) / 255).unwrap_or(0)
+        let over = u16::from(channel).saturating_mul(alpha);
+        let beneath = under.saturating_mul(255_u16.saturating_sub(alpha));
+        let blended = over.saturating_add(beneath);
+        u8::try_from(blended.checked_div(255).unwrap_or(0)).unwrap_or(0)
     };
     Color::Rgb(
         mix(pixel[0], BG[0]),
@@ -1779,7 +1913,10 @@ pub fn project_label(path: &str) -> String {
         .filter_map(|part| part.as_os_str().to_str().map(str::to_owned))
         .collect();
     if let Some(at) = parts.iter().position(|part| part == "projects") {
-        if let (Some(group), Some(name)) = (parts.get(at + 1), parts.get(at + 2)) {
+        if let (Some(group), Some(name)) = (
+            parts.get(at.saturating_add(1)),
+            parts.get(at.saturating_add(2)),
+        ) {
             return format!("{group}/{name}");
         }
     }
@@ -1810,7 +1947,8 @@ pub fn tab_names(tabs: &[Tab]) -> Vec<String> {
         .collect();
     let mut totals: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
     for name in &names {
-        *totals.entry(name.as_str()).or_default() += 1;
+        let count = totals.entry(name.as_str()).or_default();
+        *count = count.saturating_add(1);
     }
     let mut seen: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
     names
@@ -1818,7 +1956,7 @@ pub fn tab_names(tabs: &[Tab]) -> Vec<String> {
         .map(|name| {
             if totals.get(name.as_str()).copied().unwrap_or(0) > 1 {
                 let slot = seen.entry(name.as_str()).or_default();
-                *slot += 1;
+                *slot = slot.saturating_add(1);
                 format!("{name}[{slot}]")
             } else {
                 name.clone()
@@ -1833,11 +1971,11 @@ pub fn tab_names(tabs: &[Tab]) -> Vec<String> {
 fn scrolled(name: &str, offset: usize, cap: usize) -> String {
     const GAP: usize = 3;
     let chars: Vec<char> = name.chars().collect();
-    let cycle = chars.len() + GAP;
-    let start = offset % cycle;
+    let cycle = chars.len().saturating_add(GAP);
+    let start = offset.checked_rem(cycle).unwrap_or(0);
     (0..cap)
         .map(|step| {
-            let at = (start + step) % cycle;
+            let at = start.saturating_add(step).checked_rem(cycle).unwrap_or(0);
             chars.get(at).copied().unwrap_or(' ')
         })
         .collect()
@@ -2265,7 +2403,10 @@ impl App {
         let span = track.height.saturating_sub(1).max(1);
         let offset = row.saturating_sub(track.y).min(span);
         let tab = self.tab_mut();
-        let scroll = u32::from(offset) * u32::from(tab.max_scroll) / u32::from(span);
+        let scroll = u32::from(offset)
+            .saturating_mul(u32::from(tab.max_scroll))
+            .checked_div(u32::from(span))
+            .unwrap_or(0);
         tab.scroll = u16::try_from(scroll).unwrap_or(u16::MAX);
         tab.follow = tab.scroll >= tab.max_scroll;
         tab.scrolled();
@@ -2337,15 +2478,30 @@ impl App {
     }
 
     /// the active tab.
+    ///
+    /// # Panics
+    ///
+    /// panics when the window has no tabs, which cannot happen: a window always has one.
     #[must_use]
+    #[expect(clippy::expect_used, reason = "a window always has at least one tab")]
     pub fn tab(&self) -> &Tab {
-        &self.tabs[self.active.min(self.tabs.len().saturating_sub(1))]
+        let index = self.active.min(self.tabs.len().saturating_sub(1));
+        self.tabs
+            .get(index)
+            .expect("a window always has at least one tab")
     }
 
     /// the active tab, mutably.
+    ///
+    /// # Panics
+    ///
+    /// panics when the window has no tabs, which cannot happen: a window always has one.
+    #[expect(clippy::expect_used, reason = "a window always has at least one tab")]
     pub fn tab_mut(&mut self) -> &mut Tab {
         let index = self.active.min(self.tabs.len().saturating_sub(1));
-        &mut self.tabs[index]
+        self.tabs
+            .get_mut(index)
+            .expect("a window always has at least one tab")
     }
 
     /// the tab attached to a session, when one exists.
@@ -2356,7 +2512,7 @@ impl App {
     /// opens a tab on a session and makes it active, returning its index.
     pub fn add_tab(&mut self, session: impl Into<String>, model: impl Into<String>) -> usize {
         self.tabs.push(Tab::new(session, model));
-        self.active = self.tabs.len() - 1;
+        self.active = self.tabs.len().saturating_sub(1);
         self.touch();
         self.active
     }
@@ -2368,7 +2524,7 @@ impl App {
         }
         let removed = self.tabs.remove(self.active);
         if self.active >= self.tabs.len() {
-            self.active = self.tabs.len() - 1;
+            self.active = self.tabs.len().saturating_sub(1);
         }
         self.touch();
         Some(removed.session)
@@ -2396,7 +2552,9 @@ impl App {
     /// replaces the active tab with a fresh one, keeping the strip non-empty.
     pub fn replace_active(&mut self, session: impl Into<String>, model: impl Into<String>) {
         let index = self.active.min(self.tabs.len().saturating_sub(1));
-        self.tabs[index] = Tab::new(session, model);
+        if let Some(tab) = self.tabs.get_mut(index) {
+            *tab = Tab::new(session, model);
+        }
         self.touch();
     }
 
@@ -2411,7 +2569,11 @@ impl App {
     /// makes the next tab active, wrapping.
     pub fn next_tab(&mut self) {
         if self.tabs.len() > 1 {
-            self.active = (self.active + 1) % self.tabs.len();
+            self.active = self
+                .active
+                .saturating_add(1)
+                .checked_rem(self.tabs.len())
+                .unwrap_or(0);
             self.touch();
         }
     }
@@ -2419,7 +2581,12 @@ impl App {
     /// makes the previous tab active, wrapping.
     pub fn prev_tab(&mut self) {
         if self.tabs.len() > 1 {
-            self.active = (self.active + self.tabs.len() - 1) % self.tabs.len();
+            self.active = self
+                .active
+                .saturating_add(self.tabs.len())
+                .saturating_sub(1)
+                .checked_rem(self.tabs.len())
+                .unwrap_or(0);
             self.touch();
         }
     }
@@ -2655,7 +2822,11 @@ impl App {
     /// a click on a picker row chooses that row.
     pub fn pick_at(&mut self, index: usize) -> Action {
         if let Some(picker) = self.picker.as_mut() {
-            if index < picker.items.len() && !picker.items[index].id.is_empty() {
+            if picker
+                .items
+                .get(index)
+                .is_some_and(|item| !item.id.is_empty())
+            {
                 picker.selected = index;
             }
         }
@@ -2676,7 +2847,7 @@ impl App {
             }
             KeyCode::Down => {
                 if let Some(index) = tab.queue_focus {
-                    tab.queue_focus = Some((index + 1).min(count.saturating_sub(1)));
+                    tab.queue_focus = Some(index.saturating_add(1).min(count.saturating_sub(1)));
                 }
                 tab.touch();
                 Action::None
@@ -2745,7 +2916,7 @@ impl App {
         let Some(index) = self.marquee_target() else {
             return false;
         };
-        if names[index].chars().count() <= room {
+        if names.get(index).map_or(0, |name| name.chars().count()) <= room {
             // nothing to scroll here: park it so another tab can start from the top.
             let changed = self.marquee_tab.take().is_some() || self.marquee != 0;
             self.marquee = 0;
@@ -2773,7 +2944,7 @@ impl App {
     pub fn focus_queue(&mut self) {
         let tab = self.tab_mut();
         if !tab.queued.is_empty() {
-            tab.queue_focus = Some(tab.queued.len() - 1);
+            tab.queue_focus = Some(tab.queued.len().saturating_sub(1));
             tab.touch();
         }
     }
@@ -2911,7 +3082,7 @@ impl App {
                 Action::None
             }
             KeyCode::Tab | KeyCode::Down | KeyCode::Up => {
-                form.field = (form.field + 1) % 2;
+                form.field = form.field.saturating_add(1).checked_rem(2).unwrap_or(0);
                 form.error = None;
                 self.touch();
                 Action::None
@@ -3226,7 +3397,7 @@ impl App {
                     Action::None
                 }
                 KeyCode::Char(digit @ '1'..='9') => {
-                    Action::SwitchTab(digit as usize - '1' as usize)
+                    Action::SwitchTab((digit as usize).saturating_sub('1' as usize))
                 }
                 // a new line, not a send: ctrl+enter, or ctrl+j which some terminals report
                 // as a bare newline and others as the key.
@@ -3287,7 +3458,7 @@ impl App {
             KeyCode::Down => {
                 let tab = self.tab_mut();
                 let (lines, line, _) = tab.input_lines();
-                if line + 1 < lines.len() {
+                if line.saturating_add(1) < lines.len() {
                     tab.edit(key);
                 } else {
                     tab.history_next();
@@ -3303,7 +3474,7 @@ impl App {
             }
             KeyCode::PageDown => {
                 let tab = self.tab_mut();
-                tab.scroll = (tab.scroll + PAGE_STEP).min(tab.max_scroll);
+                tab.scroll = tab.scroll.saturating_add(PAGE_STEP).min(tab.max_scroll);
                 tab.follow = tab.scroll >= tab.max_scroll;
                 tab.scrolled();
                 Action::None
@@ -3387,7 +3558,7 @@ fn fit_spans(spans: Vec<Span<'static>>, room: usize) -> (Vec<Span<'static>>, usi
                 break;
             }
             text.push(ch);
-            used += 1;
+            used = used.saturating_add(1);
         }
         if !text.is_empty() {
             out.push(Span::styled(text, span.style));
@@ -3420,7 +3591,7 @@ fn banner(width: usize) -> Vec<Line<'static>> {
         .unwrap_or(0);
     let bold = Modifier::BOLD;
     let mut out = Vec::new();
-    if width >= widest + PAD + 2 {
+    if width >= widest.saturating_add(PAD).saturating_add(2) {
         // a flat colour on line art reads as a wireframe. the ramp, and the weight, are what
         // make a wordmark look solid.
         let last = ART.len().saturating_sub(1).max(1);
@@ -3513,10 +3684,11 @@ fn body(
     text: &str,
     width: usize,
     ink: Color,
-    markdown: bool,
+    body_style: BodyStyle,
     edge: Color,
-    italic: bool,
 ) {
+    let markdown = body_style.markdown;
+    let italic = body_style.italic;
     let slant = |style: Style| {
         if italic {
             style.add_modifier(Modifier::ITALIC)
@@ -3595,19 +3767,27 @@ fn wrap_spans(spans: &[Span<'static>], room: usize) -> Vec<Vec<Span<'static>>> {
     let mut rows = Vec::new();
     let mut start = 0;
     while start < cells.len() {
-        let mut end = (start + room).min(cells.len());
+        let mut end = start.saturating_add(room).min(cells.len());
         if end < cells.len() {
             // break at the last space, so a command keeps its words together.
-            if let Some(at) = cells[start..end].iter().rposition(|(ch, _)| *ch == ' ') {
-                if at > room / 3 {
-                    end = start + at;
+            if let Some(at) = cells
+                .get(start..end)
+                .and_then(|row| row.iter().rposition(|(ch, _)| *ch == ' '))
+            {
+                #[expect(
+                    clippy::integer_division,
+                    reason = "a third of the row is the minimum worth breaking at; the divisor is the constant 3"
+                )]
+                let third = room / 3;
+                if at > third {
+                    end = start.saturating_add(at);
                 }
             }
         }
         let mut row: Vec<Span<'static>> = Vec::new();
         let mut text = String::new();
         let mut style: Option<Style> = None;
-        for (ch, cell_style) in &cells[start..end] {
+        for (ch, cell_style) in cells.get(start..end).unwrap_or_default() {
             if style != Some(*cell_style) {
                 if let Some(previous) = style {
                     row.push(Span::styled(std::mem::take(&mut text), previous));
@@ -3620,8 +3800,8 @@ fn wrap_spans(spans: &[Span<'static>], room: usize) -> Vec<Vec<Span<'static>>> {
             row.push(Span::styled(text, previous));
         }
         rows.push(row);
-        start = if end < cells.len() && cells[end].0 == ' ' {
-            end + 1
+        start = if cells.get(end).is_some_and(|(ch, _)| *ch == ' ') {
+            end.saturating_add(1)
         } else {
             end
         };
@@ -3663,7 +3843,7 @@ fn body_image(out: &mut Vec<Line<'static>>, thumb: &Thumb, width: usize, edge: C
 
 fn top(out: &mut Vec<Line<'static>>, label: &str, width: usize, edge: Color) {
     let head = format!("\u{256d}\u{2500} {label} ");
-    let rule = width.saturating_sub(head.chars().count() + 1);
+    let rule = width.saturating_sub(head.chars().count().saturating_add(1));
     let ink = Style::default().fg(edge);
     out.push(Line::from(vec![
         Span::styled(head, ink),
@@ -3780,7 +3960,12 @@ fn tool_title(
         format!(" ({})", parts.join(", "))
     };
     // `top` spends five columns on the frame: `╭─ `, the space after the label, and `╮`.
-    let room = width.saturating_sub(tool.chars().count() + suffix.chars().count() + 6);
+    let room = width.saturating_sub(
+        tool.chars()
+            .count()
+            .saturating_add(suffix.chars().count())
+            .saturating_add(6),
+    );
     let first = call.lines().next().unwrap_or_default().trim();
     let bare = matches!(tool, "shell" | "edit");
     if !bare && first.chars().count() <= room && !first.is_empty() {
@@ -3793,6 +3978,10 @@ fn tool_title(
 /// a duration as a frame shows it: tenths under ten seconds, whole seconds under a minute,
 /// then minutes and seconds. a step that takes a moment reads as `0.4s` rather than
 /// `00:00`, which says nothing about how long it took.
+#[expect(
+    clippy::integer_division,
+    reason = "splitting a duration into minutes and seconds; the divisor is the constant 60"
+)]
 fn clock(elapsed: std::time::Duration) -> String {
     let secs = elapsed.as_secs();
     if secs < 10 {
@@ -3820,7 +4009,14 @@ fn framed(entry: &Entry, width: usize, model: &str) -> Vec<Line<'static>> {
         // the next is red is still one message, and must be.
         body_ansi(&mut out, &entry.text, width, ink, edge);
     } else {
-        body(&mut out, &entry.text, width, ink, markdown, edge, italic);
+        body(
+            &mut out,
+            &entry.text,
+            width,
+            ink,
+            BodyStyle { markdown, italic },
+            edge,
+        );
     }
     for thumb in &entry.images {
         body_image(&mut out, thumb, width, edge);
@@ -3835,7 +4031,7 @@ fn framed_tool(
     call: &str,
     output: &str,
     exit_code: Option<i32>,
-    expanded: bool,
+    expansion: Expansion,
     elapsed: Option<std::time::Duration>,
     width: usize,
 ) -> Vec<Line<'static>> {
@@ -3854,7 +4050,7 @@ fn framed_tool(
     // the invocation in full, always: it is what was run, and a command that wraps or does
     // not fit a heading is still shown above its output.
     let invocation = call.to_owned();
-    body(&mut out, &invocation, width, ink, false, edge, false);
+    body(&mut out, &invocation, width, ink, BodyStyle::PLAIN, edge);
     divider(&mut out, width, edge);
 
     // collapsed, the tail is what says how the command went; ctrl+x shows the rest.
@@ -3866,29 +4062,35 @@ fn framed_tool(
     let prose = tool == "web_fetch";
     if output.trim().is_empty() {
         // a command that printed nothing is a result, not a panel that failed to draw.
-        body(&mut out, "<no output>", width, out_ink, false, edge, false);
+        body(
+            &mut out,
+            "<no output>",
+            width,
+            out_ink,
+            BodyStyle::PLAIN,
+            edge,
+        );
     } else if prose {
         // the window is taken over the drawn rows, so it is a slice of the page rather than
         // of its markup.
         let mut rows = Vec::new();
-        body(&mut rows, output, width, out_ink, true, edge, false);
+        body(&mut rows, output, width, out_ink, BodyStyle::MARKDOWN, edge);
         let hidden = rows.len().saturating_sub(PROSE_PREVIEW);
-        if !expanded && hidden > 0 {
+        if expansion == Expansion::Collapsed && hidden > 0 {
             body(
                 &mut out,
                 &format!("\u{2026} {hidden} later line(s) \u{00b7} ctrl+x to expand"),
                 width,
                 out_ink,
-                false,
+                BodyStyle::PLAIN,
                 edge,
-                false,
             );
             out.extend(rows.into_iter().take(PROSE_PREVIEW));
         } else {
             out.extend(rows);
         }
     } else {
-        let (shown, hidden) = if expanded {
+        let (shown, hidden) = if expansion == Expansion::Expanded {
             (output.to_owned(), 0)
         } else {
             tail(output)
@@ -3899,9 +4101,8 @@ fn framed_tool(
                 &format!("\u{2026} {hidden} earlier line(s) \u{00b7} ctrl+x to expand"),
                 width,
                 out_ink,
-                false,
+                BodyStyle::PLAIN,
                 edge,
-                false,
             );
         }
         body_ansi(&mut out, &shown, width, out_ink, edge);
@@ -3917,8 +4118,8 @@ fn tail(output: &str) -> (String, usize) {
     if lines.len() <= SHOWN {
         return (output.to_owned(), 0);
     }
-    let hidden = lines.len() - SHOWN;
-    (lines[hidden..].join("\n"), hidden)
+    let hidden = lines.len().saturating_sub(SHOWN);
+    (lines.get(hidden..).unwrap_or_default().join("\n"), hidden)
 }
 
 /// renders a turn's reasoning and its reply as one frame split by a rule, rather than two
@@ -3936,10 +4137,24 @@ fn framed_split(
     let width = width.saturating_sub(2);
     let mut out = Vec::new();
     top(&mut out, &label, width, edge);
-    body(&mut out, thinking, width, think_ink, true, edge, true);
+    body(
+        &mut out,
+        thinking,
+        width,
+        think_ink,
+        BodyStyle::ITALIC,
+        edge,
+    );
     // the rule is part of this frame, so it uses the frame's colour.
     divider(&mut out, width, edge);
-    body(&mut out, message, width, reply_ink, true, edge, false);
+    body(
+        &mut out,
+        message,
+        width,
+        reply_ink,
+        BodyStyle::MARKDOWN,
+        edge,
+    );
     bottom(&mut out, width, edge);
     inset(out)
 }
@@ -3983,29 +4198,45 @@ pub fn transcript_lines(tab: &Tab, width: u16) -> Vec<Line<'static>> {
     let mut index = 0;
 
     while index < tab.transcript.len() {
-        let entry = &tab.transcript[index];
+        let Some(entry) = tab.transcript.get(index) else {
+            break;
+        };
 
         if entry.role == Role::Thinking {
             // gather the reasoning run, then see whether a reply follows it.
             let mut thinking = entry.text.clone();
-            let mut next = index + 1;
-            while next < tab.transcript.len() && tab.transcript[next].role == Role::Thinking {
+            let mut next = index.saturating_add(1);
+            while let Some(next_entry) = tab
+                .transcript
+                .get(next)
+                .filter(|entry| entry.role == Role::Thinking)
+            {
                 thinking.push_str("\n\n");
-                thinking.push_str(&tab.transcript[next].text);
-                next += 1;
+                thinking.push_str(&next_entry.text);
+                next = next.saturating_add(1);
             }
             // the run is one box, so its clock runs from the first reasoning delta to the
             // end of the reply that follows it, or to its own end when nothing follows.
-            let started = tab.transcript[index..next]
+            let started = tab
+                .transcript
+                .get(index..next)
+                .unwrap_or_default()
                 .iter()
                 .find_map(|entry| entry.started);
-            let finished = tab.transcript[index..next]
+            let finished = tab
+                .transcript
+                .get(index..next)
+                .unwrap_or_default()
                 .iter()
                 .rev()
                 .find_map(|entry| entry.finished);
-            if next < tab.transcript.len() && tab.transcript[next].role == Role::Assistant {
-                let message = tab.transcript[next].text.clone();
-                let mut head = tab.transcript[next].clone();
+            if let Some(ahead) = tab
+                .transcript
+                .get(next)
+                .filter(|entry| entry.role == Role::Assistant)
+            {
+                let message = ahead.text.clone();
+                let mut head = ahead.clone();
                 head.started = started.or(head.started);
                 gap(&mut out);
                 out.extend(framed_split(
@@ -4015,7 +4246,7 @@ pub fn transcript_lines(tab: &Tab, width: u16) -> Vec<Line<'static>> {
                     &message,
                     inner,
                 ));
-                index = next + 1;
+                index = next.saturating_add(1);
             } else {
                 let mut frame = Entry::new(Role::Thinking, thinking);
                 frame.started = started;
@@ -4029,28 +4260,34 @@ pub fn transcript_lines(tab: &Tab, width: u16) -> Vec<Line<'static>> {
 
         if entry.role == Role::Tool {
             let tool = entry.tool.clone().unwrap_or_else(|| "tool".to_owned());
-            if index + 1 < tab.transcript.len()
-                && tab.transcript[index + 1].role == Role::ToolOutput
+            let next = index.saturating_add(1);
+            if let Some(result) = tab
+                .transcript
+                .get(next)
+                .filter(|entry| entry.role == Role::ToolOutput)
             {
-                let result = &tab.transcript[index + 1];
                 gap(&mut out);
                 out.extend(framed_tool(
                     &tool,
                     &entry.text,
                     &result.text,
                     result.exit_code,
-                    result.expanded,
+                    if result.expanded {
+                        Expansion::Expanded
+                    } else {
+                        Expansion::Collapsed
+                    },
                     entry.elapsed(),
                     inner,
                 ));
-                index += 2;
+                index = index.saturating_add(2);
                 continue;
             }
         }
 
         gap(&mut out);
         out.extend(framed(entry, inner, &tab.status.model));
-        index += 1;
+        index = index.saturating_add(1);
     }
 
     out
@@ -4114,10 +4351,10 @@ fn load_attachment(
 }
 
 /// completes `token` against the filesystem, keeping the form the operator typed so
-/// `~/Dow` becomes `~/Downloads/` rather than an absolute path. `dirs_only` is for the
+/// `~/Dow` becomes `~/Downloads/` rather than an absolute path. `Directories` is for the
 /// arguments that can only name a directory.
-fn complete_token(token: &str, dirs_only: bool) -> Option<String> {
-    let found = Completion::read(token, dirs_only)?;
+fn complete_token(token: &str, kind: CompletionKind) -> Option<String> {
+    let found = Completion::read(token, kind)?;
     match found.names.len() {
         0 => None,
         1 => Some(found.typed(found.names.first()?)),
@@ -4168,10 +4405,11 @@ struct Completion {
 impl Completion {
     /// reads the directory a token names. a directory carries its trailing slash so the
     /// next completion continues into it. `None` when the directory cannot be read.
-    fn read(token: &str, dirs_only: bool) -> Option<Self> {
+    fn read(token: &str, kind: CompletionKind) -> Option<Self> {
         let (shown_dir, prefix) = token
             .rfind('/')
-            .map_or(("", token), |index| (&token[..=index], &token[index + 1..]));
+            .and_then(|index| token.split_at_checked(index.saturating_add(1)))
+            .unwrap_or(("", token));
         let lookup = if shown_dir.is_empty() {
             std::path::PathBuf::from(".")
         } else {
@@ -4186,7 +4424,7 @@ impl Completion {
                     return None;
                 }
                 let is_dir = entry.file_type().is_ok_and(|kind| kind.is_dir());
-                if dirs_only && !is_dir {
+                if kind == CompletionKind::Directories && !is_dir {
                     return None;
                 }
                 Some(if is_dir { format!("{name}/") } else { name })
@@ -4232,7 +4470,7 @@ fn previous_selectable(picker: &Picker, from: usize) -> usize {
 
 /// the next selectable row, skipping group headings.
 fn next_selectable(picker: &Picker, from: usize) -> usize {
-    (from + 1..picker.items.len())
+    (from.saturating_add(1)..picker.items.len())
         .find(|index| {
             picker
                 .items
@@ -4252,10 +4490,10 @@ fn longest_common_prefix(values: &[String]) -> String {
             .char_indices()
             .zip(value.chars())
             .take_while(|((_, a), b)| a == b)
-            .map(|((index, character), _)| index + character.len_utf8())
+            .map(|((index, character), _)| index.saturating_add(character.len_utf8()))
             .last()
             .unwrap_or(0);
         end = end.min(shared);
     }
-    first[..end].to_owned()
+    first.get(..end).unwrap_or_default().to_owned()
 }

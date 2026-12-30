@@ -1,6 +1,7 @@
 //! the tabbed tui: key handling, tab lifecycle, transcript framing and rate accounting.
 #![expect(
     clippy::expect_used,
+    clippy::indexing_slicing,
     clippy::panic,
     reason = "tests assert by panicking"
 )]
@@ -45,7 +46,8 @@ fn at(
     kind: &str,
     payload: &serde_json::Value,
 ) {
-    app.tab_mut().on_event_at(kind, payload, t0 + after);
+    app.tab_mut()
+        .on_event_at(kind, payload, t0.checked_add(after).expect("instant"));
 }
 
 /// the screen as rows, so a layout that collapsed into one line is visible.
@@ -1927,7 +1929,7 @@ fn type_text(app: &mut App, text: &str) {
 #[test]
 fn tab_completes_a_directory_path() {
     let dir = std::env::temp_dir().join("sa-tui-complete");
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(std::fs::remove_dir_all(&dir));
     std::fs::create_dir_all(dir.join("Downloads")).expect("dirs");
 
     let mut app = App::new("session-abcdef", "m");
@@ -1944,7 +1946,7 @@ fn tab_completes_a_directory_path() {
 #[test]
 fn tab_extends_to_the_shared_prefix_when_ambiguous() {
     let dir = std::env::temp_dir().join("sa-tui-complete-ambiguous");
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(std::fs::remove_dir_all(&dir));
     std::fs::create_dir_all(&dir).expect("dirs");
     std::fs::write(dir.join("ab-one.txt"), b"x").expect("write");
     std::fs::write(dir.join("ab-two.txt"), b"x").expect("write");
@@ -2363,13 +2365,16 @@ fn the_new_tab_button_follows_the_last_tab() {
         let at = row
             .find(sa_tui::ui::NEW_TAB_GLYPH)
             .expect("a new-tab button");
-        let before = row[..at].trim_end();
+        let before = row.get(..at).unwrap_or_default().trim_end();
         assert!(
             before.ends_with(sa_tui::ui::CLOSE_GLYPH) || before.ends_with('\u{203a}'),
             "the button follows the last drawn tab:\n[{row}]"
         );
         assert!(
-            row[at + 1..].trim().is_empty(),
+            row.get(at.saturating_add(1)..)
+                .unwrap_or_default()
+                .trim()
+                .is_empty(),
             "nothing is drawn after the button:\n[{row}]"
         );
     }
@@ -2382,7 +2387,7 @@ fn a_click_on_the_new_tab_button_opens_one() {
         .iter()
         .find(|(_, _, hit)| *hit == sa_tui::ui::Hit::NewTab)
         .expect("a new-tab button");
-    let column = start + (end - start) / 2;
+    let column = start.saturating_add(end.saturating_sub(start) >> 1);
     let action = app.on_mouse(
         screen_area(100, 24),
         mouse(
@@ -2409,7 +2414,7 @@ fn every_tab_carries_a_close_button_that_closes_that_tab() {
         .iter()
         .find(|(_, _, hit)| *hit == sa_tui::ui::Hit::CloseTab(1))
         .expect("a close button on tab 2");
-    let column = start + (end - start) / 2;
+    let column = start.saturating_add(end.saturating_sub(start) >> 1);
     let action = app.on_mouse(
         screen_area(100, 24),
         mouse(
@@ -2521,7 +2526,7 @@ fn status_row(app: &mut App, width: u16, height: u16) -> String {
     let mut terminal = Terminal::new(backend).expect("terminal");
     sa_tui::draw(&mut terminal, app).expect("draw");
     let buffer = terminal.backend().buffer();
-    let start = usize::from(height - 1) * usize::from(width);
+    let start = usize::from(height.saturating_sub(1)).saturating_mul(usize::from(width));
     buffer
         .content()
         .iter()
@@ -4406,7 +4411,7 @@ fn a_click_on_a_tab_switches_to_it() {
         .find(|(_, _, hit)| *hit == sa_tui::ui::Hit::Tab(1))
         .expect("a chip for tab 2");
     assert!(end > start);
-    let column = start + (end - start) / 2;
+    let column = start.saturating_add(end.saturating_sub(start) >> 1);
 
     let action = app.on_mouse(
         screen_area(100, 24),
@@ -4430,7 +4435,7 @@ fn a_middle_click_on_a_tab_closes_it() {
         .iter()
         .find(|(_, _, hit)| *hit == sa_tui::ui::Hit::Tab(1))
         .expect("a chip for tab 2");
-    let column = start + (end - start) / 2;
+    let column = start.saturating_add(end.saturating_sub(start) >> 1);
 
     let action = app.on_mouse(
         screen_area(100, 24),
@@ -4859,7 +4864,7 @@ fn the_pointer_tells_the_strip_which_tab_it_is_over() {
         .iter()
         .find(|(_, _, hit)| *hit == sa_tui::ui::Hit::Tab(1))
         .expect("a chip");
-    let column = start + (end - start) / 2;
+    let column = start.saturating_add(end.saturating_sub(start) >> 1);
     app.on_mouse(
         screen_area(100, 24),
         mouse(crossterm::event::MouseEventKind::Moved, column, 0),

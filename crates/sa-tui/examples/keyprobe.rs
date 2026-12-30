@@ -32,5 +32,5 @@ fn main() {
             }
         }
     }
-    let _ = crossterm::terminal::disable_raw_mode();
+    crossterm::terminal::disable_raw_mode().unwrap_or(());
 }

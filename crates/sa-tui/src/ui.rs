@@ -18,6 +18,12 @@ const MAX_COMPOSER_ROWS: usize = 10;
 /// the muted rule colour used across layouts.
 pub const RULE: Color = Color::Rgb(0x2a, 0x30, 0x3a);
 
+/// where a box of `inner` cells sits centred along an axis that starts at `start` and is
+/// `outer` cells long.
+const fn centred(start: u16, outer: u16, inner: u16) -> u16 {
+    start.saturating_add(outer.saturating_sub(inner) >> 1)
+}
+
 /// the transcript for a pane, pinned to the newest content when following.
 pub fn transcript(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
     // the bar column is reserved even while the bar is hidden: reflowing the text as it
@@ -25,7 +31,7 @@ pub fn transcript(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
     let bar_column = area.width > 1;
     let text_area = if bar_column {
         Rect {
-            width: area.width - 1,
+            width: area.width.saturating_sub(1),
             ..area
         }
     } else {
@@ -88,7 +94,7 @@ pub fn transcript(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
             .begin_symbol(None)
             .end_symbol(None);
         let bar_area = Rect {
-            x: area.x + area.width,
+            x: area.x.saturating_add(area.width),
             y: area.y,
             width: 1,
             height: area.height,
@@ -106,8 +112,12 @@ const BUSY_FRAMES: [&str; 10] = [
 
 /// the frame of that marker for the current tick.
 #[must_use]
-pub const fn busy_frame(spinner: usize) -> &'static str {
-    BUSY_FRAMES[spinner % BUSY_FRAMES.len()]
+pub fn busy_frame(spinner: usize) -> &'static str {
+    spinner
+        .checked_rem(BUSY_FRAMES.len())
+        .and_then(|frame| BUSY_FRAMES.get(frame))
+        .copied()
+        .unwrap_or("")
 }
 
 /// shortens a tab label while keeping its trailing `[n]` marker intact, then cuts it hard
@@ -118,9 +128,10 @@ fn fit_label(label: &str, max: usize) -> String {
     }
     let tail = label
         .rfind('[')
-        .map(|at| label[at..].to_owned())
-        .unwrap_or_default();
-    let room = max.saturating_sub(tail.chars().count() + 1);
+        .and_then(|at| label.get(at..))
+        .unwrap_or_default()
+        .to_owned();
+    let room = max.saturating_sub(tail.chars().count().saturating_add(1));
     let head: String = label.chars().take(room).collect();
     let fitted = format!("{head}\u{2026}{tail}");
     if fitted.chars().count() <= max {
@@ -140,7 +151,9 @@ const TAB_LABEL_MAX: usize = 28;
 /// the cells a tab spends before its name: the busy spinner while it runs, then the number
 /// that says which tab it is, and with two daemons attached which of the two it speaks to.
 fn tab_prefix(app: &App, index: usize) -> String {
-    let tab = &app.tabs[index];
+    let Some(tab) = app.tabs.get(index) else {
+        return String::new();
+    };
     let mark = if tab.status.turn_running {
         format!("{} ", busy_frame(app.spinner))
     } else {
@@ -153,7 +166,7 @@ fn tab_prefix(app: &App, index: usize) -> String {
     } else {
         ""
     };
-    format!("{mark}{}{which} ", index + 1)
+    format!("{mark}{}{which} ", index.saturating_add(1))
 }
 
 /// how many cells a tab's name may occupy once the cap and that tab's own prefix are taken
@@ -186,14 +199,20 @@ pub fn tab_label_cap(width: usize) -> usize {
 /// the cells one tab occupies: its chip padding, its text and its close button, before any
 /// divider.
 fn tab_cells(label: &str) -> usize {
-    label.chars().count() + CLOSE_CELLS
+    label.chars().count().saturating_add(CLOSE_CELLS)
 }
 
 /// the cells a run of tabs needs, including the divider between each and the marker on
 /// whichever end still has tabs hidden behind it.
 fn run_cells(widths: &[usize], start: usize, end: usize) -> usize {
-    let tabs: usize = widths[start..end].iter().sum::<usize>() + (end - start).saturating_sub(1);
-    tabs + usize::from(start > 0) + usize::from(end < widths.len())
+    let tabs: usize = widths
+        .get(start..end)
+        .unwrap_or_default()
+        .iter()
+        .sum::<usize>()
+        .saturating_add(end.saturating_sub(start).saturating_sub(1));
+    tabs.saturating_add(usize::from(start > 0))
+        .saturating_add(usize::from(end < widths.len()))
 }
 
 /// the run of tabs to draw: as many as fit, positioned so the active tab is on screen and
@@ -204,23 +223,23 @@ fn visible_tabs(widths: &[usize], active: usize, room: usize) -> (usize, usize) 
     if len == 0 {
         return (0, 0);
     }
-    let active = active.min(len - 1);
+    let active = active.min(len.saturating_sub(1));
 
     for count in (1..=len).rev() {
         // the window must contain the active tab, and cannot run off either end.
-        let lowest = active.saturating_sub(count - 1);
-        let highest = active.min(len - count);
+        let lowest = active.saturating_sub(count.saturating_sub(1));
+        let highest = active.min(len.saturating_sub(count));
         // centre the active tab, then clamp: near either end the strip sits against it
         // rather than leaving the space it would have centred into.
         let start = active
-            .saturating_sub((count - 1) / 2)
+            .saturating_sub(count.saturating_sub(1) >> 1)
             .clamp(lowest, highest);
-        if run_cells(widths, start, start + count) <= room {
-            return (start, start + count);
+        if run_cells(widths, start, start.saturating_add(count)) <= room {
+            return (start, start.saturating_add(count));
         }
     }
     // a single tab that alone overflows: show it anyway, clipped.
-    (active, active + 1)
+    (active, active.saturating_add(1))
 }
 
 /// what the composer's edge announces while a turn runs, or `None` when nothing is running.
@@ -248,7 +267,7 @@ fn working_word(tab: &app::Tab) -> Option<String> {
 /// after it rather than sweeping through the word.
 fn working_label_cells(tab: &app::Tab) -> u16 {
     working_word(tab).map_or(0, |word| {
-        u16::try_from(word.chars().count() + 5).unwrap_or(0)
+        u16::try_from(word.chars().count().saturating_add(5)).unwrap_or(0)
     })
 }
 
@@ -260,18 +279,30 @@ fn activity_bar(frame: &mut Frame<'_>, area: Rect, app: &App, skip: u16) {
         return;
     }
     let track = usize::from(area.width).saturating_sub(2 + reserved);
-    let run = (track / 4).clamp(4, 16);
-    let travel = track + run;
-    let offset = i64::try_from((app.spinner * 3) % travel).unwrap_or_default();
+    let run = (track >> 2).clamp(4, 16);
+    let travel = track.saturating_add(run);
+    let offset = i64::try_from(
+        app.spinner
+            .saturating_mul(3)
+            .checked_rem(travel)
+            .unwrap_or(0),
+    )
+    .unwrap_or_default();
     let run_length = i64::try_from(run).unwrap_or_default();
     let track_length = i64::try_from(track).unwrap_or_default();
     let buffer = frame.buffer_mut();
     for step in 0..run {
-        let position = offset - run_length + i64::try_from(step).unwrap_or_default();
+        let position = offset
+            .saturating_sub(run_length)
+            .saturating_add(i64::try_from(step).unwrap_or_default());
         if position < 0 || position >= track_length {
             continue;
         }
-        let x = area.x + 1 + skip + u16::try_from(position).unwrap_or_default();
+        let x = area
+            .x
+            .saturating_add(1)
+            .saturating_add(skip)
+            .saturating_add(u16::try_from(position).unwrap_or_default());
         if let Some(cell) = buffer.cell_mut((x, area.y)) {
             cell.set_char('\u{2500}')
                 .set_style(Style::default().fg(app::ACCENT));
@@ -289,10 +320,10 @@ fn suggestion_list(frame: &mut Frame<'_>, above: Rect, title: &str, items: Vec<S
         .map(|item| item.chars().count())
         .max()
         .unwrap_or_default();
-    let width = u16::try_from(widest + 4)
+    let width = u16::try_from(widest.saturating_add(4))
         .unwrap_or(above.width)
         .clamp(16, above.width);
-    let height = u16::try_from(items.len()).unwrap_or(1) + 2;
+    let height = u16::try_from(items.len()).unwrap_or(1).saturating_add(2);
     let rect = Rect {
         x: above.x,
         y: above.y.saturating_sub(height),
@@ -352,7 +383,12 @@ fn tab_chips(app: &App, width: u16) -> Vec<Chip> {
             hit: None,
         });
     }
-    for (offset, label) in labels[start..end].iter().enumerate() {
+    for (offset, label) in labels
+        .get(start..end)
+        .unwrap_or_default()
+        .iter()
+        .enumerate()
+    {
         if offset > 0 {
             chips.push(Chip {
                 text: "\u{2502}".to_owned(),
@@ -360,7 +396,7 @@ fn tab_chips(app: &App, width: u16) -> Vec<Chip> {
                 hit: None,
             });
         }
-        let index = start + offset;
+        let index = start.saturating_add(offset);
         // the chip against a marker loses the padding the marker already provides, so the
         // strip reads `\u{2039}12 ... 18\u{203a}` rather than `\u{2039} 12 ... 18 \u{203a}`.
         let first = offset == 0 && start > 0;
@@ -460,7 +496,7 @@ pub fn todo_height(app: &App) -> u16 {
     if rows == 0 {
         return 0;
     }
-    u16::try_from(rows + 2).unwrap_or(1)
+    u16::try_from(rows.saturating_add(2)).unwrap_or(1)
 }
 
 /// how many rows the plan takes, and therefore whether there is a plan to show at all.
@@ -476,7 +512,8 @@ fn todo_rows(tab: &app::Tab) -> usize {
     if tab.todos_expanded {
         return open;
     }
-    open.min(TODO_SHOWN) + usize::from(open > TODO_SHOWN)
+    open.min(TODO_SHOWN)
+        .saturating_add(usize::from(open > TODO_SHOWN))
 }
 
 /// the plan the model is working to, pinned under the transcript: a checklist that is still
@@ -526,7 +563,7 @@ pub fn todo_panel(frame: &mut Frame<'_>, area: Rect, app: &App) {
         lines.push(Line::from(Span::styled(
             format!(
                 " \u{2026} {} more \u{00b7} ctrl+x to expand",
-                open.len() - shown
+                open.len().saturating_sub(shown)
             ),
             Style::default().fg(app::FAINT),
         )));
@@ -546,7 +583,7 @@ pub fn queue_height(app: &App) -> u16 {
         .iter()
         .filter(|kind| tab.queued.iter().any(|queued| queued.kind == **kind))
         .count();
-    u16::try_from(tab.queued.len() + headings)
+    u16::try_from(tab.queued.len().saturating_add(headings))
         .unwrap_or(1)
         .saturating_add(2)
 }
@@ -605,17 +642,23 @@ pub fn queue_panel(frame: &mut Frame<'_>, area: Rect, app: &App) {
         .split(inner);
 
     for (section, (kind, rows)) in sections.iter().enumerate() {
+        let label_band = section.saturating_mul(2);
+        let Some(label_area) = bands.get(label_band) else {
+            continue;
+        };
         frame.render_widget(
             Paragraph::new(
                 Line::from(format!(" {} ", kind.label())).style(Style::default().fg(app::FAINT)),
             ),
-            bands[section * 2],
+            *label_area,
         );
 
         let items: Vec<ListItem<'static>> = rows
             .iter()
             .enumerate()
-            .map(|(number, (_, text))| ListItem::new(Line::from(format!("{}. {text}", number + 1))))
+            .map(|(number, (_, text))| {
+                ListItem::new(Line::from(format!("{}. {text}", number.saturating_add(1))))
+            })
             .collect();
         let mut state = ListState::default();
         // the cursor only belongs to this list when the focused message is one of its rows.
@@ -631,7 +674,10 @@ pub fn queue_panel(frame: &mut Frame<'_>, area: Rect, app: &App) {
                     .fg(app::ACCENT)
                     .add_modifier(Modifier::BOLD),
             );
-        frame.render_stateful_widget(list, bands[section * 2 + 1], &mut state);
+        let list_band = label_band.saturating_add(1);
+        if let Some(list_area) = bands.get(list_band) {
+            frame.render_stateful_widget(list, *list_area, &mut state);
+        }
     }
 }
 
@@ -668,12 +714,18 @@ fn context_meter(used: u64, limit: u64) -> Vec<Span<'static>> {
         .unwrap_or(0)
         .min(100);
     // any use at all lights a sliver, so the bar is never blank next to a nonzero figure.
-    let units = usize::try_from(used.saturating_mul((CELLS * 8) as u64) / limit)
-        .unwrap_or(CELLS * 8)
-        .min(CELLS * 8);
+    let cell_eighths = (CELLS as u64).saturating_mul(8);
+    let ceiling = usize::try_from(cell_eighths).unwrap_or(usize::MAX);
+    let units = usize::try_from(
+        used.saturating_mul(cell_eighths)
+            .checked_div(limit)
+            .unwrap_or(cell_eighths),
+    )
+    .unwrap_or(ceiling)
+    .min(CELLS.saturating_mul(8));
     let units = if used > 0 { units.max(1) } else { units };
-    let full = units / 8;
-    let rem = units % 8;
+    let full = units >> 3;
+    let rem = units.checked_rem(8).unwrap_or(0);
     let partial = rem > 0 && full < CELLS;
     let ink = if pct >= 85 {
         app::BAD
@@ -682,7 +734,9 @@ fn context_meter(used: u64, limit: u64) -> Vec<Span<'static>> {
     } else {
         app::OK
     };
-    let empty = CELLS - full - usize::from(partial);
+    let empty = CELLS
+        .saturating_sub(full)
+        .saturating_sub(usize::from(partial));
     // one space between the bar and the figure, no padding. below one percent the share is
     // shown to a tenth, because a real conversation on a million-token window sits at a
     // whole zero for a long time and a figure that never moves reads as broken.
@@ -703,7 +757,11 @@ fn context_meter(used: u64, limit: u64) -> Vec<Span<'static>> {
         // is background: it has to be the unfilled colour, or the bar shows a dark notch at
         // the join.
         spans.push(Span::styled(
-            EIGHTHS[rem - 1].to_string(),
+            EIGHTHS
+                .get(rem.saturating_sub(1))
+                .copied()
+                .unwrap_or_default()
+                .to_string(),
             Style::default().fg(ink).bg(app::FAINT),
         ));
     }
@@ -718,16 +776,24 @@ fn context_meter(used: u64, limit: u64) -> Vec<Span<'static>> {
     spans
 }
 
+/// whether the rate figure is lit by the flash animation.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lit {
+    /// the flash is on.
+    On,
+    /// the flash is off.
+    Off,
+}
+
 /// the rate segment: the figure in tokens per second, lit while a message is streaming.
-fn rate_segment(tab: &app::Tab, flash: bool, bg: Color) -> Vec<Span<'static>> {
-    let lit = if flash {
-        Color::Rgb(0xff, 0xff, 0xff)
-    } else {
-        Color::Rgb(0xff, 0xd8, 0xd8)
+fn rate_segment(tab: &app::Tab, lit: Lit, bg: Color) -> Vec<Span<'static>> {
+    let ink = match lit {
+        Lit::On => Color::Rgb(0xff, 0xff, 0xff),
+        Lit::Off => Color::Rgb(0xff, 0xd8, 0xd8),
     };
     vec![Span::styled(
         format!(" \u{f0e4} {:.1} t/s ", tab.tok_per_sec),
-        Style::default().fg(lit).bg(bg),
+        Style::default().fg(ink).bg(bg),
     )]
 }
 
@@ -769,7 +835,12 @@ pub fn status_bar(app: &App, width: u16) -> Line<'static> {
     } else {
         Color::Rgb(0x5c, 0x2f, 0x2f)
     };
-    segments.push((rate_segment(tab, tab.flash_highlight, hot), hot));
+    let lit = if tab.flash_highlight {
+        Lit::On
+    } else {
+        Lit::Off
+    };
+    segments.push((rate_segment(tab, lit, hot), hot));
     // context pressure, not raw throughput: how much of the window is in use.
     segments.push((
         context_meter(tab.status.context_tokens, app.context_limit(tab)),
@@ -786,7 +857,9 @@ pub fn status_bar(app: &App, width: u16) -> Line<'static> {
     let mut spans: Vec<Span<'static>> = Vec::new();
     for (index, (content, bg)) in segments.iter().enumerate() {
         spans.extend(content.iter().cloned());
-        let next = segments.get(index + 1).map_or(Color::Reset, |s| s.1);
+        let next = segments
+            .get(index.saturating_add(1))
+            .map_or(Color::Reset, |s| s.1);
         spans.push(Span::styled(SEP, Style::default().fg(*bg).bg(next)));
     }
     let used = Line::from(spans.clone()).width();
@@ -809,7 +882,7 @@ pub fn status_bar(app: &App, width: u16) -> Line<'static> {
         hint.push_str(" \u{00b7} ctrl+x expand");
     }
     hint.push(' ');
-    let pad = usize::from(width).saturating_sub(used + hint.chars().count());
+    let pad = usize::from(width).saturating_sub(used.saturating_add(hint.chars().count()));
     spans.push(Span::raw(" ".repeat(pad)));
     spans.push(Span::styled(hint, Style::default().fg(app::FAINT)));
     Line::from(spans)
@@ -855,8 +928,12 @@ pub fn composer(frame: &mut Frame<'_>, area: Rect, app: &App) -> Option<(u16, u1
         area,
     );
     Some((
-        area.x + 2 + u16::try_from(cursor_column.saturating_sub(hscroll)).unwrap_or(0),
-        area.y + 1 + u16::try_from(cursor_line.saturating_sub(vscroll)).unwrap_or(0),
+        area.x
+            .saturating_add(2)
+            .saturating_add(u16::try_from(cursor_column.saturating_sub(hscroll)).unwrap_or(0)),
+        area.y
+            .saturating_add(1)
+            .saturating_add(u16::try_from(cursor_line.saturating_sub(vscroll)).unwrap_or(0)),
     ))
 }
 
@@ -864,9 +941,9 @@ pub fn composer(frame: &mut Frame<'_>, area: Rect, app: &App) -> Option<(u16, u1
 #[must_use]
 pub fn compact(count: u64) -> String {
     if count >= 1_000_000 {
-        format!("{}M", count / 1_000_000)
+        format!("{}M", count.checked_div(1_000_000).unwrap_or(0))
     } else if count >= 1_000 {
-        format!("{}k", count / 1_000)
+        format!("{}k", count.checked_div(1_000).unwrap_or(0))
     } else {
         count.to_string()
     }
@@ -881,10 +958,10 @@ pub(crate) fn picker_layout(app: &App, screen: Rect) -> Option<(Rect, Rect, usiz
         .clamp(24, 72)
         .min(screen.width);
     let wanted = u16::try_from(picker.items.len().clamp(1, 12)).unwrap_or(12);
-    let height = (wanted + 3).min(screen.height);
+    let height = wanted.saturating_add(3).min(screen.height);
     let rect = Rect {
-        x: screen.x + screen.width.saturating_sub(width) / 2,
-        y: screen.y + screen.height.saturating_sub(height) / 2,
+        x: centred(screen.x, screen.width, width),
+        y: centred(screen.y, screen.height, height),
         width,
         height,
     };
@@ -972,8 +1049,8 @@ pub fn confirm_prompt(frame: &mut Frame<'_>, app: &App) {
         .min(screen.width);
     let height = 4.min(screen.height);
     let rect = Rect {
-        x: screen.x + screen.width.saturating_sub(width) / 2,
-        y: screen.y + screen.height.saturating_sub(height) / 2,
+        x: centred(screen.x, screen.width, width),
+        y: centred(screen.y, screen.height, height),
         width,
         height,
     };
@@ -1013,8 +1090,8 @@ pub fn project_form_panel(frame: &mut Frame<'_>, app: &App) {
         .min(screen.width);
     let height = 8.min(screen.height);
     let rect = Rect {
-        x: screen.x + screen.width.saturating_sub(width) / 2,
-        y: screen.y + screen.height.saturating_sub(height) / 2,
+        x: centred(screen.x, screen.width, width),
+        y: centred(screen.y, screen.height, height),
         width,
         height,
     };
@@ -1069,8 +1146,8 @@ pub fn group_form_panel(frame: &mut Frame<'_>, app: &App) {
         .min(screen.width);
     let height = 6.min(screen.height);
     let rect = Rect {
-        x: screen.x + screen.width.saturating_sub(width) / 2,
-        y: screen.y + screen.height.saturating_sub(height) / 2,
+        x: centred(screen.x, screen.width, width),
+        y: centred(screen.y, screen.height, height),
         width,
         height,
     };
@@ -1113,8 +1190,8 @@ pub fn clone_panel(frame: &mut Frame<'_>, app: &App) {
         .min(screen.width);
     let height = 8.min(screen.height);
     let rect = Rect {
-        x: screen.x + screen.width.saturating_sub(width) / 2,
-        y: screen.y + screen.height.saturating_sub(height) / 2,
+        x: centred(screen.x, screen.width, width),
+        y: centred(screen.y, screen.height, height),
         width,
         height,
     };
@@ -1165,8 +1242,8 @@ pub fn delete_confirm_panel(frame: &mut Frame<'_>, app: &App) {
         .min(screen.width);
     let height = 7.min(screen.height);
     let rect = Rect {
-        x: screen.x + screen.width.saturating_sub(width) / 2,
-        y: screen.y + screen.height.saturating_sub(height) / 2,
+        x: centred(screen.x, screen.width, width),
+        y: centred(screen.y, screen.height, height),
         width,
         height,
     };
@@ -1232,8 +1309,8 @@ pub fn attachment_preview(frame: &mut Frame<'_>, app: &mut App) {
         .clamp(8, 22)
         .min(screen.height);
     let rect = Rect {
-        x: screen.x + screen.width.saturating_sub(width) / 2,
-        y: screen.y + screen.height.saturating_sub(height) / 2,
+        x: centred(screen.x, screen.width, width),
+        y: centred(screen.y, screen.height, height),
         width,
         height,
     };
@@ -1288,13 +1365,14 @@ pub fn regions(app: &App, area: Rect) -> Regions {
             Constraint::Length(1),
         ])
         .split(area);
+    let area = |index: usize| rows.get(index).copied().unwrap_or_default();
     Regions {
-        tabs: rows[0],
-        transcript: rows[1],
-        todo: rows[2],
-        queue: rows[3],
-        composer: rows[4],
-        status: rows[5],
+        tabs: area(0),
+        transcript: area(1),
+        todo: area(2),
+        queue: area(3),
+        composer: area(4),
+        status: area(5),
     }
 }
 
@@ -1331,7 +1409,7 @@ pub fn scrollbar_track(app: &App, area: Rect) -> Option<Rect> {
         .borders(Borders::ALL)
         .inner(screen.transcript);
     (app.tab().max_scroll > 0 && inner.width > 1).then(|| Rect {
-        x: inner.x + inner.width - 1,
+        x: inner.x.saturating_add(inner.width.saturating_sub(1)),
         y: inner.y,
         width: 1,
         height: inner.height,
@@ -1452,11 +1530,23 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) -> Option<(u16, u16)> {
 /// tall, centred, so the conversation behind it is still readable around the edges.
 #[must_use]
 pub fn term_window(area: Rect) -> Rect {
-    let width = (area.width * 9 / 10).max(24).min(area.width);
-    let height = (area.height * 17 / 20).max(8).min(area.height);
+    let width = area
+        .width
+        .saturating_mul(9)
+        .checked_div(10)
+        .unwrap_or(0)
+        .max(24)
+        .min(area.width);
+    let height = area
+        .height
+        .saturating_mul(17)
+        .checked_div(20)
+        .unwrap_or(0)
+        .max(8)
+        .min(area.height);
     Rect {
-        x: area.x + (area.width - width) / 2,
-        y: area.y + (area.height - height) / 2,
+        x: centred(area.x, area.width, width),
+        y: centred(area.y, area.height, height),
         width,
         height,
     }
@@ -1530,7 +1620,7 @@ fn term_panel(frame: &mut Frame<'_>, area: Rect, app: &App) -> Option<(u16, u16)
 
     let (row, col) = screen.cursor_position();
     let visible = !screen.hide_cursor() && row < inner.height && col < inner.width;
-    visible.then(|| (inner.x + col, inner.y + row))
+    visible.then(|| (inner.x.saturating_add(col), inner.y.saturating_add(row)))
 }
 
 /// one cell's colours and attributes as a ratatui style. a default colour is our ink, so a

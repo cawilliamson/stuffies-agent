@@ -107,7 +107,7 @@ pub fn encode_key(key: &KeyEvent) -> Option<Vec<u8>> {
         KeyCode::F(n) => function(n),
         _ => return None,
     };
-    if alt && bytes[0] != 0x1b {
+    if alt && bytes.first().is_some_and(|byte| *byte != 0x1b) {
         let mut escaped = vec![0x1b];
         escaped.append(&mut bytes);
         bytes = escaped;
@@ -118,8 +118,8 @@ pub fn encode_key(key: &KeyEvent) -> Option<Vec<u8>> {
 /// the control code for a letter, or `None` when the character has no control form.
 fn control(c: char) -> Option<Vec<u8>> {
     let code = match c {
-        'a'..='z' => c as u8 - b'a' + 1,
-        'A'..='Z' => c as u8 - b'A' + 1,
+        'a'..='z' => (c as u8).saturating_sub(b'a').saturating_add(1),
+        'A'..='Z' => (c as u8).saturating_sub(b'A').saturating_add(1),
         '[' => 0x1b,
         '\\' => 0x1c,
         ']' => 0x1d,

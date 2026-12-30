@@ -922,6 +922,30 @@ async fn slash_command(
     Ok(Slash::Handled)
 }
 
+/// hands the terminal to the tui. the window holds both daemons, so the remote one is
+/// connected first when one is configured: a host that does not answer leaves the window
+/// working locally and saying why.
+#[expect(
+    clippy::future_not_send,
+    reason = "the tui editor holds an rc clipboard, so this future runs on the main task and is never spawned"
+)]
+async fn attach_screen(request: AttachRequest) -> Result<()> {
+    let local = connect_local().await?;
+    let mut daemons = sa_tui::Daemons::local(local);
+    if let Some(addr) = crate::cli::remote_addr() {
+        daemons = match remote_client(&addr).await {
+            Ok(client) => daemons.with_remote(client),
+            Err(err) => daemons.with_remote_error(err),
+        };
+    }
+    let landing = if request.new {
+        sa_tui::Landing::New
+    } else {
+        sa_tui::Landing::Existing(request.session)
+    };
+    sa_tui::run(&mut daemons, landing).await
+}
+
 // the tui editor holds an `Rc` clipboard, so awaiting it makes this future non-send. it is
 // awaited from `main` on the current task and never spawned, so that costs nothing.
 #[expect(
@@ -930,19 +954,9 @@ async fn slash_command(
 )]
 pub async fn attach(request: AttachRequest) -> Result<()> {
     // a terminal gets the whole window: every session is a tab in it, so there is nothing
-    // to choose here beyond which tab to land on. the window holds both daemons, so the
-    // remote one is connected first when one is configured: a host that does not answer
-    // leaves the window working locally and saying why.
+    // to choose here beyond which tab to land on.
     if !request.line && std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
-        let local = connect_local().await?;
-        let mut daemons = sa_tui::Daemons::local(local);
-        if let Some(addr) = crate::cli::remote_addr() {
-            daemons = match remote_client(&addr).await {
-                Ok(client) => daemons.with_remote(client),
-                Err(err) => daemons.with_remote_error(err),
-            };
-        }
-        return sa_tui::run(&mut daemons, request.session, request.new).await;
+        return attach_screen(request).await;
     }
 
     let mut client = connect().await?;
