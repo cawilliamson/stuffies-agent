@@ -3240,53 +3240,43 @@ impl App {
             .unwrap_or_default()
     }
 
-    /// opens the group picker across every attached daemon, grouped by host, with a
-    /// create-group row under each host.
+    /// opens the single project-group picker for the local daemon, with a create-group row.
     pub fn open_group_picker(&mut self) {
         let mut items: Vec<PickerItem> = Vec::new();
-        let daemons = if self.daemons.is_empty() {
-            vec![Daemon::Local]
-        } else {
-            self.daemons.clone()
-        };
-        for daemon in daemons {
-            items.push(PickerItem {
-                id: String::new(),
-                label: format!("{}:", daemon.name()),
-            });
-            let projects = self.projects.get(&daemon).cloned().unwrap_or_default();
-            let mut groups = self
-                .project_groups
-                .get(&daemon)
-                .cloned()
-                .unwrap_or_default();
-            for project in &projects {
-                if !groups.contains(&project.group) {
-                    groups.push(project.group.clone());
-                }
-            }
-            groups.sort();
-            groups.dedup();
-            for group in groups {
-                let count = projects
-                    .iter()
-                    .filter(|project| project.group == group)
-                    .count();
-                items.push(PickerItem {
-                    id: format!("{}/{}", daemon.tag(), group),
-                    label: format!("  {}", group_summary(&group, count)),
-                });
-            }
-            if daemon == Daemon::Local {
-                items.push(PickerItem {
-                    id: format!("{}/__new__", daemon.tag()),
-                    label: "  + create group".to_owned(),
-                });
+        let projects = self
+            .projects
+            .get(&Daemon::Local)
+            .cloned()
+            .unwrap_or_default();
+        let mut groups = self
+            .project_groups
+            .get(&Daemon::Local)
+            .cloned()
+            .unwrap_or_default();
+        for project in &projects {
+            if !groups.contains(&project.group) {
+                groups.push(project.group.clone());
             }
         }
+        groups.sort();
+        groups.dedup();
+        for group in groups {
+            let count = projects
+                .iter()
+                .filter(|project| project.group == group)
+                .count();
+            items.push(PickerItem {
+                id: format!("{}/{}", Daemon::Local.tag(), group),
+                label: format!("  {}", group_summary(&group, count)),
+            });
+        }
+        items.push(PickerItem {
+            id: format!("{}/__new__", Daemon::Local.tag()),
+            label: "  + create group".to_owned(),
+        });
         self.pending_group = None;
         self.pending_daemon = None;
-        self.open_picker(PickerKind::Group, "groups", items);
+        self.open_picker(PickerKind::Group, "projects", items);
     }
 
     /// opens the project picker for one group on `daemon`, with an add-new row.
@@ -3311,11 +3301,7 @@ impl App {
         }
         self.pending_daemon = Some(daemon);
         self.pending_group = Some(group.to_owned());
-        self.open_picker(
-            PickerKind::Project,
-            format!("projects · {} · {group}", daemon.name()),
-            items,
-        );
+        self.open_picker(PickerKind::Project, format!("projects · {group}"), items);
     }
 
     /// starts showing verification status for a saved profile and keeps the picker in step.

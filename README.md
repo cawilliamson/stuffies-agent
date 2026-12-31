@@ -63,9 +63,8 @@ transfer fails.
 
 Remote daemons are handover targets only: their managed config sets `daemon.handover_only`
 to `true`, which refuses direct project create/clone/delete and group create/delete over rpc.
-The client also hides add/delete/create-group rows for non-local hosts. Projects are created,
-cloned and deleted on the local daemon; a remote node only ever receives a project by handover
-and loses it again on handback.
+Projects are created, cloned and deleted on the local daemon; a remote node only ever receives
+a project by handover and loses it again on handback.
 
 ## managed keys
 
@@ -166,26 +165,29 @@ answer leaves the window working locally and says so once. Every session either 
 about is a tab in the same strip, tagged with the host it is on (`1L` / `1R`, and the status
 bar names it), because that is what decides whose files the turn edits.
 
-`ctrl+p` (or `/project`) lists every attached daemon's groups under its host heading, so the same group
-name on local and remote is chosen with the host it belongs to. Selecting a group shows the
-projects from that group on that host; choosing a project opens it in the current tab when it
-is empty, or a new tab when the tab already has a conversation. Checking into a project starts
-a background fetch and fast-forward in a timed `git` tool call; the project opens immediately
-while pending local changes, a diverged branch or an unavailable remote leave the worktree
-untouched and the result appears under the tool call when it finishes.
+`ctrl+p` (or `/project`) shows a single project list backed by the local daemon: all
+projects live locally, with no local/remote host split. Selecting a group shows that group's
+local projects; choosing a project opens it in the current tab when it is empty, or a new tab
+when the tab already has a conversation. Checking into a project starts a background fetch
+and fast-forward in a timed `git` tool call; the project opens immediately while pending local
+changes, a diverged branch or an unavailable remote leave the worktree untouched and the
+result appears under the tool call when it finishes. Working on another node is explicit
+handover: `/handover` copies the local project there and locks the local copy, and `/handback`
+brings it back.
 
-`/project` opens the active tab's daemon's group list, with a `<Create Group>` row even when
-the list is empty (pressing `c` does the same). Picking a group shows that group's projects with
-an `Add New` row that takes a project name and an optional repository url (a clone runs as a
-daemon job with a progress screen showing its stage and elapsed time); `d` deletes the
-selected project after the operator types its directory name to confirm. Deleting a project
-retires its sessions; a tab working in it closes, and when it was the last tab a fresh session
-opens on the first remaining project of that host (or `personal/default`) while the picker
-returns to host selection. In the group picker `d` deletes an empty group after typing its
-name; non-empty groups must have their projects deleted first. Groups show how many projects
-they contain, projects show how many folders and files they hold, and `/projects` prints the
-grouped list for the active tab's host with those counts. `/project <group>/<name>` switches
-directly and tab-completes like a directory would.
+`/project` opens the local group list, with a `+ create group` row even when the list is empty
+(pressing `c` does the same). Picking a group shows that group's projects with an `+ add new
+project` row that takes a project name and an optional repository url (a clone runs as a daemon
+job with a progress screen showing its stage and elapsed time); `d` deletes the selected
+project after the operator types its directory name to confirm. Deleting a project retires
+its sessions; a tab working in it closes, and when it was the last tab a fresh session opens
+on the first remaining project while the picker returns to the project list. If no projects
+remain, the window keeps an empty landing tab with the create-group picker open rather than
+inventing a placeholder project. In the group picker `d` deletes an empty group after typing
+its name; non-empty groups must have their projects deleted first. Groups show how many
+projects they contain, projects show how many folders and files they hold, and `/projects`
+prints the grouped local list with those counts. `/project <group>/<name>` switches directly
+and tab-completes like a directory would.
 
 This is the ordinary way to use `sa` across machines, not an escape hatch, because the work
 stays on the daemon's host: the client attaches, shows the transcript and sends the prompt.

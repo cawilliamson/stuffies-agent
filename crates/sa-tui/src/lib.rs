@@ -309,8 +309,8 @@ struct Startup {
     fallback_model: String,
     /// every session row, with the daemon it came from.
     rows: Vec<(Daemon, Value)>,
-    /// the session the window lands on.
-    landing: String,
+    /// the session the window lands on, when the local daemon has one.
+    landing: Option<String>,
 }
 
 /// loads every attached daemon's models, projects and sessions, and picks a landing session.
@@ -365,7 +365,7 @@ async fn landing_session(
     rows: &[(Daemon, Value)],
     landing: &Landing,
     project_map: &mut std::collections::HashMap<Daemon, Vec<app::ProjectItem>>,
-) -> Result<String, String> {
+) -> Result<Option<String>, String> {
     if let Landing::Existing(session) = landing {
         let chosen = session
             .clone()
@@ -376,35 +376,24 @@ async fn landing_session(
                     .and_then(|(_, row)| row["id"].as_str().map(str::to_owned))
             });
         if let Some(id) = chosen {
-            return Ok(id);
+            return Ok(Some(id));
         }
     }
     let Some(client) = daemons.client(Daemon::Local) else {
         return Err("the local daemon is not attached".to_owned());
     };
     // the launch directory is irrelevant: a fresh window opens the first project on the
-    // host, or a default one when there are none yet; /project adds the rest.
+    // host, and leaves the project picker up when there are none yet; no project is
+    // invented on the operator's behalf.
     let (projects, _groups) = list_projects(client).await?;
-    let cwd = if let Some(path) = projects.first().map(|project| project.path.clone()) {
-        path
-    } else {
-        let added = rpc(
-            client,
-            "project.add",
-            json!({"group": "personal", "name": "default"}),
-        )
-        .await?;
-        added
-            .get("path")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned()
+    let Some(path) = projects.first().map(|project| project.path.clone()) else {
+        return Ok(None);
     };
-    let id = create_session(client, &cwd).await?;
+    let id = create_session(client, &path).await?;
     if let Ok((projects, _groups)) = list_projects(client).await {
         project_map.insert(Daemon::Local, projects);
     }
-    Ok(id)
+    Ok(Some(id))
 }
 
 /// the interaction itself, over a terminal and an event source the caller supplies. a test
@@ -436,19 +425,26 @@ where
 
     // the strip is ordered by creation time so tabs never shuffle under the operator.
     rows.sort_by_key(|(_, row)| row["created_at"].as_i64().unwrap_or_default());
-    let Some((first_daemon, first)) = rows.first() else {
-        return Err("the daemon reported no sessions".to_owned());
+    let no_sessions = rows.is_empty();
+    let (mut app, first_daemon) = match rows.first() {
+        Some((daemon, first)) => (
+            App::new(
+                first
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                tab_model(first, &fallback_model),
+            ),
+            *daemon,
+        ),
+        None => (
+            App::new(String::new(), fallback_model.clone()),
+            Daemon::Local,
+        ),
     };
-    let mut app = App::new(
-        first
-            .get("id")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned(),
-        tab_model(first, &fallback_model),
-    );
     if let Some(tab) = app.tabs.first_mut() {
-        tab.daemon = *first_daemon;
+        tab.daemon = first_daemon;
     }
     app.image_picker = ratatui_image::picker::Picker::from_query_stdio().ok();
     app.served = served;
@@ -461,8 +457,17 @@ where
         };
         open_tab(client, &mut app, row, &fallback_model, *which).await;
     }
-    if let Some(index) = app.tabs.iter().position(|tab| tab.session == landing) {
-        app.switch_tab(index);
+    if let Some(landing) = &landing {
+        if let Some(index) = app.tabs.iter().position(|tab| tab.session == *landing) {
+            app.switch_tab(index);
+        }
+    }
+    if no_sessions {
+        app.tab_mut().push(
+            app::Role::System,
+            "no projects yet \u{00b7} press ctrl+p to add one".to_owned(),
+        );
+        app.open_group_picker();
     }
     // a remote daemon that was configured and did not answer is said once, here: silently
     // working locally would leave the operator thinking the swap key was broken.
@@ -657,8 +662,8 @@ fn close_deleted_project_tabs(app: &mut app::App, daemon: Daemon, key: &str) {
     app.touch();
 }
 
-/// starts a fresh session on `daemon` after deleting the last project its window was showing:
-/// the first remaining project, or a new `personal/default` when the host has none.
+/// starts a fresh session after deleting the last project its window was showing:
+/// the first remaining project, or an empty landing tab when there are none left.
 #[expect(
     clippy::future_not_send,
     reason = "the tui editor holds an rc clipboard, so this future runs on the main task and is never spawned"
@@ -671,20 +676,17 @@ async fn fresh_session_after_delete(
 ) -> Result<(), String> {
     let (projects, groups) = list_projects(client).await?;
     app.set_projects(daemon, projects.clone(), groups);
-    let cwd = if let Some(path) = projects.first().map(|project| project.path.clone()) {
-        path
-    } else {
-        let added = rpc(
-            client,
-            "project.add",
-            json!({"group": "personal", "name": "default"}),
-        )
-        .await?;
-        added
-            .get("path")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned()
+    let Some(cwd) = projects.first().map(|project| project.path.clone()) else {
+        app.tabs.clear();
+        app.active = 0;
+        app.add_tab(String::new(), fallback_model);
+        app.tab_mut().daemon = daemon;
+        app.tab_mut().push(
+            app::Role::System,
+            "no projects left \u{00b7} press ctrl+p to add one".to_owned(),
+        );
+        app.touch();
+        return Ok(());
     };
     let id = create_session(client, &cwd).await?;
     let row = json!({"id": id, "cwd": cwd, "state": "active"});
@@ -1696,6 +1698,9 @@ async fn apply_action(
             }
         }
         Action::Submit(prompt) => {
+            if !require_project(app) {
+                return Ok(Flow::Continue);
+            }
             let which = app.tab().daemon;
             let Some(client) = daemons.client(which) else {
                 return Ok(Flow::Skip);
@@ -1706,31 +1711,7 @@ async fn apply_action(
             }
         }
         Action::Command(command) => {
-            let trimmed = command.trim();
-            let (name, arg) = trimmed
-                .split_once(' ')
-                .map_or((trimmed, ""), |(head, tail)| (head, tail.trim()));
-            if matches!(name, "/handover" | "/handback") {
-                start_handover_command(daemons, app, name, arg).await;
-                return Ok(Flow::Continue);
-            }
-            if trimmed == "/project" {
-                refresh_all_projects(daemons, app).await;
-                app.open_group_picker();
-                return Ok(Flow::Continue);
-            }
-            if matches!(command.trim(), "/keys" | "/key") {
-                refresh_keys(daemons, app).await;
-                app.open_key_picker();
-                return Ok(Flow::Continue);
-            }
-            let which = app.tab().daemon;
-            let Some(client) = daemons.client(which) else {
-                return Ok(Flow::Skip);
-            };
-            if run_command(client, app, fallback_model, &command, which).await? {
-                return Ok(Flow::Quit);
-            }
+            return run_slash_action(daemons, app, fallback_model, &command).await;
         }
         // keystrokes go straight to the daemon's shell: no reply is waited on, because
         // a terminal that waited for a round trip per key would feel like lag.
@@ -1746,6 +1727,76 @@ async fn apply_action(
         }
     }
     Ok(Flow::Continue)
+}
+
+/// runs one slash command, routing the global ones to the daemons they belong to.
+#[expect(
+    clippy::future_not_send,
+    reason = "the tui editor holds an rc clipboard, so this future runs on the main task and is never spawned"
+)]
+async fn run_slash_action(
+    daemons: &mut Daemons,
+    app: &mut App,
+    fallback_model: &str,
+    command: &str,
+) -> Result<Flow, String> {
+    let trimmed = command.trim();
+    let (name, arg) = trimmed
+        .split_once(' ')
+        .map_or((trimmed, ""), |(head, tail)| (head, tail.trim()));
+    if matches!(name, "/handover" | "/handback") {
+        start_handover_command(daemons, app, name, arg).await;
+        return Ok(Flow::Continue);
+    }
+    if matches!(name, "/project" | "/projects") {
+        return run_project_slash_command(daemons, app, fallback_model, command).await;
+    }
+    if matches!(name, "/keys" | "/key") {
+        refresh_keys(daemons, app).await;
+        app.open_key_picker();
+        return Ok(Flow::Continue);
+    }
+    let which = app.tab().daemon;
+    let Some(client) = daemons.client(which) else {
+        return Ok(Flow::Skip);
+    };
+    if run_command(client, app, fallback_model, command, which).await? {
+        return Ok(Flow::Quit);
+    }
+    Ok(Flow::Continue)
+}
+
+/// runs `/project` or `/projects` against the local daemon's single project list.
+#[expect(
+    clippy::future_not_send,
+    reason = "the tui editor holds an rc clipboard, so this future runs on the main task and is never spawned"
+)]
+async fn run_project_slash_command(
+    daemons: &mut Daemons,
+    app: &mut App,
+    fallback_model: &str,
+    command: &str,
+) -> Result<Flow, String> {
+    refresh_all_projects(daemons, app).await;
+    let Some(client) = daemons.client(Daemon::Local) else {
+        return Ok(Flow::Skip);
+    };
+    if run_command(client, app, fallback_model, command, Daemon::Local).await? {
+        return Ok(Flow::Quit);
+    }
+    Ok(Flow::Continue)
+}
+
+/// refuses a prompt until a project session is open, saying how to pick one.
+fn require_project(app: &mut App) -> bool {
+    if !app.tab().session.is_empty() {
+        return true;
+    }
+    app.tab_mut().push(
+        app::Role::System,
+        "no project open \u{00b7} press ctrl+p to choose one".to_owned(),
+    );
+    false
 }
 
 /// advances the strip's marquee for the tab the operator is looking at, and says whether
@@ -1796,21 +1847,17 @@ async fn model_catalog(client: &mut Client) -> Vec<(String, app::ServedModel)> {
         .unwrap_or_default()
 }
 
-/// refreshes every attached daemon's projects and groups, so the group picker can show
-/// both hosts.
+/// refreshes the local daemon's projects and groups, the single project list the picker shows.
 #[expect(
     clippy::future_not_send,
     reason = "the tui editor holds an rc clipboard, so this future runs on the main task and is never spawned"
 )]
 async fn refresh_all_projects(daemons: &mut Daemons, app: &mut App) {
-    let attached = app.daemons.clone();
-    for which in attached {
-        let Some(client) = daemons.client(which) else {
-            continue;
-        };
-        if let Ok((projects, groups)) = list_projects(client).await {
-            app.set_projects(which, projects, groups);
-        }
+    let Some(client) = daemons.client(Daemon::Local) else {
+        return;
+    };
+    if let Ok((projects, groups)) = list_projects(client).await {
+        app.set_projects(Daemon::Local, projects, groups);
     }
 }
 
@@ -2011,7 +2058,7 @@ async fn enter_project(
     path: &str,
 ) {
     if !app.tab().has_content() {
-        if app.tab().daemon == daemon {
+        if app.tab().daemon == daemon && !app.tab().session.is_empty() {
             set_project(client, app, daemon, key, path).await;
         } else {
             replace_active_tab_with_project(client, app, fallback_model, daemon, key, path).await;
@@ -2194,7 +2241,7 @@ async fn sync_tabs(
     let mut rows = list_sessions(client).await?;
     // a daemon with nothing in it gets a session to land on, but only the local one: an
     // unused remote must not grow a session every time the strip is refreshed.
-    if rows.is_empty() && daemon == Daemon::Local {
+    if rows.is_empty() && daemon == Daemon::Local && !cwd.is_empty() {
         create_session(client, cwd).await?;
         rows = list_sessions(client).await?;
     }
@@ -3161,7 +3208,7 @@ mod daemon_tests {
             .await
             .expect("projects");
         let text = &app.tab().transcript.last().expect("answer").text;
-        assert!(text.starts_with("projects on local:"), "{text}");
+        assert!(text.starts_with("projects:"), "{text}");
         assert!(text.contains("empty (0 projects):"), "{text}");
         assert!(text.contains("work (1 project):"), "{text}");
         assert!(text.contains("sa (1 folder, 2 files)"), "{text}");
@@ -3247,7 +3294,7 @@ mod daemon_tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn project_command_lists_both_hosts_groups() {
+    async fn project_command_lists_only_local_groups() {
         let local = vec![
             (
                 "model.list",
@@ -3301,9 +3348,9 @@ mod daemon_tests {
             .iter()
             .map(ratatui::buffer::Cell::symbol)
             .collect();
-        assert!(screen.contains("local:"), "{screen}");
-        assert!(screen.contains("remote:"), "{screen}");
-        assert!(screen.contains("tamberine"), "{screen}");
+        assert!(!screen.contains("remote:"), "{screen}");
+        assert!(!screen.contains("tamberine"), "{screen}");
+        assert!(screen.contains("work (1 project)"), "{screen}");
         assert!(screen.contains("+ create group"), "{screen}");
     }
 
@@ -3584,7 +3631,7 @@ async fn project_command(
                 rows.push(format!("  {}", project.summary()));
             }
         }
-        let heading = format!("projects on {}:", daemon.name());
+        let heading = "projects:".to_owned();
         let message = if rows.is_empty() {
             format!("{heading} none")
         } else {

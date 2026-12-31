@@ -3778,7 +3778,7 @@ fn escape_in_the_project_picker_returns_to_the_group_list() {
 }
 
 #[test]
-fn the_group_picker_lists_each_hosts_groups_separately() {
+fn the_group_picker_lists_only_local_groups() {
     let mut app = App::new("session-abcdef", "m");
     app.daemons = vec![Daemon::Local, Daemon::Remote];
     app.set_projects(
@@ -3805,20 +3805,16 @@ fn the_group_picker_lists_each_hosts_groups_separately() {
     );
     app.open_group_picker();
     let shown = screen(&mut app, 100, 24);
-    assert!(shown.contains("local:"), "{shown}");
-    assert!(shown.contains("remote:"), "{shown}");
-    assert!(shown.contains("tamberine"), "{shown}");
+    assert!(!shown.contains("remote:"), "{shown}");
+    assert!(!shown.contains("tamberine"), "{shown}");
+    assert!(shown.contains("work (1 project)"), "{shown}");
 
-    // choose the remote work group: only remote projects are offered.
-    // rows: heading local, work, +create, heading remote, tamberine, work, +create
-    assert_eq!(app.on_key(key(KeyCode::Down)), Action::None);
-    assert_eq!(app.on_key(key(KeyCode::Down)), Action::None);
-    assert_eq!(app.on_key(key(KeyCode::Down)), Action::None);
+    // the first row is the local work group, offering its local projects only.
     assert_eq!(app.on_key(key(KeyCode::Enter)), Action::None);
     let projects_shown = screen(&mut app, 100, 24);
-    assert!(projects_shown.contains("cheese"), "{projects_shown}");
-    assert!(!projects_shown.contains("blah"), "{projects_shown}");
-    assert_eq!(app.pending_daemon, Some(Daemon::Remote));
+    assert!(projects_shown.contains("blah"), "{projects_shown}");
+    assert!(!projects_shown.contains("cheese"), "{projects_shown}");
+    assert_eq!(app.pending_daemon, Some(Daemon::Local));
     assert_eq!(app.pending_group.as_deref(), Some("work"));
 }
 
