@@ -1118,7 +1118,7 @@ pub fn handover_panel(frame: &mut Frame<'_>, app: &App) {
         Line::from(format!(" {bar}")).style(Style::default().fg(app::ACCENT)),
         Line::from(format!(" {detail}")).style(Style::default().fg(app::DIM)),
         Line::from(Span::styled(
-            "exact sync: permissions, symlinks and all files are mirrored",
+            "skipping gitignored files; permissions, symlinks and .git are kept",
             Style::default().fg(app::FAINT),
         )),
     ];

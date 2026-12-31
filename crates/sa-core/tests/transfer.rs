@@ -295,3 +295,122 @@ fn differential_staging_reuses_unchanged_files_and_transfers_only_changes() {
     );
     assert!(!local.join("deleted.txt").exists());
 }
+
+#[test]
+fn sync_respects_gitignore_completely_and_keeps_git() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let source = dir.path().join("source");
+    let projects = dir.path().join("projects");
+    let dest = projects.join("work/demo");
+    std::fs::create_dir_all(source.join(".git")).expect("git");
+    std::fs::write(source.join(".git/HEAD"), "ref: refs/heads/main\n").expect("head");
+    std::fs::write(
+        source.join(".gitignore"),
+        "ignored.txt\nbuild/\n*.log\n!important.log\n",
+    )
+    .expect("gitignore");
+    std::fs::create_dir_all(source.join("dir")).expect("dir");
+    std::fs::write(source.join("dir/.gitignore"), "secret*\n").expect("nested");
+    std::fs::create_dir_all(source.join("present/empty")).expect("empty dir");
+    std::fs::write(source.join("keep.txt"), "keep\n").expect("keep");
+    std::fs::write(source.join("ignored.txt"), "ignored\n").expect("ignored");
+    std::fs::create_dir_all(source.join("build")).expect("build dir");
+    std::fs::write(source.join("build/out.o"), "object\n").expect("object");
+    std::fs::write(source.join("debug.log"), "debug\n").expect("log");
+    std::fs::write(source.join("important.log"), "important\n").expect("important log");
+    std::fs::write(source.join("dir/keep.txt"), "nested keep\n").expect("nested keep");
+    std::fs::write(source.join("dir/secret.txt"), "secret\n").expect("secret");
+
+    let archive = dir.path().join("ignore.archive");
+    let built = build_archive(&source, &archive, |_| {}).expect("build");
+    apply_archive(&archive, &projects, "work", "demo", &built, |_| {}).expect("apply");
+    assert_eq!(
+        std::fs::read_to_string(dest.join("keep.txt")).expect("keep"),
+        "keep\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dest.join("important.log")).expect("negated"),
+        "important\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dest.join("dir/keep.txt")).expect("nested keep"),
+        "nested keep\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dest.join(".git/HEAD")).expect("head"),
+        "ref: refs/heads/main\n"
+    );
+    assert!(dest.join(".gitignore").is_file());
+    assert!(dest.join("dir/.gitignore").is_file());
+    assert!(dest.join("present/empty").is_dir());
+    assert!(!dest.join("ignored.txt").exists());
+    assert!(!dest.join("build").exists());
+    assert!(!dest.join("debug.log").exists());
+    assert!(!dest.join("dir/secret.txt").exists());
+
+    let manifest = sa_core::transfer::build_manifest(&source, |_| {}).expect("manifest");
+    let paths: Vec<String> = manifest
+        .iter()
+        .map(|entry| {
+            let raw =
+                base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &entry.path)
+                    .expect("base64");
+            String::from_utf8(raw).expect("utf8")
+        })
+        .collect();
+    assert!(paths.contains(&"keep.txt".to_owned()), "{paths:?}");
+    for ignored in [
+        "ignored.txt",
+        "build",
+        "build/out.o",
+        "debug.log",
+        "dir/secret.txt",
+    ] {
+        assert!(
+            !paths.iter().any(|path| path == ignored),
+            "ignored entry {ignored} leaked into the manifest: {paths:?}"
+        );
+    }
+}
+
+#[test]
+fn handback_preserves_local_ignored_files_without_syncing_them() {
+    use sa_core::transfer::{build_manifest, prepare_staging};
+    let dir = tempfile::tempdir().expect("tempdir");
+    let local = dir.path().join("local");
+    let remote = dir.path().join("remote");
+    let staging = dir.path().join("staging");
+    for root in [&local, &remote] {
+        std::fs::create_dir_all(root.join("cache")).expect("cache");
+        std::fs::write(root.join(".gitignore"), "cache/\nlocal.log\n").expect("ignore");
+        std::fs::write(root.join("keep.txt"), "file\n").expect("keep");
+    }
+    std::fs::write(local.join("cache/artifact"), "local cache\n").expect("local cache");
+    std::fs::write(local.join("local.log"), "local log\n").expect("local log");
+    std::fs::write(remote.join("cache/remote-artifact"), "remote cache\n").expect("remote cache");
+    std::fs::write(remote.join("local.log"), "remote log\n").expect("remote log");
+    let local_manifest = build_manifest(&local, |_| {}).expect("local manifest");
+    let remote_manifest = build_manifest(&remote, |_| {}).expect("remote manifest");
+    let plan = prepare_staging(
+        Some(&local),
+        &local_manifest,
+        &remote_manifest,
+        &staging,
+        |_| {},
+    )
+    .expect("prepare");
+    assert_eq!(
+        plan.needed.len(),
+        0,
+        "ignored files are not fetched: {plan:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(staging.join("cache/artifact")).expect("local cache preserved"),
+        "local cache\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(staging.join("local.log")).expect("local log preserved"),
+        "local log\n"
+    );
+    assert!(!staging.join("cache/remote-artifact").exists());
+}

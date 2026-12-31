@@ -46,13 +46,20 @@ encrypted listener using the client connection settings and the device identity,
 exact archive and atomically swaps it into place. No SSH or other external transport is
 involved.
 
-The archive preserves file modes (including executable and read-only bits), symlinks, empty
-directories, hidden files, `.git` and ignored files; the destination is mirrored exactly, so
-stale files are removed. Local-to-remote streams the full archive in chunks. Remote-to-local
-is **differential**: the remote daemon serves a manifest with sha-256 hashes, the local daemon
-hashes its locked stale copy, reuses unchanged files by hard link/copy, and fetches only
-changed or new entries before atomically swapping the staging tree into place. Both
-directions show a progress overlay with phase, percentage, bytes and entry counts.
+Sync **respects `.gitignore` completely**: it walks the worktree with git's ignore rules
+(nested `.gitignore` files, negation patterns, `.git/info/exclude` and the user's global
+excludes), never transfers ignored files or directories, and says so in the handover progress
+overlay and completion message. `.git` itself is always preserved, as are tracked and
+untracked non-ignored files, hidden files, file modes (including executable and read-only
+bits), symlinks and non-ignored empty directories. On handback, local ignored build output and
+caches are left untouched locally rather than being deleted or replaced by the remote copy.
+
+For non-ignored files the destination is mirrored exactly, so stale files are removed.
+Local-to-remote streams the archive in chunks. Remote-to-local is **differential**: the remote
+daemon serves a manifest with sha-256 hashes, the local daemon hashes its locked stale copy,
+reuses unchanged files by hard link/copy, and fetches only changed or new entries before
+atomically swapping the staging tree into place. Both directions show a progress overlay with
+phase, percentage, bytes and entry counts.
 
 While a project is handed over, local editing through sa is locked: turns, new sessions,
 moving sessions into it, `/term` and git updates are refused with the lock reason, and the

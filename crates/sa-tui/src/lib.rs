@@ -1020,7 +1020,10 @@ fn handover_frame(app: &mut App, method: &str, frame: &Value) -> bool {
                 };
                 app.tab_mut().push(
                     app::Role::System,
-                    format!("project {action}: {}/{}", finished.group, finished.name),
+                    format!(
+                        "project {action}: {}/{} \u{00b7} gitignored files skipped",
+                        finished.group, finished.name
+                    ),
                 );
                 app.touch();
             }

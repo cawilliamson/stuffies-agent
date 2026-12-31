@@ -1,8 +1,10 @@
-//! exact project directory transfer: a self-contained archive format that preserves file
-//! modes, symlinks and all entries (including `.git` and ignored files), and an atomic swap
-//! into a project path.
+//! project directory transfer over a self-contained archive format.
+//!
+//! It preserves file modes, symlinks, empty directories and `.git`, skips everything
+//! gitignored (respecting nested `.gitignore` files, negation rules and git's exclude files),
+//! and swaps atomically into a project path.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
@@ -361,8 +363,92 @@ fn collect(root: &Path) -> Result<Vec<Entry>, TransferError> {
         size: 0,
         target: None,
     });
-    collect_into(root, Path::new(""), &mut entries)?;
+    for entry in git_aware_walk(root)? {
+        push_entry(root, entry, &mut entries)?;
+    }
+    // `.git` is repository state, not a worktree path: git never applies `.gitignore` to it,
+    // and a handover that dropped it would lose history and branches.
+    let git = Path::new(".git");
+    if fs::symlink_metadata(root.join(git)).is_ok() {
+        push_entry(root, git.to_path_buf(), &mut entries)?;
+        if fs::symlink_metadata(root.join(git))?.is_dir() {
+            collect_into(root, git, &mut entries)?;
+        }
+    }
+    entries.sort_by(|left, right| {
+        left.relative
+            .as_os_str()
+            .as_bytes()
+            .cmp(right.relative.as_os_str().as_bytes())
+    });
     Ok(entries)
+}
+
+/// walks the worktree the way git does, pruning ignored directories and skipping `.git`
+/// (which is collected separately and always transferred).
+fn git_aware_walk(root: &Path) -> Result<Vec<PathBuf>, TransferError> {
+    let walk = ignore::WalkBuilder::new(root)
+        // dotfiles are source, not noise: `.github/workflows` and `.gitignore` themselves
+        // are transferred.
+        .hidden(false)
+        // `.gitignore` applies to a directory that is not a repository too.
+        .require_git(false)
+        .follow_links(false)
+        .filter_entry(|entry| entry.file_name() != ".git")
+        .build();
+    let mut out = Vec::new();
+    for entry in walk {
+        let entry = entry
+            .map_err(|err| TransferError::Archive(format!("walk {}: {err}", root.display())))?;
+        if entry.depth() == 0 {
+            continue;
+        }
+        let relative = entry
+            .path()
+            .strip_prefix(root)
+            .map_err(|err| TransferError::Archive(err.to_string()))?
+            .to_path_buf();
+        out.push(relative);
+    }
+    Ok(out)
+}
+
+fn push_entry(root: &Path, relative: PathBuf, out: &mut Vec<Entry>) -> Result<(), TransferError> {
+    let full = root.join(&relative);
+    let metadata = fs::symlink_metadata(&full)?;
+    let mode = mode_of(&metadata);
+    if metadata.is_dir() {
+        out.push(Entry {
+            relative,
+            kind: EntryKind::Dir,
+            mode,
+            size: 0,
+            target: None,
+        });
+    } else if metadata.is_file() {
+        out.push(Entry {
+            relative,
+            kind: EntryKind::File,
+            mode,
+            size: metadata.len(),
+            target: None,
+        });
+    } else if metadata.file_type().is_symlink() {
+        let target = fs::read_link(&full)?;
+        out.push(Entry {
+            relative,
+            kind: EntryKind::Symlink,
+            mode,
+            size: 0,
+            target: Some(target.as_os_str().as_bytes().to_vec()),
+        });
+    } else {
+        return Err(TransferError::Archive(format!(
+            "unsupported file type: {}",
+            relative.display()
+        )));
+    }
+    Ok(())
 }
 
 fn collect_into(root: &Path, relative: &Path, out: &mut Vec<Entry>) -> Result<(), TransferError> {
@@ -374,40 +460,58 @@ fn collect_into(root: &Path, relative: &Path, out: &mut Vec<Entry>) -> Result<()
     children.sort_by(|left, right| left.as_bytes().cmp(right.as_bytes()));
     for child in children {
         let child_relative = relative.join(&child);
+        push_entry(root, child_relative.clone(), out)?;
         let full = root.join(&child_relative);
-        let metadata = fs::symlink_metadata(&full)?;
-        let mode = mode_of(&metadata);
-        if metadata.is_dir() {
-            out.push(Entry {
-                relative: child_relative.clone(),
-                kind: EntryKind::Dir,
-                mode,
-                size: 0,
-                target: None,
-            });
+        if fs::symlink_metadata(&full)?.is_dir() {
             collect_into(root, &child_relative, out)?;
-        } else if metadata.is_file() {
-            out.push(Entry {
-                relative: child_relative,
-                kind: EntryKind::File,
-                mode,
-                size: metadata.len(),
-                target: None,
-            });
-        } else if metadata.file_type().is_symlink() {
-            let target = fs::read_link(&full)?;
-            out.push(Entry {
-                relative: child_relative,
-                kind: EntryKind::Symlink,
-                mode,
-                size: 0,
-                target: Some(target.as_os_str().as_bytes().to_vec()),
-            });
+        }
+    }
+    Ok(())
+}
+
+/// returns the local entries `.gitignore` excludes, so a handback can leave local ignored
+/// build output and caches in place instead of deleting them or syncing them to another node.
+fn collect_ignored(root: &Path) -> Result<Vec<Entry>, TransferError> {
+    let visible: HashSet<PathBuf> = git_aware_walk(root)?.into_iter().collect();
+    let mut out = Vec::new();
+    collect_ignored_into(root, Path::new(""), &visible, &mut out)?;
+    out.sort_by(|left, right| {
+        left.relative
+            .as_os_str()
+            .as_bytes()
+            .cmp(right.relative.as_os_str().as_bytes())
+    });
+    Ok(out)
+}
+
+fn collect_ignored_into(
+    root: &Path,
+    relative: &Path,
+    visible: &HashSet<PathBuf>,
+    out: &mut Vec<Entry>,
+) -> Result<(), TransferError> {
+    let dir = root.join(relative);
+    let mut children: Vec<OsString> = fs::read_dir(&dir)?
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name())
+        .collect();
+    children.sort_by(|left, right| left.as_bytes().cmp(right.as_bytes()));
+    for child in children {
+        if relative.as_os_str().is_empty() && child == ".git" {
+            continue;
+        }
+        let child_relative = relative.join(&child);
+        if visible.contains(&child_relative) {
+            let full = root.join(&child_relative);
+            if fs::symlink_metadata(&full)?.is_dir() {
+                collect_ignored_into(root, &child_relative, visible, out)?;
+            }
         } else {
-            return Err(TransferError::Archive(format!(
-                "unsupported file type: {}",
-                child_relative.display()
-            )));
+            push_entry(root, child_relative.clone(), out)?;
+            let full = root.join(&child_relative);
+            if fs::symlink_metadata(&full)?.is_dir() {
+                collect_into(root, &child_relative, out)?;
+            }
         }
     }
     Ok(())
@@ -639,7 +743,61 @@ pub fn prepare_staging(
         state.entries_done = state.entries_done.saturating_add(1);
         progress(state);
     }
+    if let Some(root) = local_root {
+        preserve_ignored_local(root, remote_manifest, staging, &mut plan)?;
+    }
     Ok(plan)
+}
+
+/// copies local gitignored entries into the staging tree so handback leaves them untouched
+/// locally, while never fetching remote ignored entries or syncing these anywhere.
+fn preserve_ignored_local(
+    root: &Path,
+    remote_manifest: &[ManifestEntry],
+    staging: &Path,
+    plan: &mut DiffPlan,
+) -> Result<(), TransferError> {
+    let remote_paths: HashSet<&str> = remote_manifest
+        .iter()
+        .map(|entry| entry.path.as_str())
+        .collect();
+    for entry in collect_ignored(root)? {
+        let path_key = encode(entry.relative.as_os_str().as_bytes());
+        if remote_paths.contains(path_key.as_str()) {
+            continue;
+        }
+        let full = staging.join(&entry.relative);
+        match entry.kind {
+            EntryKind::Dir => {
+                fs::create_dir_all(&full)?;
+                plan.dir_modes.push((full, entry.mode));
+            }
+            EntryKind::File => {
+                if let Some(parent) = full.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                let source = root.join(&entry.relative);
+                let copied =
+                    fs::hard_link(&source, &full).or_else(|_| fs::copy(&source, &full).map(|_| ()));
+                if copied.is_err() {
+                    return Err(TransferError::Io(std::io::Error::other(format!(
+                        "could not preserve ignored file {}",
+                        entry.relative.display()
+                    ))));
+                }
+                set_mode(&full, entry.mode)?;
+            }
+            EntryKind::Symlink => {
+                if let Some(parent) = full.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                drop(fs::remove_file(&full));
+                let target = entry.target.map(OsString::from_vec).unwrap_or_default();
+                symlink(target, &full)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// applies the directory modes collected while preparing a staging tree, deepest first.
