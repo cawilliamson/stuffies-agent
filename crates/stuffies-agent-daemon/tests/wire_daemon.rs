@@ -153,8 +153,8 @@ async fn the_daemon_discovers_a_model_probes_it_and_runs_turns_over_http() {
         .collect();
     assert_eq!(
         probes.len(),
-        8,
-        "one control probe and seven effort candidates"
+        9,
+        "one control probe and eight effort candidates"
     );
     for probe in &probes {
         assert_eq!(probe["stream"], Value::Null, "a probe is unary");
@@ -316,7 +316,7 @@ async fn a_probed_effort_is_cached_and_used_without_probing_again_after_a_restar
             })
             .count()
     };
-    assert_eq!(probe_count(&mock), 8, "the first start probed once");
+    assert_eq!(probe_count(&mock), 9, "the first start probed once");
     let turns: Vec<Value> = mock
         .requests()
         .into_iter()
@@ -347,7 +347,7 @@ async fn a_probed_effort_is_cached_and_used_without_probing_again_after_a_restar
 
     assert_eq!(
         probe_count(&mock),
-        8,
+        9,
         "a restart reads the cache instead of probing the endpoint again"
     );
     let turns: Vec<Value> = mock

@@ -7,7 +7,6 @@ use std::future::Future;
 use std::pin::Pin;
 
 use rig_core::completion::message::Message;
-use rig_core::completion::options::{Effort, Reasoning};
 use rig_core::completion::{AssistantContent, CompletionRequest};
 use serde::Serialize;
 use serde_json::Value;
@@ -195,7 +194,7 @@ pub type ModelsFuture<'a> =
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[non_exhaustive]
 pub struct DiscoveredEfforts {
-    /// the values that behave differently from each other, one per behaviour.
+    /// the effort values the endpoint accepted, in the documented ladder order.
     pub levels: Vec<String>,
     /// the value whose behaviour matches the server's own default, if one does.
     pub default: Option<String>,
@@ -255,21 +254,12 @@ impl ModelInfo {
 
 /// the effort values worth trying when an endpoint advertises none, least to most.
 ///
-/// they are candidates, not a list: only the ones a probe shows the server distinguishing
-/// are kept. the words are rig's own [`Effort`] ladder, so a probed level is one rig can
-/// put on the wire rather than a value this client would have to hand-roll.
-pub const EFFORT_CANDIDATES: [&str; 7] =
-    ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
-
-/// rig's typed reasoning for a ladder word. `none` is reasoning off rather than a level;
-/// a word rig cannot name is `None`, and a probe skips it rather than inventing a field.
-fn rig_effort(level: &str) -> Option<Reasoning> {
-    if level == "none" {
-        return Some(Reasoning::Off);
-    }
-    let effort: Effort = serde_json::from_value(Value::String(level.to_owned())).ok()?;
-    Some(Reasoning::Effort(effort))
-}
+/// they are candidates, not a list: the probe keeps every name the endpoint accepts,
+/// whether or not the model happens to think for a different number of tokens on the test
+/// prompt. `ultra` is not in rig's typed `Effort` ladder, so probes send the raw wire field.
+pub const EFFORT_CANDIDATES: [&str; 8] = [
+    "none", "minimal", "low", "medium", "high", "xhigh", "ultra", "max",
+];
 
 /// how long a discovery request may take. it is a sentence-long call, not a turn.
 const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
@@ -402,7 +392,7 @@ impl OpenAiProvider {
                 profile.map(|profile| ((*candidate).to_owned(), profile))
             })
             .collect();
-        group_efforts(control, probed)
+        accepted_efforts(control, probed)
     }
 
     /// one probe: how much reasoning and answer text the model emits for this effort value,
@@ -416,7 +406,7 @@ impl OpenAiProvider {
         .max_tokens(96)
         .temperature(0.0);
         if let Some(effort) = effort {
-            request = request.reasoning(rig_effort(effort)?);
+            request = request.additional_params(serde_json::json!({"reasoning_effort": effort}));
         }
         let response = self.client.chat(model).call(request).await.ok()?;
         let mut reasoning = 0_usize;
@@ -534,46 +524,41 @@ impl EffortCache {
 /// the cache key: the same model on another endpoint is another question.
 #[must_use]
 pub fn effort_key(endpoint: &str, model: &str) -> String {
-    format!("{endpoint}|{model}")
+    // the version prefix retires entries written by the old behaviour-clustering probe:
+    // those dropped accepted aliases and must be re-probed.
+    format!("v2|{endpoint}|{model}")
 }
 
-/// groups probed values by behaviour, ordered from least to most effort.
+/// turns accepted probes into the endpoint's effort list, ordered from least to most.
 ///
-/// one representative per distinct profile, plus the value whose behaviour matches the
-/// unknown-value control, which is the server's own default. values that behave like the
-/// control are aliases of the default, not new levels. the order comes from the
-/// measurements, so `none` (no reasoning at all) leads and the hardest thinking is last.
+/// every candidate the endpoint answered is kept: accepting a value is what makes it an
+/// available level, even when two names happen to behave the same on the probe prompt. the
+/// default is named only when exactly one accepted value matches the unknown-value control,
+/// because several aliases behaving alike cannot tell us which one the server defaults to.
 #[must_use]
-pub fn group_efforts(control: Profile, probed: Vec<(String, Profile)>) -> DiscoveredEfforts {
-    let mut groups: Vec<(Profile, String)> = Vec::new();
-    let mut default = None;
-
-    for (name, profile) in probed {
-        // the value that behaves like the control is the server's default, and it is a
-        // real level: it is kept once, so it sorts into place with the others.
-        if profile == control && default.is_none() {
-            default = Some(name.clone());
-        }
-        if groups.iter().any(|(seen, _)| *seen == profile) {
-            continue;
-        }
-        groups.push((profile, name));
-    }
-
-    // ordering comes from the documented ladder, not from the measurements: two levels that
-    // reason the same amount differ by a few characters run to run, which would reorder them
-    // between probes. the probe decides which values are real; the ladder says how hard they
-    // are, and it puts `none` first because it thinks least.
-    groups.sort_by_key(|(_, name)| {
+pub fn accepted_efforts(control: Profile, probed: Vec<(String, Profile)>) -> DiscoveredEfforts {
+    let mut levels: Vec<String> = probed.iter().map(|(name, _)| name.clone()).collect();
+    levels.sort_by_key(|name| {
         EFFORT_CANDIDATES
             .iter()
             .position(|candidate| candidate == name)
             .unwrap_or(usize::MAX)
     });
-    DiscoveredEfforts {
-        levels: groups.into_iter().map(|(_, name)| name).collect(),
-        default,
-    }
+
+    // the server's default is the one accepted value whose behaviour matches the control.
+    // when several aliases behave the same on the probe prompt, guessing one would be a
+    // lie, so leave the default unknown and let the operator's configured default stand.
+    let mut matches: Vec<String> = probed
+        .into_iter()
+        .filter(|(_, profile)| *profile == control)
+        .map(|(name, _)| name)
+        .collect();
+    let default = if matches.len() == 1 {
+        matches.pop()
+    } else {
+        None
+    };
+    DiscoveredEfforts { levels, default }
 }
 
 /// rig's identifiers are newtypes that refuse an empty string, so building one is a step
@@ -734,10 +719,8 @@ mod tests {
 mod effort_tests {
     use super::*;
 
-    /// the map this endpoint actually produced: the default (high), none, low and max, with
-    /// the aliases in between.
     #[test]
-    fn a_probe_becomes_levels_ordered_from_least_to_most_effort() {
+    fn every_accepted_probe_is_kept_even_when_behaviour_matches() {
         let control = Profile {
             reasoning: 116,
             content: 117,
@@ -771,36 +754,58 @@ mod effort_tests {
             ("ultra".to_owned(), control),
         ];
 
-        let found = group_efforts(control, probed);
-        assert_eq!(found.default.as_deref(), Some("high"));
+        let found = accepted_efforts(control, probed);
+        assert_eq!(
+            found.default, None,
+            "several accepted names behave like the control, so none is uniquely the default"
+        );
         assert_eq!(
             found.levels,
-            ["none", "low", "high", "max"],
-            "least effort first: no reasoning, then low, then the default, then the hardest"
+            ["none", "minimal", "low", "medium", "high", "xhigh", "ultra", "max"],
+            "every accepted name is listed in the documented ladder order"
         );
     }
 
     #[test]
-    fn a_server_that_ignores_everything_yields_only_its_default() {
+    fn a_unique_match_is_the_default() {
         let control = Profile {
             reasoning: 100,
             content: 100,
         };
-        let found = group_efforts(
+        let found = accepted_efforts(
+            control,
+            vec![
+                (
+                    "low".to_owned(),
+                    Profile {
+                        reasoning: 40,
+                        content: 100,
+                    },
+                ),
+                ("high".to_owned(), control),
+            ],
+        );
+        assert_eq!(found.default.as_deref(), Some("high"));
+        assert_eq!(found.levels, ["low", "high"]);
+    }
+
+    #[test]
+    fn a_server_that_ignores_everything_still_lists_the_accepted_names() {
+        let control = Profile {
+            reasoning: 100,
+            content: 100,
+        };
+        let found = accepted_efforts(
             control,
             vec![("low".to_owned(), control), ("high".to_owned(), control)],
         );
-        assert_eq!(found.default.as_deref(), Some("low"));
-        assert_eq!(
-            found.levels,
-            ["low"],
-            "no distinct behaviour, so no extra levels"
-        );
+        assert_eq!(found.default, None, "two matches do not pick one");
+        assert_eq!(found.levels, ["low", "high"]);
     }
 
     #[test]
     fn a_failed_probe_yields_nothing() {
-        let found = group_efforts(
+        let found = accepted_efforts(
             Profile {
                 reasoning: 1,
                 content: 1,

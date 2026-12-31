@@ -105,7 +105,7 @@ async fn the_model_catalog_is_read_from_the_endpoint_over_http() {
 }
 
 #[tokio::test]
-async fn effort_probes_send_every_candidate_and_group_the_profiles() {
+async fn effort_probes_send_every_candidate_and_keep_the_accepted() {
     let mock = MockLlm::start_dynamic(MODEL, |_request, body| {
         response_for(body.get("reasoning_effort").and_then(Value::as_str))
     })
@@ -115,14 +115,18 @@ async fn effort_probes_send_every_candidate_and_group_the_profiles() {
     let found = provider.probe_efforts(MODEL).await;
     assert_eq!(
         found,
-        DiscoveredEfforts::new(vec![
+        DiscoveredEfforts::new(
+            vec![
                 "none".to_owned(),
                 "minimal".to_owned(),
                 "low".to_owned(),
+                "medium".to_owned(),
                 "high".to_owned(),
                 "max".to_owned(),
-            ], Some("none".to_owned())),
-        "the probe keeps one level per behaviour, ordered on the ladder, with the control alias as default"
+            ],
+            Some("none".to_owned())
+        ),
+        "every accepted level is kept in ladder order, with the unique control match as default"
     );
 
     let requests = mock.recorded();
@@ -187,8 +191,11 @@ async fn effort_probing_keeps_a_control_that_no_candidate_matches() {
     );
     assert_eq!(
         found.levels,
-        vec!["none".to_owned()],
-        "the candidates that behave alike fold to one level"
+        EFFORT_CANDIDATES
+            .iter()
+            .map(|candidate| (*candidate).to_owned())
+            .collect::<Vec<_>>(),
+        "every accepted name is kept even when they behave alike"
     );
 }
 
