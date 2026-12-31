@@ -140,10 +140,24 @@ fn export_locks_the_source_and_import_locks_the_target_until_finished() {
     let info = manager
         .transfer_export_begin("work", "demo")
         .expect("export begin");
+    assert_eq!(info.entries, 2);
     let err = manager
         .create_session(source.to_str().expect("utf8"), None, "test")
         .expect_err("locked project refuses sessions");
     assert!(err.to_string().contains("locked"), "{err}");
+    let (manifest, total) = manager
+        .transfer_export_manifest(&info.transfer_id, 0, 100)
+        .expect("manifest");
+    assert_eq!(total, 2);
+    let paths: Vec<String> = manifest
+        .iter()
+        .filter(|entry| entry.kind == "file")
+        .map(|entry| entry.path.clone())
+        .collect();
+    let bytes = manager
+        .transfer_export_select(&info.transfer_id, &paths)
+        .expect("select");
+    assert!(bytes > 0);
     let first = manager
         .transfer_export_read(&info.transfer_id, 0)
         .expect("read");
@@ -208,4 +222,76 @@ fn export_locks_the_source_and_import_locks_the_target_until_finished() {
         )
         .expect("import unlocks target");
     assert_ne!(session.session_id, "");
+}
+
+#[test]
+fn differential_staging_reuses_unchanged_files_and_transfers_only_changes() {
+    use sa_core::transfer::{
+        apply_dir_modes, build_manifest, extract_archive, prepare_staging, swap_staging,
+        ManifestEntry,
+    };
+    let dir = tempfile::tempdir().expect("tempdir");
+    let projects = dir.path().join("projects");
+    let local = projects.join("work/demo");
+    let remote = dir.path().join("remote");
+    std::fs::create_dir_all(&local).expect("local");
+    std::fs::create_dir_all(&remote).expect("remote");
+    std::fs::write(local.join("same.txt"), "same content\n").expect("same");
+    std::fs::write(remote.join("same.txt"), "same content\n").expect("same");
+    std::fs::write(local.join("changed.txt"), "old content\n").expect("old");
+    std::fs::write(remote.join("changed.txt"), "brand new content\n").expect("new");
+    std::fs::write(remote.join("added.txt"), "new file\n").expect("added");
+    std::fs::write(local.join("deleted.txt"), "remove me\n").expect("deleted");
+    let local_manifest = build_manifest(&local, |_| {}).expect("local manifest");
+    let remote_manifest = build_manifest(&remote, |_| {}).expect("remote manifest");
+    let staging = projects.join(".sa-transfer-diff");
+    let plan = prepare_staging(
+        Some(&local),
+        &local_manifest,
+        &remote_manifest,
+        &staging,
+        |_| {},
+    )
+    .expect("prepare");
+    let mut needed_paths: Vec<&str> = plan
+        .needed
+        .iter()
+        .filter_map(|raw| {
+            let decoded =
+                base64::Engine::decode(&base64::engine::general_purpose::STANDARD, raw).ok()?;
+            String::from_utf8(decoded).ok()
+        })
+        .map(|path| {
+            // leak only inside this test for sort friendliness
+            Box::leak(path.into_boxed_str()) as &str
+        })
+        .collect();
+    needed_paths.sort_unstable();
+    assert_eq!(needed_paths, ["added.txt", "changed.txt"]);
+    assert!(staging.join("same.txt").exists());
+    assert!(!staging.join("deleted.txt").exists());
+    let selected: Vec<ManifestEntry> = remote_manifest
+        .iter()
+        .filter(|entry| plan.needed.contains(&entry.path))
+        .cloned()
+        .collect();
+    let archive = dir.path().join("diff.archive");
+    sa_core::transfer::build_selected_archive(&remote, &selected, &archive, |_| {})
+        .expect("selected archive");
+    extract_archive(&archive, &staging, |_| {}).expect("extract selected");
+    apply_dir_modes(&plan.dir_modes).expect("dir modes");
+    swap_staging(&staging, &projects, "work", "demo").expect("swap");
+    assert_eq!(
+        std::fs::read_to_string(local.join("same.txt")).expect("same"),
+        "same content\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(local.join("changed.txt")).expect("changed"),
+        "brand new content\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(local.join("added.txt")).expect("added"),
+        "new file\n"
+    );
+    assert!(!local.join("deleted.txt").exists());
 }

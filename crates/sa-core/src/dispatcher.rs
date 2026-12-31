@@ -171,7 +171,9 @@ impl Dispatcher {
             "project.transfer.export.abort" => self.project_transfer_export_abort(&params),
             "project.transfer.export.begin" => self.project_transfer_export_begin(&params),
             "project.transfer.export.finish" => self.project_transfer_export_finish(&params),
+            "project.transfer.export.manifest" => self.project_transfer_export_manifest(&params),
             "project.transfer.export.read" => self.project_transfer_export_read(&params),
+            "project.transfer.export.select" => self.project_transfer_export_select(&params),
             "project.transfer.import.abort" => self.project_transfer_import_abort(&params),
             "project.transfer.import.begin" => self.project_transfer_import_begin(&params),
             "project.transfer.import.finish" => self.project_transfer_import_finish(&params),
@@ -831,6 +833,41 @@ impl Dispatcher {
             .transfer_export_begin(&group, &name)
             .map_err(crate::manager::ManagerError::into_rpc)?;
         Ok(json!(info))
+    }
+
+    fn project_transfer_export_manifest(&self, params: &Value) -> Result<Value, RpcError> {
+        let transfer_id = string_field(params, "transfer_id")?;
+        let offset = params
+            .get("offset")
+            .and_then(Value::as_u64)
+            .and_then(|value| usize::try_from(value).ok())
+            .unwrap_or(0);
+        let limit = params
+            .get("limit")
+            .and_then(Value::as_u64)
+            .and_then(|value| usize::try_from(value).ok())
+            .unwrap_or(200);
+        let (entries, total) = self
+            .manager
+            .transfer_export_manifest(&transfer_id, offset, limit)
+            .map_err(crate::manager::ManagerError::into_rpc)?;
+        Ok(json!({"entries": entries, "total": total}))
+    }
+
+    fn project_transfer_export_select(&self, params: &Value) -> Result<Value, RpcError> {
+        let transfer_id = string_field(params, "transfer_id")?;
+        let paths: Vec<String> = params
+            .get("paths")
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|err| RpcError::new(code::INVALID_PARAMS, format!("bad paths: {err}")))?
+            .unwrap_or_default();
+        let bytes = self
+            .manager
+            .transfer_export_select(&transfer_id, &paths)
+            .map_err(crate::manager::ManagerError::into_rpc)?;
+        Ok(json!({"bytes": bytes}))
     }
 
     fn project_transfer_export_read(&self, params: &Value) -> Result<Value, RpcError> {

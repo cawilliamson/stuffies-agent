@@ -2,6 +2,7 @@
 //! modes, symlinks and all entries (including `.git` and ignored files), and an atomic swap
 //! into a project path.
 
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
@@ -11,6 +12,7 @@ use std::path::{Component, Path, PathBuf};
 
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 
 /// how much archive data one read chunk carries when streamed over rpc.
 pub const CHUNK_BYTES: usize = 512 * 1024;
@@ -42,6 +44,38 @@ pub struct Progress {
     pub entries_done: u64,
     /// total entries in the archive.
     pub entries_total: u64,
+}
+
+/// one file, directory or symlink in a project manifest, with a content hash for files.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct ManifestEntry {
+    /// base64 of the raw relative path bytes; empty for the root entry.
+    pub path: String,
+    /// `dir`, `file` or `symlink`.
+    pub kind: String,
+    /// unix permission bits.
+    pub mode: u32,
+    /// file size in bytes; zero for directories and symlinks.
+    pub size: u64,
+    /// sha-256 hex digest for regular files; empty otherwise.
+    pub hash: String,
+    /// base64 of the symlink target, when the entry is a symlink.
+    pub target: Option<String>,
+}
+
+/// what a local tree needs from a remote manifest during a differential handback.
+#[derive(Debug, Default)]
+#[non_exhaustive]
+pub struct DiffPlan {
+    /// manifest path keys of changed or new entries to fetch.
+    pub needed: Vec<String>,
+    /// bytes needed from the remote side.
+    pub needed_bytes: u64,
+    /// number of entries in the remote manifest.
+    pub entries: u64,
+    /// directory modes to apply after the changed entries are extracted.
+    pub dir_modes: Vec<(PathBuf, u32)>,
 }
 
 /// one entry's header in the archive format.
@@ -454,6 +488,273 @@ fn decode_path(raw: &str, kind: &str) -> Result<PathBuf, TransferError> {
         )));
     }
     Ok(path)
+}
+
+/// builds a manifest of every entry under `root`, hashing regular files so equal content can
+/// be reused locally without transferring it.
+pub fn build_manifest(
+    root: &Path,
+    mut progress: impl FnMut(Progress),
+) -> Result<Vec<ManifestEntry>, TransferError> {
+    let entries = collect(root)?;
+    let total_bytes: u64 = entries.iter().map(|entry| entry.size).sum();
+    let total_entries = u64::try_from(entries.len()).unwrap_or(u64::MAX);
+    let mut state = Progress {
+        bytes_total: total_bytes,
+        entries_total: total_entries,
+        ..Progress::default()
+    };
+    progress(state);
+    let mut manifest = Vec::with_capacity(entries.len());
+    for entry in &entries {
+        let (kind, hash) = match entry.kind {
+            EntryKind::Dir => ("dir", String::new()),
+            EntryKind::File => {
+                let hash = sha256_file(&root.join(&entry.relative))?;
+                state.bytes_done = state.bytes_done.saturating_add(entry.size);
+                ("file", hash)
+            }
+            EntryKind::Symlink => ("symlink", String::new()),
+        };
+        manifest.push(ManifestEntry {
+            path: encode(entry.relative.as_os_str().as_bytes()),
+            kind: kind.to_owned(),
+            mode: entry.mode,
+            size: entry.size,
+            hash,
+            target: entry.target.as_deref().map(encode),
+        });
+        state.entries_done = state.entries_done.saturating_add(1);
+        progress(state);
+    }
+    Ok(manifest)
+}
+
+fn sha256_file(path: &Path) -> Result<String, TransferError> {
+    let mut file = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0_u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buf)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(buf.get(..read).unwrap_or_default());
+    }
+    let mut out = String::with_capacity(64);
+    for byte in hasher.finalize() {
+        use std::fmt::Write as _;
+        write!(out, "{byte:02x}").unwrap_or(());
+    }
+    Ok(out)
+}
+
+/// prepares a staging tree from a remote manifest, hard-linking or copying every unchanged
+/// local file and leaving only changed or new entries to fetch.
+pub fn prepare_staging(
+    local_root: Option<&Path>,
+    local_manifest: &[ManifestEntry],
+    remote_manifest: &[ManifestEntry],
+    staging: &Path,
+    mut progress: impl FnMut(Progress),
+) -> Result<DiffPlan, TransferError> {
+    fs::create_dir_all(staging)?;
+    set_private_dir(staging)?;
+    let local: HashMap<&str, &ManifestEntry> = local_manifest
+        .iter()
+        .map(|entry| (entry.path.as_str(), entry))
+        .collect();
+    let total_entries = u64::try_from(remote_manifest.len()).unwrap_or(u64::MAX);
+    let mut state = Progress {
+        entries_total: total_entries,
+        ..Progress::default()
+    };
+    progress(state);
+    let mut plan = DiffPlan {
+        entries: total_entries,
+        ..DiffPlan::default()
+    };
+    for entry in remote_manifest {
+        let relative = decode_path(&entry.path, &entry.kind)?;
+        let full = if relative.as_os_str().is_empty() {
+            staging.to_path_buf()
+        } else {
+            staging.join(&relative)
+        };
+        match entry.kind.as_str() {
+            "dir" => {
+                fs::create_dir_all(&full)?;
+                plan.dir_modes.push((full, entry.mode));
+            }
+            "file" => {
+                if let Some(parent) = full.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                let reused = local.get(entry.path.as_str()).is_some_and(|known| {
+                    known.kind == "file" && known.size == entry.size && known.hash == entry.hash
+                });
+                let mut copied_ok = false;
+                if reused {
+                    if let Some(root) = local_root {
+                        let source = root.join(&relative);
+                        let copied = fs::hard_link(&source, &full)
+                            .or_else(|_| fs::copy(&source, &full).map(|_| ()));
+                        if copied.is_ok() {
+                            set_mode(&full, entry.mode)?;
+                            copied_ok = true;
+                        }
+                    }
+                }
+                if !copied_ok {
+                    plan.needed.push(entry.path.clone());
+                    plan.needed_bytes = plan.needed_bytes.saturating_add(entry.size);
+                }
+            }
+            "symlink" => {
+                if let Some(parent) = full.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                let target = entry
+                    .target
+                    .as_deref()
+                    .map(decode_os)
+                    .transpose()?
+                    .unwrap_or_default();
+                let reused = local
+                    .get(entry.path.as_str())
+                    .is_some_and(|known| known.kind == "symlink" && known.target == entry.target);
+                if reused {
+                    drop(fs::remove_file(&full));
+                    symlink(target, &full)?;
+                } else {
+                    plan.needed.push(entry.path.clone());
+                }
+            }
+            other => {
+                return Err(TransferError::Archive(format!(
+                    "unknown manifest kind {other:?}"
+                )));
+            }
+        }
+        state.entries_done = state.entries_done.saturating_add(1);
+        progress(state);
+    }
+    Ok(plan)
+}
+
+/// applies the directory modes collected while preparing a staging tree, deepest first.
+pub fn apply_dir_modes(dir_modes: &[(PathBuf, u32)]) -> Result<(), TransferError> {
+    let mut modes = dir_modes.to_vec();
+    modes.sort_by_key(|(path, _)| std::cmp::Reverse(path.components().count()));
+    for (path, mode) in modes {
+        set_mode(&path, mode)?;
+    }
+    Ok(())
+}
+
+/// builds an archive containing only the selected manifest entries (files and symlinks).
+pub fn build_selected_archive(
+    root: &Path,
+    entries: &[ManifestEntry],
+    archive_path: &Path,
+    mut progress: impl FnMut(Progress),
+) -> Result<Progress, TransferError> {
+    let selected: Vec<&ManifestEntry> = entries
+        .iter()
+        .filter(|entry| matches!(entry.kind.as_str(), "file" | "symlink"))
+        .collect();
+    let total_bytes: u64 = selected.iter().map(|entry| entry.size).sum();
+    let total_entries = u64::try_from(selected.len()).unwrap_or(u64::MAX);
+    if let Some(parent) = archive_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let writer = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .open(archive_path)?;
+    set_private_file(&writer)?;
+    let mut writer = BufWriter::new(writer);
+    let mut state = Progress {
+        bytes_total: total_bytes,
+        entries_total: total_entries,
+        ..Progress::default()
+    };
+    progress(state);
+    for entry in selected {
+        let relative = decode_path(&entry.path, &entry.kind)?;
+        let header = Header {
+            kind: entry.kind.clone(),
+            path: entry.path.clone(),
+            mode: entry.mode,
+            size: entry.size,
+            target: entry.target.clone(),
+        };
+        let line =
+            serde_json::to_vec(&header).map_err(|err| TransferError::Archive(err.to_string()))?;
+        writer.write_all(&line)?;
+        writer.write_all(b"\n")?;
+        if entry.kind == "file" {
+            let mut source = File::open(root.join(&relative))?;
+            let mut left = entry.size;
+            let mut buf = vec![0_u8; 64 * 1024];
+            while left > 0 {
+                let want = usize::try_from(left.min(buf.len() as u64)).unwrap_or(buf.len());
+                let read = source.read(buf.get_mut(..want).unwrap_or_default())?;
+                if read == 0 {
+                    return Err(TransferError::Archive(format!(
+                        "{} changed size while archiving",
+                        relative.display()
+                    )));
+                }
+                writer.write_all(buf.get(..read).unwrap_or_default())?;
+                left = left.saturating_sub(read as u64);
+                state.bytes_done = state.bytes_done.saturating_add(read as u64);
+                progress(state);
+            }
+        }
+        state.entries_done = state.entries_done.saturating_add(1);
+        progress(state);
+    }
+    writer.flush()?;
+    Ok(state)
+}
+
+/// atomically swaps a prepared staging directory into `<projects_dir>/<group>/<name>`.
+pub fn swap_staging(
+    staging: &Path,
+    projects_dir: &Path,
+    group: &str,
+    name: &str,
+) -> Result<(), TransferError> {
+    let (group, name) = crate::project::parse_key(&format!("{group}/{name}"))?;
+    let destination = crate::project::project_path(projects_dir, &group, &name);
+    if let Some(parent) = destination.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let backup = destination
+        .parent()
+        .unwrap_or(projects_dir)
+        .join(format!(".sa-backup-{}", uuid::Uuid::new_v4()));
+    let had_destination = destination.exists();
+    if had_destination {
+        fs::rename(&destination, &backup)?;
+    }
+    if let Err(err) = fs::rename(staging, &destination) {
+        if had_destination {
+            drop(fs::rename(&backup, &destination));
+        }
+        return Err(TransferError::Io(err));
+    }
+    if had_destination {
+        drop(remove_tree(&backup));
+    }
+    Ok(())
+}
+
+fn set_private_dir(path: &Path) -> Result<(), TransferError> {
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    Ok(())
 }
 
 /// removes a file or directory tree, making read-only entries writable first.

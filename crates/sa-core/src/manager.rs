@@ -173,8 +173,10 @@ impl HandoverDirection {
 pub struct ExportInfo {
     /// the transfer id.
     pub transfer_id: String,
-    /// archive file size in bytes.
+    /// total bytes of files in the project.
     pub bytes: u64,
+    /// number of manifest entries.
+    pub entries: u64,
 }
 
 /// the manager's dependencies and limits.
@@ -673,6 +675,7 @@ struct TransferJob {
     group: String,
     name: String,
     previous_lock: Option<String>,
+    manifest: Vec<crate::transfer::ManifestEntry>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1405,7 +1408,7 @@ impl Manager {
     }
 
     async fn run_handback(
-        &self,
+        self: &Arc<Self>,
         conn: u64,
         job: &str,
         group: &str,
@@ -1413,8 +1416,7 @@ impl Manager {
         remote: &RemoteEndpoint,
     ) -> Result<(), String> {
         self.notify_progress(conn, job, group, name, "back", "connecting", 0, 0, 0, 0);
-        let remote_client = self.connect_remote(remote).await?;
-        let mut remote_client = remote_client;
+        let mut remote_client = self.connect_remote(remote).await?;
         let started = remote_client
             .call(
                 "project.transfer.export.begin",
@@ -1427,24 +1429,151 @@ impl Manager {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_owned();
-        let total = started.get("bytes").and_then(Value::as_u64).unwrap_or(0);
-        let archive = self.transfer_archive().map_err(|err| err.to_string())?;
-        {
-            let mut file = std::fs::File::create(&archive).map_err(|err| err.to_string())?;
+        let total_entries = started.get("entries").and_then(Value::as_u64).unwrap_or(0);
+
+        let local_path = crate::project::project_path(&self.config.projects_dir, group, name);
+        let local_manifest = if local_path.exists() {
+            let manager = Arc::clone(self);
+            let path = local_path.clone();
+            let job = job.to_owned();
+            let group = group.to_owned();
+            let name = name.to_owned();
+            tokio::task::spawn_blocking(move || {
+                crate::transfer::build_manifest(&path, |progress| {
+                    manager.notify_progress(
+                        conn,
+                        &job,
+                        &group,
+                        &name,
+                        "back",
+                        "scanning",
+                        progress.bytes_done,
+                        progress.bytes_total,
+                        progress.entries_done,
+                        progress.entries_total,
+                    );
+                })
+            })
+            .await
+            .map_err(|err| format!("local manifest task failed: {err}"))?
+            .map_err(|err| err.to_string())?
+        } else {
+            Vec::new()
+        };
+
+        let mut remote_manifest = Vec::new();
+        let mut offset = 0_usize;
+        loop {
+            let page = remote_client
+                .call(
+                    "project.transfer.export.manifest",
+                    json!({"transfer_id": transfer_id, "offset": offset, "limit": 200}),
+                )
+                .await
+                .map_err(|err| format!("remote manifest failed: {err}"))?;
+            let entries: Vec<crate::transfer::ManifestEntry> =
+                serde_json::from_value(page.get("entries").cloned().unwrap_or_else(|| json!([])))
+                    .map_err(|err| format!("bad remote manifest: {err}"))?;
+            let got = entries.len();
+            remote_manifest.extend(entries);
+            offset = offset.saturating_add(got);
+            let total = page
+                .get("total")
+                .and_then(Value::as_u64)
+                .unwrap_or(total_entries);
+            self.notify_progress(
+                conn,
+                job,
+                group,
+                name,
+                "back",
+                "comparing",
+                0,
+                0,
+                u64::try_from(offset).unwrap_or(u64::MAX),
+                total,
+            );
+            if got == 0 || usize::try_from(total).unwrap_or(usize::MAX) <= offset {
+                break;
+            }
+        }
+
+        let staging = self
+            .config
+            .projects_dir
+            .join(format!(".sa-transfer-{}", uuid::Uuid::new_v4()));
+        let local_root = local_path.exists().then_some(local_path.as_path());
+        let plan = crate::transfer::prepare_staging(
+            local_root,
+            &local_manifest,
+            &remote_manifest,
+            &staging,
+            |progress| {
+                self.notify_progress(
+                    conn,
+                    job,
+                    group,
+                    name,
+                    "back",
+                    "preparing",
+                    0,
+                    0,
+                    progress.entries_done,
+                    progress.entries_total,
+                );
+            },
+        )
+        .map_err(|err| err.to_string())?;
+        let sizes: HashMap<&str, u64> = remote_manifest
+            .iter()
+            .map(|entry| (entry.path.as_str(), entry.size))
+            .collect();
+        let total_needed = plan.needed_bytes;
+        let mut synced = 0_u64;
+        if !plan.needed.is_empty() {
+            self.notify_progress(
+                conn,
+                job,
+                group,
+                name,
+                "back",
+                "syncing",
+                0,
+                total_needed,
+                plan.entries,
+                plan.entries,
+            );
+        }
+        let local_archive = self.transfer_archive().map_err(|err| err.to_string())?;
+        for batch in plan.needed.chunks(200) {
+            let batch_content: u64 = batch
+                .iter()
+                .filter_map(|path| sizes.get(path.as_str()))
+                .copied()
+                .sum();
+            let selected = remote_client
+                .call(
+                    "project.transfer.export.select",
+                    json!({"transfer_id": transfer_id, "paths": batch}),
+                )
+                .await
+                .map_err(|err| format!("remote select failed: {err}"))?;
+            let archive_bytes = selected.get("bytes").and_then(Value::as_u64).unwrap_or(0);
+            let mut file = std::fs::File::create(&local_archive).map_err(|err| err.to_string())?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt as _;
                 drop(file.set_permissions(std::fs::Permissions::from_mode(0o600)));
             }
-            let mut offset = 0_u64;
-            while offset < total {
+            let mut read_offset = 0_u64;
+            while read_offset < archive_bytes {
                 let part = remote_client
                     .call(
                         "project.transfer.export.read",
-                        json!({"transfer_id": transfer_id, "offset": offset}),
+                        json!({"transfer_id": transfer_id, "offset": read_offset}),
                     )
                     .await
-                    .map_err(|err| format!("remote export read failed: {err}"))?;
+                    .map_err(|err| format!("remote read failed: {err}"))?;
                 let data = part.get("data").and_then(Value::as_str).unwrap_or_default();
                 let bytes =
                     base64::Engine::decode(&base64::engine::general_purpose::STANDARD, data)
@@ -1453,33 +1582,58 @@ impl Manager {
                     return Err("remote export ended early".to_owned());
                 }
                 file.write_all(&bytes).map_err(|err| err.to_string())?;
-                offset = offset.saturating_add(bytes.len() as u64);
+                read_offset = read_offset.saturating_add(bytes.len() as u64);
+                let fraction = read_offset
+                    .saturating_mul(batch_content)
+                    .checked_div(archive_bytes)
+                    .unwrap_or(0);
                 self.notify_progress(
-                    conn, job, group, name, "back", "syncing", offset, total, 0, 0,
+                    conn,
+                    job,
+                    group,
+                    name,
+                    "back",
+                    "syncing",
+                    synced.saturating_add(fraction),
+                    total_needed,
+                    plan.entries,
+                    plan.entries,
                 );
             }
             file.flush().map_err(|err| err.to_string())?;
+            drop(file);
+            crate::transfer::extract_archive(&local_archive, &staging, |_| {})
+                .map_err(|err| err.to_string())?;
+            drop(std::fs::remove_file(&local_archive));
+            synced = synced.saturating_add(batch_content);
+            self.notify_progress(
+                conn,
+                job,
+                group,
+                name,
+                "back",
+                "syncing",
+                synced,
+                total_needed,
+                plan.entries,
+                plan.entries,
+            );
         }
-        self.notify_progress(conn, job, group, name, "back", "applying", 0, total, 0, 0);
-        {
-            let archive = archive.clone();
-            let projects_dir = self.config.projects_dir.clone();
-            let group = group.to_owned();
-            let name = name.to_owned();
-            tokio::task::spawn_blocking(move || {
-                crate::transfer::apply_archive(
-                    &archive,
-                    &projects_dir,
-                    &group,
-                    &name,
-                    &crate::transfer::Progress::default(),
-                    |_| {},
-                )
-            })
-            .await
-            .map_err(|err| format!("apply task failed: {err}"))?
+        self.notify_progress(
+            conn,
+            job,
+            group,
+            name,
+            "back",
+            "applying",
+            0,
+            total_needed,
+            plan.entries,
+            plan.entries,
+        );
+        crate::transfer::apply_dir_modes(&plan.dir_modes).map_err(|err| err.to_string())?;
+        crate::transfer::swap_staging(&staging, &self.config.projects_dir, group, name)
             .map_err(|err| err.to_string())?;
-        }
         remote_client
             .call(
                 "project.transfer.export.finish",
@@ -1487,7 +1641,6 @@ impl Manager {
             )
             .await
             .map_err(|err| format!("remote export finish failed: {err}"))?;
-        drop(std::fs::remove_file(&archive));
         Ok(())
     }
 
@@ -1570,6 +1723,7 @@ impl Manager {
                     group: group.to_owned(),
                     name: name.to_owned(),
                     previous_lock,
+                    manifest: Vec::new(),
                 },
             );
         Ok(transfer_id)
@@ -1645,7 +1799,7 @@ impl Manager {
         self.set_lock_reason(&job.group, &job.name, job.previous_lock.as_deref())
     }
 
-    /// begins an export: locks the source, archives it and returns the transfer id and size.
+    /// begins an export: locks the source, builds a content manifest and returns its stats.
     pub fn transfer_export_begin(
         &self,
         group: &str,
@@ -1668,18 +1822,22 @@ impl Manager {
             )));
         }
         self.set_lock_reason(group, name, Some("exporting handover"))?;
-        let archive = self.transfer_archive()?;
-        let built = crate::transfer::build_archive(&source, &archive, |_| {});
-        let built = match built {
-            Ok(built) => built,
+        let archive = match self.transfer_archive() {
+            Ok(path) => path,
             Err(err) => {
                 drop(self.set_lock_reason(group, name, None));
-                drop(std::fs::remove_file(&archive));
+                return Err(err);
+            }
+        };
+        let manifest = match crate::transfer::build_manifest(&source, |_| {}) {
+            Ok(manifest) => manifest,
+            Err(err) => {
+                drop(self.set_lock_reason(group, name, None));
                 return Err(Self::invalid(err.to_string()));
             }
         };
-        let bytes = std::fs::metadata(&archive)?.len();
-        let _ = built;
+        let bytes: u64 = manifest.iter().map(|entry| entry.size).sum();
+        let entries = u64::try_from(manifest.len()).unwrap_or(u64::MAX);
         let transfer_id = uuid::Uuid::new_v4().to_string();
         self.transfers
             .lock()
@@ -1692,9 +1850,80 @@ impl Manager {
                     group: group.to_owned(),
                     name: name.to_owned(),
                     previous_lock: None,
+                    manifest,
                 },
             );
-        Ok(ExportInfo { transfer_id, bytes })
+        Ok(ExportInfo {
+            transfer_id,
+            bytes,
+            entries,
+        })
+    }
+
+    /// returns a page of the export manifest, for differential handback comparison.
+    pub fn transfer_export_manifest(
+        &self,
+        transfer_id: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Result<(Vec<crate::transfer::ManifestEntry>, usize), ManagerError> {
+        let jobs = self
+            .transfers
+            .lock()
+            .map_err(|err| Self::invalid(format!("transfer lock: {err}")))?;
+        let job = jobs
+            .get(transfer_id)
+            .ok_or_else(|| Self::invalid("unknown transfer"))?;
+        if job.kind != TransferKind::Export {
+            return Err(Self::invalid("not an export transfer"));
+        }
+        let total = job.manifest.len();
+        let limit = limit.clamp(1, 500);
+        let page = job
+            .manifest
+            .iter()
+            .skip(offset)
+            .take(limit)
+            .cloned()
+            .collect();
+        Ok((page, total))
+    }
+
+    /// builds an archive containing only the selected manifest entries and returns its size.
+    pub fn transfer_export_select(
+        &self,
+        transfer_id: &str,
+        paths: &[String],
+    ) -> Result<u64, ManagerError> {
+        let (archive, group, name, selected) = {
+            let jobs = self
+                .transfers
+                .lock()
+                .map_err(|err| Self::invalid(format!("transfer lock: {err}")))?;
+            let job = jobs
+                .get(transfer_id)
+                .ok_or_else(|| Self::invalid("unknown transfer"))?;
+            if job.kind != TransferKind::Export {
+                return Err(Self::invalid("not an export transfer"));
+            }
+            let wanted: HashSet<&str> = paths.iter().map(String::as_str).collect();
+            let selected: Vec<crate::transfer::ManifestEntry> = job
+                .manifest
+                .iter()
+                .filter(|entry| wanted.contains(entry.path.as_str()))
+                .cloned()
+                .collect();
+            (
+                job.archive.clone(),
+                job.group.clone(),
+                job.name.clone(),
+                selected,
+            )
+        };
+        let source = crate::project::project_path(&self.config.projects_dir, &group, &name);
+        crate::transfer::build_selected_archive(&source, &selected, &archive, |_| {})
+            .map_err(|err| Self::invalid(err.to_string()))?;
+        Ok(std::fs::metadata(&archive)?.len())
     }
 
     /// reads one base64 chunk from an export archive at `offset`.

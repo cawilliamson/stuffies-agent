@@ -48,8 +48,11 @@ involved.
 
 The archive preserves file modes (including executable and read-only bits), symlinks, empty
 directories, hidden files, `.git` and ignored files; the destination is mirrored exactly, so
-stale files are removed. Both directions stream chunks and show a progress overlay with the
-current phase, percentage, bytes and entry counts.
+stale files are removed. Local-to-remote streams the full archive in chunks. Remote-to-local
+is **differential**: the remote daemon serves a manifest with sha-256 hashes, the local daemon
+hashes its locked stale copy, reuses unchanged files by hard link/copy, and fetches only
+changed or new entries before atomically swapping the staging tree into place. Both
+directions show a progress overlay with phase, percentage, bytes and entry counts.
 
 While a project is handed over, local editing through sa is locked: turns, new sessions,
 moving sessions into it, `/term` and git updates are refused with the lock reason, and the
