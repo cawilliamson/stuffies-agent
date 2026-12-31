@@ -74,6 +74,8 @@ pub struct Config {
     pub transfer_dir: PathBuf,
     /// the remote daemon a local daemon may hand projects to.
     pub remote: Option<sa_core::manager::RemoteEndpoint>,
+    /// this node is a handover target: direct project create/clone/delete is refused.
+    pub handover_only: bool,
 }
 
 impl Config {
@@ -132,6 +134,7 @@ impl Config {
             handover_dir,
             transfer_dir,
             remote,
+            handover_only: daemon.handover_only,
             provider_config: Some((config, path)),
         }
     }
@@ -169,6 +172,7 @@ impl Config {
             handover_dir: root.join("state").join("handover"),
             transfer_dir: root.join("state").join("transfers"),
             remote: None,
+            handover_only: false,
         }
     }
 }
@@ -459,6 +463,9 @@ async fn host(
         .with_identity_path(cfg.identity_path.clone())
         .with_remote(cfg.remote.clone())
         .with_gate(cfg.gate.clone());
+    if cfg.handover_only {
+        manager_config = manager_config.with_handover_target();
+    }
     if let Some(registry) = providers {
         manager_config = manager_config.with_providers(registry);
     }

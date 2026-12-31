@@ -859,7 +859,19 @@ impl Dispatcher {
         Ok(json!({}))
     }
 
+    fn project_admin_guard(&self) -> Result<(), RpcError> {
+        if self.manager.handover_only() {
+            return Err(RpcError::new(
+                code::INVALID_PARAMS,
+                "this node is a handover target; manage projects locally and hand them over"
+                    .to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
     fn project_group_delete(&self, params: &Value) -> Result<Value, RpcError> {
+        self.project_admin_guard()?;
         let group = string_field(params, "group")?;
         self.manager
             .delete_group(&group)
@@ -868,6 +880,7 @@ impl Dispatcher {
     }
 
     fn project_group_add(&self, params: &Value) -> Result<Value, RpcError> {
+        self.project_admin_guard()?;
         let group = string_field(params, "group")?;
         self.manager
             .add_group(&group)
@@ -876,6 +889,7 @@ impl Dispatcher {
     }
 
     fn project_delete(&self, params: &Value) -> Result<Value, RpcError> {
+        self.project_admin_guard()?;
         let group = string_field(params, "group")?;
         let name = string_field(params, "name")?;
         self.manager
@@ -885,6 +899,7 @@ impl Dispatcher {
     }
 
     fn project_clone(&self, conn: &ConnState, params: &Value) -> Result<Value, RpcError> {
+        self.project_admin_guard()?;
         let group = string_field(params, "group")?;
         let name = string_field(params, "name")?;
         let url = string_field(params, "url")?;
@@ -899,6 +914,7 @@ impl Dispatcher {
     }
 
     fn project_add(&self, params: &Value) -> Result<Value, RpcError> {
+        self.project_admin_guard()?;
         let group = string_field(params, "group")?;
         let name = string_field(params, "name")?;
         let url = params.get("url").and_then(Value::as_str);

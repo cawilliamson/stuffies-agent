@@ -713,6 +713,22 @@ async fn apply_project_action(
     fallback_model: &str,
     action: Action,
 ) -> Result<Flow, String> {
+    if let Some(daemon) = match &action {
+        Action::ProjectAdd { daemon, .. }
+        | Action::ProjectDelete(daemon, _)
+        | Action::GroupAdd(daemon, _)
+        | Action::GroupDelete(daemon, _) => Some(*daemon),
+        _ => None,
+    } {
+        if daemon != Daemon::Local {
+            app.tab_mut().push(
+                app::Role::Error,
+                "projects are managed locally; hand a project over to work on a remote node"
+                    .to_owned(),
+            );
+            return Ok(Flow::Continue);
+        }
+    }
     match action {
         Action::ProjectPicked(daemon, key) => {
             let path = app

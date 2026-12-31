@@ -301,12 +301,12 @@ pub fn apply_archive(
             return Err(TransferError::Io(err));
         }
         if had_destination {
-            drop(remove_tree_force(&backup));
+            drop(remove_tree(&backup));
         }
         Ok(extracted)
     })();
     if staging.exists() {
-        drop(remove_tree_force(&staging));
+        drop(remove_tree(&staging));
     }
     outcome
 }
@@ -456,7 +456,8 @@ fn decode_path(raw: &str, kind: &str) -> Result<PathBuf, TransferError> {
     Ok(path)
 }
 
-fn remove_tree_force(path: &Path) -> Result<(), TransferError> {
+/// removes a file or directory tree, making read-only entries writable first.
+pub fn remove_tree(path: &Path) -> Result<(), TransferError> {
     let Ok(metadata) = fs::symlink_metadata(path) else {
         return Ok(());
     };

@@ -235,6 +235,8 @@ pub struct ManagerConfig {
     pub identity_path: PathBuf,
     /// the remote daemon a local daemon may hand projects to.
     pub remote: Option<RemoteEndpoint>,
+    /// this node is a handover target: direct project create/clone/delete is refused.
+    pub handover_only: bool,
 }
 
 impl ManagerConfig {
@@ -267,6 +269,7 @@ impl ManagerConfig {
             transfer_dir: PathBuf::new(),
             identity_path: PathBuf::new(),
             remote: None,
+            handover_only: false,
         }
     }
 
@@ -309,6 +312,13 @@ impl ManagerConfig {
     #[must_use]
     pub fn with_remote(mut self, remote: Option<RemoteEndpoint>) -> Self {
         self.remote = remote;
+        self
+    }
+
+    /// mark this daemon as a handover target: it refuses direct project management.
+    #[must_use]
+    pub const fn with_handover_target(mut self) -> Self {
+        self.handover_only = true;
         self
     }
 
@@ -1050,6 +1060,12 @@ impl Manager {
         }
     }
 
+    /// whether this node refuses direct project create/clone/delete.
+    #[must_use]
+    pub fn handover_only(&self) -> bool {
+        self.config.handover_only
+    }
+
     /// the reason a project is locked for handover, when it is.
     #[must_use]
     pub fn project_lock_reason(&self, group: &str, name: &str) -> Option<String> {
@@ -1710,7 +1726,7 @@ impl Manager {
         ))
     }
 
-    /// finishes an export: the remote remains locked as handed back to local.
+    /// finishes an export: the remote copy is removed and its sessions retired.
     pub fn transfer_export_finish(&self, transfer_id: &str) -> Result<(), ManagerError> {
         let job = self
             .transfers
@@ -1719,7 +1735,18 @@ impl Manager {
             .remove(transfer_id)
             .ok_or_else(|| Self::invalid("unknown transfer"))?;
         drop(std::fs::remove_file(&job.archive));
-        self.set_lock_reason(&job.group, &job.name, Some("handed back to local"))
+        self.set_lock_reason(&job.group, &job.name, None)?;
+        self.delete_project(&job.group, &job.name)
+            .map_err(|err| Self::invalid(err.to_string()))?;
+        let group_dir = self.config.projects_dir.join(&job.group);
+        if std::fs::read_dir(&group_dir)
+            .ok()
+            .and_then(|mut entries| entries.next())
+            .is_none()
+        {
+            drop(std::fs::remove_dir(&group_dir));
+        }
+        Ok(())
     }
 
     /// aborts an export, restoring the source lock to its previous state.

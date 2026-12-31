@@ -304,7 +304,8 @@ pub fn delete(root: &Path, group: &str, name: &str) -> Result<(), ProjectError> 
     if !path.is_dir() {
         return Err(ProjectError::NotFound(format!("{group}/{name}")));
     }
-    std::fs::remove_dir_all(&path)?;
+    crate::transfer::remove_tree(&path)
+        .map_err(|err| ProjectError::Io(std::io::Error::other(err.to_string())))?;
     Ok(())
 }
 

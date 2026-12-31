@@ -190,6 +190,9 @@ pub struct DaemonConfig {
     pub gate_command: String,
     /// the line the gate prints when it passed.
     pub gate_ok: String,
+    /// when true this daemon is a handover target: projects are only created or removed by
+    /// handover from the local daemon, never directly.
+    pub handover_only: bool,
 }
 
 impl Default for DaemonConfig {
@@ -204,6 +207,7 @@ impl Default for DaemonConfig {
             shell: "/bin/sh".to_owned(),
             gate_command: String::new(),
             gate_ok: "gate: ok".to_owned(),
+            handover_only: false,
         }
     }
 }

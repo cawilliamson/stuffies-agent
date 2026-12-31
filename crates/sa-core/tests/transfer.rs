@@ -151,9 +151,26 @@ fn export_locks_the_source_and_import_locks_the_target_until_finished() {
     manager
         .transfer_export_abort(&info.transfer_id)
         .expect("abort");
-    manager
+    let session = manager
         .create_session(source.to_str().expect("utf8"), None, "test")
         .expect("unlocked again");
+    let info = manager
+        .transfer_export_begin("work", "demo")
+        .expect("export begin");
+    manager
+        .transfer_export_finish(&info.transfer_id)
+        .expect("finish removes the remote copy");
+    assert!(
+        !source.exists(),
+        "a handed-back project is removed from remote"
+    );
+    let live = manager.list_sessions().expect("sessions");
+    assert!(
+        live.iter().all(|row| row.id != session.session_id),
+        "remote sessions for the removed project are retired"
+    );
+    std::fs::create_dir_all(&source).expect("source for next step");
+    std::fs::write(source.join("file.txt"), "hello\n").expect("write source again");
 
     // import the source archive onto a fresh project on another path and verify the lock.
     let archive = dir.path().join("state/transfers/test.archive");

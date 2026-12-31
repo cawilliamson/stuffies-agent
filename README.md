@@ -54,9 +54,15 @@ current phase, percentage, bytes and entry counts.
 While a project is handed over, local editing through sa is locked: turns, new sessions,
 moving sessions into it, `/term` and git updates are refused with the lock reason, and the
 project picker shows the lock. The remote side is unlocked only after the handover succeeds.
-After a handback the remote copy is locked as `handed back to local` and local is unlocked, so
-neither side can drift outside an explicit transfer. Temporary transfer locks are rolled back
-when a transfer fails.
+After a successful handback the remote copy is removed from the remote host and its remote
+sessions are retired; local is unlocked. Temporary transfer locks are rolled back when a
+transfer fails.
+
+Remote daemons are handover targets only: their managed config sets `daemon.handover_only`
+to `true`, which refuses direct project create/clone/delete and group create/delete over rpc.
+The client also hides add/delete/create-group rows for non-local hosts. Projects are created,
+cloned and deleted on the local daemon; a remote node only ever receives a project by handover
+and loses it again on handback.
 
 ## managed keys
 

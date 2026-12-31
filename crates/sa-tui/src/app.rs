@@ -3277,10 +3277,12 @@ impl App {
                     label: format!("  {}", group_summary(&group, count)),
                 });
             }
-            items.push(PickerItem {
-                id: format!("{}/__new__", daemon.tag()),
-                label: "  + create group".to_owned(),
-            });
+            if daemon == Daemon::Local {
+                items.push(PickerItem {
+                    id: format!("{}/__new__", daemon.tag()),
+                    label: "  + create group".to_owned(),
+                });
+            }
         }
         self.pending_group = None;
         self.pending_daemon = None;
@@ -3301,10 +3303,12 @@ impl App {
                 label: project.summary(),
             })
             .collect();
-        items.push(PickerItem {
-            id: "__add__".to_owned(),
-            label: "+ add new project".to_owned(),
-        });
+        if daemon == Daemon::Local {
+            items.push(PickerItem {
+                id: "__add__".to_owned(),
+                label: "+ add new project".to_owned(),
+            });
+        }
         self.pending_daemon = Some(daemon);
         self.pending_group = Some(group.to_owned());
         self.open_picker(
@@ -3959,6 +3963,9 @@ impl App {
                         }
                     })
                     .unwrap_or_else(|| self.tab().daemon);
+                if daemon != Daemon::Local {
+                    return Action::None;
+                }
                 self.picker = None;
                 self.group_form = Some(GroupForm {
                     daemon,
@@ -3994,6 +4001,9 @@ impl App {
                         let name = raw.rsplit('/').next().unwrap_or_default().to_owned();
                         (daemon, raw, name, false)
                     };
+                    if daemon != Daemon::Local {
+                        return Action::None;
+                    }
                     self.delete_confirm = Some(DeleteConfirm {
                         daemon,
                         key,
