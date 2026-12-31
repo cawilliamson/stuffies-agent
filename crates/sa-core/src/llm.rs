@@ -367,11 +367,9 @@ pub fn credential_from_profile(profile: &sa_paths::ProviderProfile) -> Result<St
     if profile.api_key_env.trim().is_empty() {
         tried.extend(id.api_key_envs().into_iter().map(str::to_owned));
         if id.vendor() == "openai" {
-            // the api key variables the daemon accepted before providers became managed.
-            for legacy in ["OPENAI_API_TOKEN", "VLLM_API_KEY"] {
-                if !tried.iter().any(|name| name == legacy) {
-                    tried.push(legacy.to_owned());
-                }
+            // the api key variable the daemon accepted before providers became managed.
+            if !tried.iter().any(|name| name == "OPENAI_API_TOKEN") {
+                tried.push("OPENAI_API_TOKEN".to_owned());
             }
         }
     } else {
@@ -616,6 +614,11 @@ fn tool_name(raw: &str) -> Result<rig_core::completion::message::ToolName, LlmEr
         .map_err(|err| LlmError::Stream(format!("invalid tool name {raw:?}: {err}")))
 }
 
+/// whether an environment-file key names a credential rather than unrelated config.
+fn credential_key(key: &str) -> bool {
+    key == "OPENAI_API_TOKEN" || key.ends_with("_API_KEY") || key.ends_with("_API_TOKEN")
+}
+
 /// a token file is either the token itself or an environment file that holds one.
 ///
 /// a secret manager writes `KEY=value` lines, which is why the value is taken out of the
@@ -630,7 +633,7 @@ pub fn token_from_file(raw: &str) -> Option<String> {
             continue;
         }
         match line.split_once('=') {
-            Some((key, value)) if matches!(key.trim(), "OPENAI_API_TOKEN" | "VLLM_API_KEY") => {
+            Some((key, value)) if credential_key(key.trim()) => {
                 let value = value.trim().trim_matches(['"', '\'']).trim();
                 if !value.is_empty() {
                     return Some(value.to_owned());
@@ -653,7 +656,7 @@ mod token_tests {
 
     #[test]
     fn an_environment_file_yields_the_value() {
-        let raw = "OTHER=1\nVLLM_API_KEY=sk-abc123\n";
+        let raw = "OTHER=1\nCLANKERS_API_KEY=sk-abc123\n";
         assert_eq!(token_from_file(raw).as_deref(), Some("sk-abc123"));
     }
 

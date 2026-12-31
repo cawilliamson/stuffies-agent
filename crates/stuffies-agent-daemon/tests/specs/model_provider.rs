@@ -280,8 +280,7 @@ async fn tests_drive_the_loop_with_no_network() {
 /// Requirement: Credentials belong to the daemon
 /// The daemon SHALL read the endpoint and model from the active managed provider profile, and
 /// the token from its `api_key_env` or from the file named by its `token_file`. That file MAY
-/// hold the token alone or an environment file with an `OPENAI_API_TOKEN` or `VLLM_API_KEY`
-/// line, quoted or bare.
+/// hold the token alone or an environment file with an `OPENAI_API_TOKEN` or `*_API_KEY` line, quoted or bare.
 /// Clients SHALL never see a key.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_token_file_is_read_by_the_daemon() {
@@ -295,8 +294,7 @@ async fn a_token_file_is_read_by_the_daemon() {
 /// Requirement: Credentials belong to the daemon
 /// The daemon SHALL read the endpoint and model from the active managed provider profile, and
 /// the token from its `api_key_env` or from the file named by its `token_file`. That file MAY
-/// hold the token alone or an environment file with an `OPENAI_API_TOKEN` or `VLLM_API_KEY`
-/// line, quoted or bare.
+/// hold the token alone or an environment file with an `OPENAI_API_TOKEN` or `*_API_KEY` line, quoted or bare.
 /// Clients SHALL never see a key.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_quoted_value_is_unquoted() {

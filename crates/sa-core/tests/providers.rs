@@ -75,7 +75,7 @@ fn a_profile_is_saved_persisted_and_activated() {
     let dir = tempfile::tempdir().expect("tempdir");
     let (registry, path) = registry_at(dir.path());
     let token = dir.path().join("token");
-    std::fs::write(&token, "VLLM_API_KEY=sk-test\n").expect("token");
+    std::fs::write(&token, "CLANKERS_API_KEY=sk-test\n").expect("token");
     let mut custom = profile("clankers", "openai", "openai");
     custom.model = "clankers-model".to_owned();
     custom.base_url = "http://127.0.0.1:9/v1".to_owned();

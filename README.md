@@ -31,8 +31,8 @@ Provider profiles cover every provider selection `rig-core` registers (`openai`,
 `base_url`, `api_key_env`, `token_file`, `route` (`chat` or `responses`), `api_version`,
 `account_id`, `anthropic_version` and `anthropic_betas`. An api key is never written into the
 config file: it is read from `api_key_env` (empty uses rig's own environment variable names) or
-from the file `token_file` names, which may hold the token alone or an `OPENAI_API_TOKEN` /
-`VLLM_API_KEY` line.
+from the file `token_file` names, which may hold the token alone or an environment file line
+naming a key (`*_API_KEY` / `*_API_TOKEN`, including `OPENAI_API_TOKEN`).
 
 `/providers` opens the provider manager for the active tab's daemon. `enter` edits the selected
 profile, `a` activates it, `n` adds a new one and `d` deletes a non-active profile. The add/edit
