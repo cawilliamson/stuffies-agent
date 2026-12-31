@@ -353,7 +353,7 @@ model
 workspace
   /checkpoints — list this project's checkpoints, newest first
   /handback [group/name] — sync the remote project back to local and unlock local
-  /handover [group/name] — sync the local project to remote and lock local
+  /handover [group/name] — sync the local project to remote and lock local (ctrl+h toggles)
   /project [group/name] — switch project; bare opens the project picker
   /projects — list the projects on this daemon
   /rewind <id> — restore the project to a checkpoint
@@ -2852,6 +2852,8 @@ pub enum Action {
     NewTab,
     /// close the current tab.
     CloseTab,
+    /// hand the active project over, or hand it back when it is already handed over.
+    ToggleHandover,
     /// open the project/group picker.
     OpenProjects,
     /// jump straight to a tab by index.
@@ -4498,7 +4500,9 @@ impl App {
                 KeyCode::Char('c' | 'd') => Action::Quit,
                 // plain ctrl+n / ctrl+w, with the shifted forms accepted as aliases.
                 KeyCode::Char('n' | 'N' | 't' | 'T') => Action::NewTab,
-                // the project/group picker, across every attached daemon.
+                // hand the active project over, or bring it back when it is handed over.
+                KeyCode::Char('h' | 'H') => Action::ToggleHandover,
+                // the single local project picker.
                 KeyCode::Char('p' | 'P') => Action::OpenProjects,
                 KeyCode::Char('-' | 'z') => {
                     self.tab_mut().undo();

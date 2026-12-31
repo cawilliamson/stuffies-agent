@@ -1045,6 +1045,46 @@ pub fn picker(frame: &mut Frame<'_>, app: &App) {
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
+/// formats a duration as hours:minutes:seconds, rounding up to the next second.
+fn hms_ceil(duration: std::time::Duration) -> String {
+    let extra = u64::from(duration.subsec_nanos().min(1));
+    let total = duration.as_secs().saturating_add(extra);
+    let hours = total.checked_div(3600).unwrap_or(0);
+    let rest = total.checked_rem(3600).unwrap_or(0);
+    let minutes = rest.checked_div(60).unwrap_or(0);
+    let seconds = rest.checked_rem(60).unwrap_or(0);
+    format!("{hours:02}:{minutes:02}:{seconds:02}")
+}
+
+/// estimates the time left from the progress figures, preferring bytes when present.
+fn handover_eta(
+    handover: &app::HandoverProgress,
+    elapsed: std::time::Duration,
+) -> Option<std::time::Duration> {
+    let (done, total) = if handover.bytes_total > 0 {
+        (handover.bytes_done, handover.bytes_total)
+    } else if handover.files_total > 0 {
+        (handover.files_done, handover.files_total)
+    } else {
+        return None;
+    };
+    let done = done.min(total);
+    if done == 0 {
+        return None;
+    }
+    let remaining = total.saturating_sub(done);
+    if remaining == 0 {
+        return Some(std::time::Duration::ZERO);
+    }
+    let nanos = elapsed
+        .as_nanos()
+        .saturating_mul(u128::from(remaining))
+        .checked_div(u128::from(done))?;
+    let secs = u64::try_from(nanos.checked_div(1_000_000_000).unwrap_or(0)).unwrap_or(u64::MAX);
+    let sub = u32::try_from(nanos.checked_rem(1_000_000_000).unwrap_or(0)).unwrap_or(0);
+    Some(std::time::Duration::new(secs, sub))
+}
+
 /// draws the handover progress overlay with a progress bar.
 pub fn handover_panel(frame: &mut Frame<'_>, app: &App) {
     let Some(handover) = &app.handover else {
@@ -1081,7 +1121,8 @@ pub fn handover_panel(frame: &mut Frame<'_>, app: &App) {
         );
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
-    let elapsed = handover.started.elapsed().as_secs();
+    let elapsed_duration = handover.started.elapsed();
+    let elapsed = hms_ceil(elapsed_duration);
     let total = handover.bytes_total;
     let done = handover.bytes_done.min(total.max(1));
     let ratio = if total == 0 {
@@ -1106,17 +1147,21 @@ pub fn handover_panel(frame: &mut Frame<'_>, app: &App) {
     } else {
         format!("{} / {} bytes", handover.bytes_done, handover.bytes_total)
     };
+    let eta = handover_eta(handover, elapsed_duration).map_or_else(
+        || "eta estimating\u{2026}".to_owned(),
+        |remaining| format!("eta {}", hms_ceil(remaining)),
+    );
     let lines = vec![
         Line::from(format!("  {}/{}", handover.group, handover.name))
             .style(Style::default().fg(app::INK)),
         Line::from(format!(
-            " {} {}… {elapsed}s",
+            " {} {}… elapsed {elapsed}",
             busy_frame(app.spinner),
             handover.phase
         ))
         .style(Style::default().fg(app::ACCENT)),
         Line::from(format!(" {bar}")).style(Style::default().fg(app::ACCENT)),
-        Line::from(format!(" {detail}")).style(Style::default().fg(app::DIM)),
+        Line::from(format!(" {detail} \u{00b7} {eta}")).style(Style::default().fg(app::DIM)),
         Line::from(Span::styled(
             "skipping gitignored files; permissions, symlinks and .git are kept",
             Style::default().fg(app::FAINT),
@@ -1464,16 +1509,15 @@ pub fn clone_panel(frame: &mut Frame<'_>, app: &App) {
         );
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
-    let elapsed = clone.started.elapsed().as_secs();
+    let elapsed = hms_ceil(clone.started.elapsed());
     let lines = vec![
         Line::from(format!("  {}/{}", clone.group, clone.name))
             .style(Style::default().fg(app::INK)),
         Line::from(format!("  {}", clone.url)).style(Style::default().fg(app::DIM)),
         Line::from(format!(
-            " {} {}… {}s",
+            " {} {}… elapsed {elapsed}",
             busy_frame(app.spinner),
             clone.stage,
-            elapsed
         ))
         .style(Style::default().fg(app::ACCENT)),
         Line::from(""),
@@ -1932,6 +1976,23 @@ mod tests {
             partial.style.bg,
             Some(app::FAINT),
             "the rest of a partial cell is unfilled bar"
+        );
+    }
+}
+
+#[cfg(test)]
+mod progress_time_tests {
+    use super::hms_ceil;
+
+    #[test]
+    fn elapsed_rounds_up_to_hours_minutes_seconds() {
+        assert_eq!(hms_ceil(std::time::Duration::ZERO), "00:00:00");
+        assert_eq!(hms_ceil(std::time::Duration::from_millis(1)), "00:00:01");
+        assert_eq!(hms_ceil(std::time::Duration::from_secs(61)), "00:01:01");
+        assert_eq!(hms_ceil(std::time::Duration::from_secs(3600)), "01:00:00");
+        assert_eq!(
+            hms_ceil(std::time::Duration::from_millis(3_600_001)),
+            "01:00:01"
         );
     }
 }

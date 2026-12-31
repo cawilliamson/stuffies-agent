@@ -540,9 +540,10 @@ where
                 for tab in &mut app.tabs {
                     tab.tick();
                 }
-                // animate the spinner while anything is in flight, including a clone or a
-                // provider verification.
+                // animate the spinner while anything is in flight, including a clone,
+                // handover or provider verification; handover also redraws elapsed/eta.
                 if app.clone.is_some()
+                    || app.handover.is_some()
                     || app
                         .provider_check
                         .as_ref()
@@ -586,7 +587,7 @@ where
                     apply_frame(client, &mut app, from, &frame, &fallback_model).await?;
                 }
                 if handover_done {
-                    refresh_all_projects(daemons, &mut app).await;
+                    after_handover_done(daemons, &mut app, &fallback_model, &frame).await;
                 }
             }
         }
@@ -704,6 +705,42 @@ async fn fresh_session_after_delete(
     Ok(())
 }
 
+/// opens a picked project: locked projects become selectable locked tabs, unlocked ones
+/// enter normally.
+#[expect(
+    clippy::future_not_send,
+    reason = "the tui editor holds an rc clipboard, so this future runs on the main task and is never spawned"
+)]
+async fn pick_project(
+    client: &mut Client,
+    app: &mut App,
+    fallback_model: &str,
+    daemon: Daemon,
+    key: &str,
+) {
+    let Some(project) = app
+        .projects
+        .get(&daemon)
+        .and_then(|projects| projects.iter().find(|project| project.key() == key))
+        .cloned()
+    else {
+        return;
+    };
+    if project.locked {
+        enter_locked_project(
+            client,
+            app,
+            fallback_model,
+            key,
+            &project.path,
+            &project.lock_reason,
+        )
+        .await;
+    } else {
+        enter_project(client, app, fallback_model, daemon, key, &project.path).await;
+    }
+}
+
 /// the project actions, which all speak to a daemon about projects.
 #[expect(
     clippy::future_not_send,
@@ -733,13 +770,8 @@ async fn apply_project_action(
     }
     match action {
         Action::ProjectPicked(daemon, key) => {
-            let path = app
-                .projects
-                .get(&daemon)
-                .and_then(|projects| projects.iter().find(|project| project.key() == key))
-                .map(|project| project.path.clone());
-            if let (Some(client), Some(path)) = (daemons.client(daemon), path) {
-                enter_project(client, app, fallback_model, daemon, &key, &path).await;
+            if let Some(client) = daemons.client(daemon) {
+                pick_project(client, app, fallback_model, daemon, &key).await;
             }
         }
         Action::GroupAdd(daemon, group) => {
@@ -1575,6 +1607,11 @@ async fn apply_action(
     fallback_model: &str,
     action: Action,
 ) -> Result<Flow, String> {
+    if let Some(notice) = locked_action_message(app, &action) {
+        app.tab_mut().push(app::Role::System, notice);
+        app.touch();
+        return Ok(Flow::Continue);
+    }
     if matches!(&action, Action::KeySave(_) | Action::KeyDelete(_)) {
         return apply_key_action(daemons, app, action).await;
     }
@@ -1613,6 +1650,7 @@ async fn apply_action(
             refresh_all_projects(daemons, app).await;
             app.open_group_picker();
         }
+        Action::ToggleHandover => run_handover_shortcut(daemons, app).await,
         Action::PrevTab => app.prev_tab(),
         Action::SwitchTab(index) => app.switch_tab(index),
         // every rpc below goes to the daemon the active tab is attached to: that tab's
@@ -1730,6 +1768,203 @@ async fn apply_action(
         }
     }
     Ok(Flow::Continue)
+}
+
+/// the lock reason when the active local tab's project is handed over.
+fn active_lock_reason(app: &App) -> Option<String> {
+    let tab = app.tab();
+    if tab.daemon != Daemon::Local {
+        return None;
+    }
+    let key = app::project_label(&tab.cwd);
+    if key.is_empty() {
+        return None;
+    }
+    app.projects
+        .get(&Daemon::Local)
+        .and_then(|projects| {
+            projects
+                .iter()
+                .find(|project| project.key() == key && project.locked)
+        })
+        .map(|project| {
+            if project.lock_reason.is_empty() {
+                "locked".to_owned()
+            } else {
+                project.lock_reason.clone()
+            }
+        })
+}
+
+/// the line shown when a locked project tab is selected.
+fn locked_notice(key: &str, reason: &str) -> String {
+    format!("project {key} is locked ({reason}) \u{00b7} only /handback or ctrl+h is available")
+}
+
+/// what a locked project tab refuses to do, with the notice explaining why.
+fn locked_action_message(app: &App, action: &Action) -> Option<String> {
+    let reason = active_lock_reason(app)?;
+    let blocked = match action {
+        Action::Submit(_)
+        | Action::FollowUp(_)
+        | Action::NewTab
+        | Action::TermInput(_)
+        | Action::TermClose
+        | Action::Dequeue
+        | Action::QueueFocus
+        | Action::Cancel
+        | Action::EffortPicked(_) => true,
+        Action::Command(command) => {
+            let name = command.split_whitespace().next().unwrap_or_default();
+            !matches!(
+                name,
+                "/handback" | "/project" | "/projects" | "/help" | "/exit" | "/quit"
+            )
+        }
+        _ => false,
+    };
+    blocked.then(|| locked_notice(&app::project_label(&app.tab().cwd), &reason))
+}
+
+/// opens a handed-over project in a tab so it can be selected; only handback is allowed
+/// there. reuses an existing tab or session for the project, otherwise shows a locked
+/// placeholder tab without asking the daemon for a session.
+#[expect(
+    clippy::future_not_send,
+    reason = "the tui editor holds an rc clipboard, so this future runs on the main task and is never spawned"
+)]
+async fn enter_locked_project(
+    client: &mut Client,
+    app: &mut App,
+    fallback_model: &str,
+    key: &str,
+    path: &str,
+    reason: &str,
+) {
+    let notice = locked_notice(key, reason);
+    if let Some(index) = app
+        .tabs
+        .iter()
+        .position(|tab| tab.daemon == Daemon::Local && app::project_label(&tab.cwd) == key)
+    {
+        app.switch_tab(index);
+        app.tab_mut().push(app::Role::System, notice);
+        return;
+    }
+    let existing = list_sessions(client).await.ok().and_then(|rows| {
+        rows.into_iter()
+            .find(|row| row.get("cwd").and_then(Value::as_str) == Some(path))
+    });
+    if let Some(row) = existing {
+        let id = row
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        if let Some(index) = app
+            .tabs
+            .iter()
+            .position(|tab| tab.daemon == Daemon::Local && tab.session == id)
+        {
+            app.switch_tab(index);
+            app.tab_mut().push(app::Role::System, notice);
+            return;
+        }
+        let model = tab_model(&row, fallback_model);
+        if app.tab().has_content() {
+            let index = app.add_tab(id, model);
+            if let Some(tab) = app.tabs.get_mut(index) {
+                tab.daemon = Daemon::Local;
+            }
+        } else {
+            let index = app.active.min(app.tabs.len().saturating_sub(1));
+            if let Some(tab) = app.tabs.get_mut(index) {
+                *tab = app::Tab::new(id, model);
+                tab.daemon = Daemon::Local;
+            }
+            app.touch();
+        }
+        open_tab(client, app, &row, fallback_model, Daemon::Local).await;
+        if let Some(index) = app
+            .tabs
+            .iter()
+            .position(|tab| tab.daemon == Daemon::Local && app::project_label(&tab.cwd) == key)
+        {
+            app.switch_tab(index);
+        }
+        app.tab_mut().push(app::Role::System, notice);
+        return;
+    }
+    let model = fallback_model.to_owned();
+    if app.tab().has_content() {
+        let index = app.add_tab(String::new(), model);
+        if let Some(tab) = app.tabs.get_mut(index) {
+            tab.daemon = Daemon::Local;
+            tab.cwd = path.to_owned();
+            tab.branch = app::git_head(path);
+        }
+    } else {
+        let index = app.active.min(app.tabs.len().saturating_sub(1));
+        if let Some(tab) = app.tabs.get_mut(index) {
+            *tab = app::Tab::new(String::new(), model);
+            tab.daemon = Daemon::Local;
+            tab.cwd = path.to_owned();
+            tab.branch = app::git_head(path);
+        }
+        app.touch();
+    }
+    app.tab_mut().push(app::Role::System, notice);
+}
+
+/// refreshes the project list after a handover and turns a locked placeholder tab into a
+/// live session once handback unlocks its project.
+#[expect(
+    clippy::future_not_send,
+    reason = "the tui editor holds an rc clipboard, so this future runs on the main task and is never spawned"
+)]
+async fn after_handover_done(
+    daemons: &mut Daemons,
+    app: &mut App,
+    fallback_model: &str,
+    frame: &Value,
+) {
+    refresh_all_projects(daemons, app).await;
+    if frame.pointer("/params/direction").and_then(Value::as_str) != Some("back") {
+        return;
+    }
+    let (Some(group), Some(name)) = (
+        frame.pointer("/params/group").and_then(Value::as_str),
+        frame.pointer("/params/name").and_then(Value::as_str),
+    ) else {
+        return;
+    };
+    let key = format!("{group}/{name}");
+    let tab = app.tab();
+    if tab.daemon != Daemon::Local || !tab.session.is_empty() || app::project_label(&tab.cwd) != key
+    {
+        return;
+    }
+    let path = tab.cwd.clone();
+    if let Some(client) = daemons.client(Daemon::Local) {
+        replace_active_tab_with_project(client, app, fallback_model, Daemon::Local, &key, &path)
+            .await;
+    }
+}
+
+/// runs the ctrl+h shortcut: handback when the active project is handed over, otherwise
+/// handover.
+#[expect(
+    clippy::future_not_send,
+    reason = "the tui editor holds an rc clipboard, so this future runs on the main task and is never spawned"
+)]
+async fn run_handover_shortcut(daemons: &mut Daemons, app: &mut App) {
+    refresh_all_projects(daemons, app).await;
+    let name = if active_lock_reason(app).is_some() {
+        "/handback"
+    } else {
+        "/handover"
+    };
+    start_handover_command(daemons, app, name, "").await;
 }
 
 /// runs one slash command, routing the global ones to the daemons they belong to.
@@ -3207,7 +3442,7 @@ mod daemon_tests {
             }),
         )]);
         let mut app = App::new("s1", "m");
-        project_command(&mut client, &mut app, "/projects", "", Daemon::Local)
+        project_command(&mut client, &mut app, "m", "/projects", "", Daemon::Local)
             .await
             .expect("projects");
         let text = &app.tab().transcript.last().expect("answer").text;
@@ -3355,6 +3590,46 @@ mod daemon_tests {
         assert!(!screen.contains("tamberine"), "{screen}");
         assert!(screen.contains("work (1 project)"), "{screen}");
         assert!(screen.contains("+ create group"), "{screen}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_locked_project_is_selectable_but_only_handback_is_allowed() {
+        let (client, _server) = daemon(vec![("session.list", json!([]))]);
+        let mut daemons = Daemons::local(client);
+        let mut app = App::new("s1", "m");
+        let mut project = app::ProjectItem::new(
+            "work".to_owned(),
+            "demo".to_owned(),
+            "/projects/work/demo".to_owned(),
+            0,
+            0,
+        );
+        project.locked = true;
+        project.lock_reason = "handed over to remote".to_owned();
+        app.set_projects(Daemon::Local, vec![project], vec!["work".to_owned()]);
+
+        apply_project_action(
+            &mut daemons,
+            &mut app,
+            "m",
+            Action::ProjectPicked(Daemon::Local, "work/demo".to_owned()),
+        )
+        .await
+        .expect("select locked project");
+
+        assert_eq!(app::project_label(&app.tab().cwd), "work/demo");
+        assert!(
+            app.tab().session.is_empty(),
+            "no session is created for a locked project"
+        );
+        let transcript = &app.tab().transcript.last().expect("notice").text;
+        assert!(transcript.contains("locked"), "{transcript}");
+        assert!(transcript.contains("/handback"), "{transcript}");
+        assert!(locked_action_message(&app, &Action::Submit("hi".to_owned())).is_some());
+        assert!(locked_action_message(&app, &Action::NewTab).is_some());
+        assert!(locked_action_message(&app, &Action::Command("/term".to_owned())).is_some());
+        assert!(locked_action_message(&app, &Action::Command("/handback".to_owned())).is_none());
+        assert!(locked_action_message(&app, &Action::ToggleHandover).is_none());
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -3608,6 +3883,7 @@ mod daemon_tests {
 async fn project_command(
     client: &mut Client,
     app: &mut App,
+    fallback_model: &str,
     name: &str,
     arg: &str,
     daemon: Daemon,
@@ -3651,9 +3927,23 @@ async fn project_command(
         .projects
         .get(&daemon)
         .and_then(|projects| projects.iter().find(|project| project.key() == arg))
-        .map(|project| project.path.clone());
-    if let Some(path) = chosen {
-        set_project(client, app, daemon, arg, &path).await;
+        .cloned();
+    if let Some(project) = chosen {
+        if project.locked {
+            enter_locked_project(
+                client,
+                app,
+                fallback_model,
+                arg,
+                &project.path,
+                &project.lock_reason,
+            )
+            .await;
+        } else if app.tab().session.is_empty() {
+            enter_project(client, app, fallback_model, daemon, arg, &project.path).await;
+        } else {
+            set_project(client, app, daemon, arg, &project.path).await;
+        }
     } else {
         app.tab_mut().push(
             app::Role::Error,
@@ -3683,7 +3973,9 @@ async fn run_command(
         "/cancel" => {
             drop(rpc(client, "turn.cancel", json!({"session_id": sid})).await);
         }
-        "/project" | "/projects" => project_command(client, app, name, arg, daemon).await?,
+        "/project" | "/projects" => {
+            project_command(client, app, fallback_model, name, arg, daemon).await?;
+        }
         "/providers" | "/provider" => match rpc(client, "provider.list", json!({})).await {
             Ok(list) => {
                 app.set_providers(daemon, parse_provider_list(&list));

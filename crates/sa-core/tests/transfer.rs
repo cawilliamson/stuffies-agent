@@ -149,6 +149,13 @@ fn export_locks_the_source_and_import_locks_the_target_until_finished() {
         .transfer_export_manifest(&info.transfer_id, 0, 100)
         .expect("manifest");
     assert_eq!(total, 2);
+    assert!(
+        manifest
+            .iter()
+            .filter(|entry| entry.kind == "file")
+            .all(|entry| entry.hash.len() == 64),
+        "manifest pages hash their files lazily: {manifest:?}"
+    );
     let paths: Vec<String> = manifest
         .iter()
         .filter(|entry| entry.kind == "file")

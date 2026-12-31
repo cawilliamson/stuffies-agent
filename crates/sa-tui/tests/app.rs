@@ -5642,6 +5642,14 @@ fn handover_shows_a_progress_bar_and_blocks_typing() {
     assert!(screen.contains("work/demo"), "{screen}");
     assert!(screen.contains("50%"), "{screen}");
     assert!(screen.contains("512 / 1024 bytes"), "{screen}");
+    assert!(screen.contains("elapsed 00:00:"), "{screen}");
+    assert!(screen.contains("eta 00:00:"), "{screen}");
+}
+
+#[test]
+fn ctrl_h_requests_the_handover_toggle() {
+    let mut app = App::new("s", "m");
+    assert_eq!(app.on_key(ctrl('h')), Action::ToggleHandover);
 }
 
 #[test]

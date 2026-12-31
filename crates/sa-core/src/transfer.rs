@@ -394,7 +394,7 @@ fn git_aware_walk(root: &Path) -> Result<Vec<PathBuf>, TransferError> {
         // `.gitignore` applies to a directory that is not a repository too.
         .require_git(false)
         .follow_links(false)
-        .filter_entry(|entry| entry.file_name() != ".git")
+        .filter_entry(|entry| !(entry.depth() == 1 && entry.file_name() == ".git"))
         .build();
     let mut out = Vec::new();
     for entry in walk {
@@ -592,6 +592,41 @@ fn decode_path(raw: &str, kind: &str) -> Result<PathBuf, TransferError> {
         )));
     }
     Ok(path)
+}
+
+const fn kind_name(kind: EntryKind) -> &'static str {
+    match kind {
+        EntryKind::Dir => "dir",
+        EntryKind::File => "file",
+        EntryKind::Symlink => "symlink",
+    }
+}
+
+/// collects a manifest of every non-gitignored entry under `root` without hashing file
+/// contents, so an export can start quickly on a large project.
+pub fn manifest_skeleton(root: &Path) -> Result<Vec<ManifestEntry>, TransferError> {
+    let entries = collect(root)?;
+    Ok(entries
+        .iter()
+        .map(|entry| ManifestEntry {
+            path: encode(entry.relative.as_os_str().as_bytes()),
+            kind: kind_name(entry.kind).to_owned(),
+            mode: entry.mode,
+            size: entry.size,
+            hash: String::new(),
+            target: entry.target.as_deref().map(encode),
+        })
+        .collect())
+}
+
+/// hashes one file entry in place; directories and symlinks are left alone.
+pub fn hash_manifest_entry(root: &Path, entry: &mut ManifestEntry) -> Result<(), TransferError> {
+    if entry.kind != "file" || !entry.hash.is_empty() {
+        return Ok(());
+    }
+    let relative = decode_path(&entry.path, &entry.kind)?;
+    entry.hash = sha256_file(&root.join(relative))?;
+    Ok(())
 }
 
 /// builds a manifest of every entry under `root`, hashing regular files so equal content can

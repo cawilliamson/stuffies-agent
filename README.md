@@ -59,7 +59,8 @@ Local-to-remote streams the archive in chunks. Remote-to-local is **differential
 daemon serves a manifest with sha-256 hashes, the local daemon hashes its locked stale copy,
 reuses unchanged files by hard link/copy, and fetches only changed or new entries before
 atomically swapping the staging tree into place. Both directions show a progress overlay with
-phase, percentage, bytes and entry counts.
+phase, percentage, bytes, entry counts, elapsed time as hours:minutes:seconds rounded up, and
+an estimated time remaining.
 
 While a project is handed over, local editing through sa is locked: turns, new sessions,
 moving sessions into it, `/term` and git updates are refused with the lock reason, and the
@@ -180,7 +181,7 @@ and fast-forward in a timed `git` tool call; the project opens immediately while
 changes, a diverged branch or an unavailable remote leave the worktree untouched and the
 result appears under the tool call when it finishes. Working on another node is explicit
 handover: `/handover` copies the local project there and locks the local copy, and `/handback`
-brings it back.
+brings it back; `ctrl+h` toggles between handover and handback for the active tab.
 
 `/project` opens the local group list, with a `+ create group` row even when the list is empty
 (pressing `c` does the same). Picking a group shows that group's projects with an `+ add new

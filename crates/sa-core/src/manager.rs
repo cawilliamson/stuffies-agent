@@ -1649,9 +1649,12 @@ impl Manager {
             .map_err(|err| format!("device identity: {err}"))?;
         let pinned = sa_transport::from_hex(&remote.key)
             .ok_or_else(|| "remote daemon key is not hex".to_owned())?;
-        let mut client = sa_client::Client::connect_tcp(&remote.addr, &identity, &pinned)
+        let client = sa_client::Client::connect_tcp(&remote.addr, &identity, &pinned)
             .await
             .map_err(|err| format!("connect to remote daemon: {err}"))?;
+        let mut client = client.with_timeout(std::time::Duration::from_secs(
+            self.config.turn_timeout_secs.max(60),
+        ));
         client
             .handshake("sa-daemon")
             .await
@@ -1829,7 +1832,7 @@ impl Manager {
                 return Err(err);
             }
         };
-        let manifest = match crate::transfer::build_manifest(&source, |_| {}) {
+        let manifest = match crate::transfer::manifest_skeleton(&source) {
             Ok(manifest) => manifest,
             Err(err) => {
                 drop(self.set_lock_reason(group, name, None));
@@ -1860,32 +1863,38 @@ impl Manager {
         })
     }
 
-    /// returns a page of the export manifest, for differential handback comparison.
+    /// returns a page of the export manifest, hashing its files lazily so begin stays fast
+    /// on large projects.
     pub fn transfer_export_manifest(
         &self,
         transfer_id: &str,
         offset: usize,
         limit: usize,
     ) -> Result<(Vec<crate::transfer::ManifestEntry>, usize), ManagerError> {
-        let jobs = self
+        let mut jobs = self
             .transfers
             .lock()
             .map_err(|err| Self::invalid(format!("transfer lock: {err}")))?;
         let job = jobs
-            .get(transfer_id)
+            .get_mut(transfer_id)
             .ok_or_else(|| Self::invalid("unknown transfer"))?;
         if job.kind != TransferKind::Export {
             return Err(Self::invalid("not an export transfer"));
         }
         let total = job.manifest.len();
         let limit = limit.clamp(1, 500);
-        let page = job
-            .manifest
-            .iter()
-            .skip(offset)
-            .take(limit)
-            .cloned()
-            .collect();
+        let start = offset.min(total);
+        let end = start.saturating_add(limit).min(total);
+        let mut page: Vec<crate::transfer::ManifestEntry> =
+            job.manifest.get(start..end).unwrap_or_default().to_vec();
+        let source = crate::project::project_path(&self.config.projects_dir, &job.group, &job.name);
+        for entry in &mut page {
+            crate::transfer::hash_manifest_entry(&source, entry)
+                .map_err(|err| Self::invalid(err.to_string()))?;
+        }
+        if let Some(slice) = job.manifest.get_mut(start..end) {
+            slice.clone_from_slice(&page);
+        }
         Ok((page, total))
     }
 
