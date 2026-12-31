@@ -71,18 +71,22 @@ pub const USAGE_PAGE: usize = 5_000;
 
 /// the effort a turn is sent with when nothing better is known: the level this model is
 /// known to think properly at, and never a request with no effort at all.
-pub const DEFAULT_EFFORT: &str = "high";
+pub const DEFAULT_EFFORT: &str = crate::llm::DEFAULT_EFFORT_LEVEL;
 
 /// the offered level closest to `wanted` on the ladder, the lower one on a tie so an
 /// unknown level never silently costs more than was asked for.
 fn nearest_level(levels: &[String], wanted: &str) -> String {
     let rank = |level: &str| {
-        crate::llm::EFFORT_CANDIDATES
+        crate::llm::EFFORT_LEVELS
             .iter()
-            .position(|candidate| *candidate == level)
+            .position(|(name, _)| *name == level)
     };
     let Some(target) = rank(wanted) else {
-        return levels.first().cloned().unwrap_or_else(|| wanted.to_owned());
+        return if levels.iter().any(|level| level == DEFAULT_EFFORT) {
+            DEFAULT_EFFORT.to_owned()
+        } else {
+            levels.first().cloned().unwrap_or_else(|| wanted.to_owned())
+        };
     };
     levels
         .iter()
@@ -648,8 +652,8 @@ impl Manager {
                 let model = self.default_model();
                 (!model.is_empty()).then_some(model)
             },
-            // the level the server defaults to when the probe found it, and high when it
-            // did not: a request that carries no effort at all leaves the model to guess
+            // the model's configured default level, or the known-good high level when it
+            // has none: a request that carries no effort at all leaves the model to guess
             // how hard to think, which is neither predictable nor what the operator asked
             // for.
             effort: Some(self.default_effort_for(&self.default_model())),

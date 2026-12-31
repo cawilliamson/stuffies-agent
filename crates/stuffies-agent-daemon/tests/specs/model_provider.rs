@@ -319,10 +319,9 @@ async fn an_unadvertised_window_is_absent() {
 
 /// An advertised level is reported as given
 ///
-/// Requirement: Effort values are probed, not assumed
-/// The daemon SHALL learn a model's reasoning effort values by probing, comparing each candidate
-/// against a request that names no effort at all, and caching the result per endpoint and model.
-/// It SHALL keep the levels the endpoint itself advertises.
+/// Requirement: Effort values are fixed
+/// The daemon SHALL use the fixed effort ladder and its numeric scores rather than probing the
+/// endpoint, and SHALL keep the level names it advertises for each model.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_advertised_level_is_reported_as_given() {
     let mut world = crate::world::Spec::default();
@@ -332,11 +331,10 @@ async fn an_advertised_level_is_reported_as_given() {
 
 /// No advertised levels still sends the choice
 ///
-/// Requirement: Effort values are probed, not assumed
-/// The daemon SHALL learn a model's reasoning effort values by probing, comparing each candidate
-/// against a request that names no effort at all, and caching the result per endpoint and model.
-/// A request SHALL always name an effort: a model the endpoint said nothing about keeps the
-/// choice it was given rather than having none sent.
+/// Requirement: Effort values are fixed
+/// The daemon SHALL use the fixed effort ladder and its numeric scores rather than probing the
+/// endpoint. A request SHALL always name an effort: a model the endpoint said nothing about keeps
+/// the choice it was given rather than having none sent.
 #[tokio::test(flavor = "multi_thread")]
 async fn no_advertised_levels_still_sends_the_choice() {
     let mut world = crate::world::Spec::default();

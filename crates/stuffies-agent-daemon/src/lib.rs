@@ -252,80 +252,36 @@ async fn host(
         }
     }
 
-    // effort levels are probed once and then remembered, so a restart costs no requests.
-    let efforts = cfg.state_dir.join("efforts.json");
-    let cache = sa_core::llm::EffortCache::new(efforts);
-    // the endpoint the provider actually speaks to, not the one the environment names: they
-    // can differ, and a key from the wrong one caches one server's levels under another's.
-    let endpoint = provider.endpoint();
+    // effort levels and their scores are fixed by the protocol table, not discovered.
+    let levels = sa_core::llm::effort_levels();
+    let default_effort = Some(sa_core::llm::DEFAULT_EFFORT_LEVEL.to_owned());
     for model in &mut discovered {
-        if model.effort_levels.is_empty() {
-            if let Some(found) = cache.get(&endpoint, &model.id) {
-                tracing::info!(
-                    model = %model.id,
-                    levels = ?found.levels,
-                    default = ?found.default,
-                    "effort levels from cache"
-                );
-                model.effort_levels = found.levels;
-                model.default_effort = found.default;
-            }
-        }
+        model.effort_levels = levels.clone();
+        model.default_effort.clone_from(&default_effort);
     }
 
     let models: Arc<std::sync::Mutex<Vec<sa_core::llm::ModelInfo>>> =
         Arc::new(std::sync::Mutex::new(discovered));
 
-    // a server that publishes no effort levels is asked which ones it honours, once, in the
-    // background: one request per candidate is too slow to hold startup behind.
-    {
-        let slot = Arc::clone(&models);
-        let prober = Arc::clone(&provider);
-        tokio::spawn(async move {
-            let targets: Vec<String> = slot
-                .lock()
-                .map(|models| {
-                    models
-                        .iter()
-                        .filter(|model| model.effort_levels.is_empty())
-                        .map(|model| model.id.clone())
-                        .collect()
-                })
-                .unwrap_or_default();
-            for id in targets {
-                let found = prober.probe_efforts(&id).await;
-                if found.levels.is_empty() {
-                    continue;
-                }
-                tracing::info!(
-                    model = %id,
-                    levels = ?found.levels,
-                    default = ?found.default,
-                    "probed the effort levels"
-                );
-                if let Ok(mut models) = slot.lock() {
-                    if let Some(model) = models.iter_mut().find(|model| model.id == id) {
-                        model.effort_levels = found.levels.clone();
-                        model.default_effort = found.default.clone();
-                    }
-                }
-                cache.remember(&endpoint, &id, &found);
-            }
-        });
-    }
     if models.lock().map_or(true, |m| m.is_empty()) {
         let slot = Arc::clone(&models);
         let provider = Arc::clone(&provider);
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(std::time::Duration::from_secs(20)).await;
-                if let Ok(found) = provider.list_models().await {
+                if let Ok(mut found) = provider.list_models().await {
                     if let Some(first) = found.first() {
                         tracing::info!(
                             model = %first.id,
                             context_limit = ?first.context_limit,
                             "resolved model from the endpoint"
                         );
+                        let levels = sa_core::llm::effort_levels();
+                        let default_effort = Some(sa_core::llm::DEFAULT_EFFORT_LEVEL.to_owned());
+                        for model in &mut found {
+                            model.effort_levels = levels.clone();
+                            model.default_effort.clone_from(&default_effort);
+                        }
                         if let Ok(mut guard) = slot.lock() {
                             *guard = found;
                         }

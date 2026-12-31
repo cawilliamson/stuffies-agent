@@ -265,7 +265,7 @@ impl MockLlm {
     }
 
     /// starts an endpoint whose reply is computed from each request, for tests that need
-    /// different answers for concurrent or parameterised calls such as effort probes.
+    /// different answers for concurrent or parameterised calls.
     pub async fn start_dynamic<
         F: Fn(&HttpRequest, &Value) -> MockResponse + Send + Sync + 'static,
     >(

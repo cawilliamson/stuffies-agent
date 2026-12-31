@@ -1,5 +1,5 @@
-//! the daemon end to end against a real http llm endpoint: startup catalog discovery,
-//! effort probing and turns over the socket.
+//! the daemon end to end against a real http llm endpoint: startup catalog discovery and
+//! turns over the socket.
 #![expect(
     clippy::expect_used,
     clippy::indexing_slicing,
@@ -46,14 +46,14 @@ async fn wait_completed_turns(wire: &mut Wire, session: &str, count: usize) -> V
 }
 
 #[tokio::test]
-async fn the_daemon_discovers_a_model_probes_it_and_runs_turns_over_http() {
+async fn the_daemon_discovers_a_model_and_runs_turns_over_http() {
     let turns = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&turns);
     let mock = MockLlm::start_dynamic("wire-model", move |_request, body| {
         if body.get("tools").is_none() {
             return MockResponse::Http {
                 status: 400,
-                body: r#"{"error":"probe refused"}"#.to_owned(),
+                body: r#"{"error":"unexpected discovery request"}"#.to_owned(),
             };
         }
         match counter.fetch_add(1, Ordering::SeqCst) {
@@ -108,25 +108,6 @@ async fn the_daemon_discovers_a_model_probes_it_and_runs_turns_over_http() {
     assert!(second["result"]["turn_id"].is_string(), "{second}");
     wait_completed_turns(&mut wire, &session, 2).await;
 
-    // the prober runs in the background; wait for all its attempts to land.
-    for _ in 0..200 {
-        let probes = mock
-            .recorded()
-            .into_iter()
-            .filter(|request| {
-                request.method == "POST"
-                    && request
-                        .body
-                        .as_ref()
-                        .is_some_and(|body| body.get("tools").is_none())
-            })
-            .count();
-        if probes == 8 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-
     let recorded = mock.recorded();
     let models: Vec<_> = recorded
         .iter()
@@ -147,24 +128,6 @@ async fn the_daemon_discovers_a_model_probes_it_and_runs_turns_over_http() {
         .filter(|request| request.method == "POST")
         .filter_map(|request| request.body.as_ref())
         .collect();
-    let probes: Vec<&&Value> = chat
-        .iter()
-        .filter(|body| body.get("tools").is_none())
-        .collect();
-    assert_eq!(
-        probes.len(),
-        9,
-        "one control probe and eight effort candidates"
-    );
-    for probe in &probes {
-        assert_eq!(probe["stream"], Value::Null, "a probe is unary");
-        assert_eq!(probe["max_tokens"], json!(96));
-        assert_eq!(
-            probe["messages"][0]["content"],
-            json!("Think it through, then answer: what is 17*23?")
-        );
-    }
-
     let turns: Vec<&Value> = chat
         .iter()
         .filter(|body| body.get("tools").is_some())
@@ -183,8 +146,8 @@ async fn the_daemon_discovers_a_model_probes_it_and_runs_turns_over_http() {
         );
         assert_eq!(
             turn["reasoning_effort"],
-            json!("high"),
-            "failed probes leave the default effort in force"
+            json!(75),
+            "the default effort is sent as its numeric score"
         );
     }
     assert_eq!(
@@ -243,122 +206,4 @@ fn message_text(message: &Value) -> String {
             .join(""),
         _ => String::new(),
     }
-}
-
-fn effort_profile(effort: Option<&str>) -> MockResponse {
-    let reply = |reasoning: usize, content: usize| {
-        Reply::text("a".repeat(content))
-            .with_reasoning("t".repeat(reasoning))
-            .into()
-    };
-    match effort {
-        None | Some("none") => reply(0, 10),
-        Some("minimal") => reply(5, 10),
-        Some("low" | "medium") => reply(40, 10),
-        Some("high") => reply(120, 10),
-        Some("xhigh") => MockResponse::Http {
-            status: 400,
-            body: r#"{"error":"unknown effort"}"#.to_owned(),
-        },
-        Some("max") => reply(200, 10),
-        Some(_) => MockResponse::Http {
-            status: 400,
-            body: r#"{"error":"unexpected effort"}"#.to_owned(),
-        },
-    }
-}
-
-#[tokio::test]
-async fn a_probed_effort_is_cached_and_used_without_probing_again_after_a_restart() {
-    let mock = MockLlm::start_dynamic("wire-model", |_request, body| {
-        if body.get("tools").is_some() {
-            return Reply::text("cached effort answer").into();
-        }
-        effort_profile(body.get("reasoning_effort").and_then(Value::as_str))
-    })
-    .await;
-    let provider: Arc<dyn Provider> =
-        Arc::new(OpenAiProvider::new(mock.endpoint(), "sk-daemon").expect("provider"));
-    let again = Arc::clone(&provider);
-    let daemon = Daemon::with_provider(provider, |cfg| {
-        cfg.model = String::new();
-    })
-    .await;
-    let cache = daemon.root().join("state/efforts.json");
-    for _ in 0..500 {
-        if cache.exists() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert!(cache.exists(), "the probed levels are cached");
-
-    let mut wire = daemon.client().await;
-    let session = create(&mut wire, &daemon.root().to_string_lossy()).await;
-    call(
-        &mut wire,
-        2,
-        "turn.start",
-        json!({"session_id": session, "prompt": "first turn", "detach": false}),
-    )
-    .await;
-    wait_completed_turns(&mut wire, &session, 1).await;
-
-    let probe_count = |mock: &MockLlm| {
-        mock.recorded()
-            .into_iter()
-            .filter(|request| {
-                request.method == "POST"
-                    && request
-                        .body
-                        .as_ref()
-                        .is_some_and(|body| body.get("tools").is_none())
-            })
-            .count()
-    };
-    assert_eq!(probe_count(&mock), 9, "the first start probed once");
-    let turns: Vec<Value> = mock
-        .requests()
-        .into_iter()
-        .filter(|body| body.get("tools").is_some())
-        .collect();
-    assert_eq!(
-        turns.last().expect("a turn")["reasoning_effort"],
-        json!("none"),
-        "the probed default effort is sent on the turn"
-    );
-    let saved = std::fs::read_to_string(&cache).expect("cache contents");
-    assert!(
-        saved.contains("none") && saved.contains("high"),
-        "the cache holds the probed levels: {saved}"
-    );
-
-    let daemon = daemon.restart(again).await;
-    let mut wire = daemon.client().await;
-    let session = create(&mut wire, &daemon.root().to_string_lossy()).await;
-    call(
-        &mut wire,
-        2,
-        "turn.start",
-        json!({"session_id": session, "prompt": "after restart", "detach": false}),
-    )
-    .await;
-    wait_completed_turns(&mut wire, &session, 1).await;
-
-    assert_eq!(
-        probe_count(&mock),
-        9,
-        "a restart reads the cache instead of probing the endpoint again"
-    );
-    let turns: Vec<Value> = mock
-        .requests()
-        .into_iter()
-        .filter(|body| body.get("tools").is_some())
-        .collect();
-    assert_eq!(
-        turns.last().expect("a turn")["reasoning_effort"],
-        json!("none"),
-        "the cached default effort is still sent"
-    );
-    daemon.stop().await;
 }

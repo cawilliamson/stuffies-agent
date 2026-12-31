@@ -2970,12 +2970,12 @@ async fn run_command(
         }
         "/project" | "/projects" => project_command(client, app, name, arg, daemon).await?,
         "/effort" if arg.is_empty() => {
-            // the catalog is read at startup, before the daemon's background
-            // probe has finished, so refresh it when there is nothing to offer.
+            // the catalog is read at startup, so refresh it when there is nothing to
+            // offer yet.
             if app.effort_levels(app.tab()).is_empty() {
                 app.served = model_catalog(client).await.into_iter().collect();
             }
-            // the endpoint's own values, not a list this build invented.
+            // the levels the daemon advertises for this model.
             let model = app.tab().status.model.clone();
             let current = app.tab().status.effort.clone();
             let levels = app.effort_levels(app.tab());

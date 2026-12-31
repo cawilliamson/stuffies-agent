@@ -6,8 +6,6 @@
 use std::future::Future;
 use std::pin::Pin;
 
-use rig_core::completion::message::Message;
-use rig_core::completion::{AssistantContent, CompletionRequest};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -190,27 +188,6 @@ pub mod message {
 pub type ModelsFuture<'a> =
     Pin<Box<dyn Future<Output = Result<Vec<ModelInfo>, LlmError>> + Send + 'a>>;
 
-/// what a probe learned about a server's effort values.
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[non_exhaustive]
-pub struct DiscoveredEfforts {
-    /// the effort values the endpoint accepted, in the documented ladder order.
-    pub levels: Vec<String>,
-    /// the value whose behaviour matches the server's own default, if one does.
-    pub default: Option<String>,
-}
-
-impl DiscoveredEfforts {
-    /// the effort levels and the one the server defaults to.
-    #[must_use]
-    pub const fn new(levels: Vec<String>, default: Option<String>) -> Self {
-        Self { levels, default }
-    }
-}
-
-/// boxed future for effort discovery.
-pub type EffortsFuture<'a> = Pin<Box<dyn Future<Output = DiscoveredEfforts> + Send + 'a>>;
-
 /// what an endpoint says about a model it serves.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[non_exhaustive]
@@ -220,11 +197,9 @@ pub struct ModelInfo {
     /// the model's context window, when the endpoint reports one. absent means unknown,
     /// which is not the same as a guessed default.
     pub context_limit: Option<u64>,
-    /// the reasoning effort values the endpoint accepts for this model, in its own order.
-    /// empty means it said nothing, and nothing is sent.
+    /// the reasoning effort level names offered for this model, in order from least to most.
     pub effort_levels: Vec<String>,
-    /// the level whose behaviour matches the server's own default, when one was probed. it
-    /// is what a session uses until the operator chooses, so the client can show it.
+    /// the level a session uses until the operator chooses, when known.
     pub default_effort: Option<String>,
 }
 
@@ -252,17 +227,37 @@ impl ModelInfo {
     }
 }
 
-/// the effort values worth trying when an endpoint advertises none, least to most.
+/// the effort levels this client offers and the numeric score each sends as
+/// `reasoning_effort`.
 ///
-/// they are candidates, not a list: the probe keeps every name the endpoint accepts,
-/// whether or not the model happens to think for a different number of tokens on the test
-/// prompt. `ultra` is not in rig's typed `Effort` ladder, so probes send the raw wire field.
-pub const EFFORT_CANDIDATES: [&str; 8] = [
-    "none", "minimal", "low", "medium", "high", "xhigh", "ultra", "max",
-];
+/// the endpoint takes a score from 1 to 100; these are the levels the operator sees, mapped
+/// to the scores the model is tuned for. the mapping is fixed rather than probed: the
+/// endpoint does not advertise it, and behaviour on a short probe cannot tell aliases apart.
+pub const EFFORT_LEVELS: [(&str, u8); 4] =
+    [("low", 50), ("medium", 62), ("high", 75), ("max", 100)];
 
-/// how long a discovery request may take. it is a sentence-long call, not a turn.
-const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+/// the effort level a session starts on until the operator chooses another.
+pub const DEFAULT_EFFORT_LEVEL: &str = "high";
+
+/// the offered effort level names, in order from least to most.
+#[must_use]
+pub fn effort_levels() -> Vec<String> {
+    EFFORT_LEVELS
+        .iter()
+        .map(|(name, _)| (*name).to_owned())
+        .collect()
+}
+
+/// the numeric score a level name sends on the wire.
+#[must_use]
+pub fn effort_score(level: &str) -> Option<u8> {
+    EFFORT_LEVELS
+        .iter()
+        .find_map(|(name, score)| (*name == level).then_some(*score))
+}
+
+/// how long a request to the endpoint for its model list may take.
+const HTTP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// the context window an endpoint advertises for a model, under the shapes seen in the
 /// wild. `max_model_len` is what a vllm-backed gateway reports, and it is the one rig's
@@ -303,27 +298,12 @@ pub trait Provider: Send + Sync {
     fn list_models(&self) -> ModelsFuture<'_> {
         Box::pin(async { Ok(Vec::new()) })
     }
-
-    /// the effort values this endpoint honours, asked of a server that publishes none.
-    fn probe_efforts<'a>(&'a self, _model: &'a str) -> EffortsFuture<'a> {
-        Box::pin(async { DiscoveredEfforts::default() })
-    }
-
-    /// the endpoint this provider speaks to, for keying what was learned about a server.
-    ///
-    /// empty when it has no endpoint of its own, which is what a scripted provider answers.
-    /// the cache key has to come from the provider rather than the environment: the two can
-    /// disagree, and a key taken from the wrong one lets one server's levels answer for
-    /// another's.
-    fn endpoint(&self) -> String {
-        String::new()
-    }
 }
 
 /// talks to any openai-compatible chat completions endpoint, through rig's provider.
 ///
-/// the wire work — sse framing, tool-call deltas, retries, reasoning fields and probes — is
-/// rig's client and wire. the one exception is the model listing, whose advertised context
+/// the wire work — sse framing, tool-call deltas, retries and reasoning fields — is rig's
+/// client and wire. the one exception is the model listing, whose advertised context
 /// window rig drops (see `list_models`).
 pub struct OpenAiProvider {
     client: rig_core::providers::openai::OpenAI,
@@ -342,7 +322,7 @@ impl OpenAiProvider {
         let mut config = rig_core::providers::openai::OpenAIConfig::new(api_key.clone());
         config.base_url = endpoint.trim_end_matches('/').to_owned();
         let http = wreq::Client::builder()
-            .timeout(PROBE_TIMEOUT)
+            .timeout(HTTP_TIMEOUT)
             .build()
             .map_err(|err| LlmError::Http(err.to_string()))?;
         Ok(Self {
@@ -362,67 +342,6 @@ impl OpenAiProvider {
         let endpoint = std::env::var("OPENAI_API_ENDPOINT")
             .unwrap_or_else(|_| "https://api.openai.com/v1".to_owned());
         Self::new(endpoint, token_from_env()?)
-    }
-
-    /// asks the endpoint which effort values it honours, by sending the same probe with
-    /// each candidate and once with no effort at all. the probe with no effort is the
-    /// server's own default, which is what a value that changes nothing behaves like, and
-    /// it is the only control every server answers: a made-up value is refused outright by
-    /// a strict one, which would leave the whole list unknown. this is the only way to
-    /// learn the levels from a server that publishes none.
-    pub async fn discover_efforts(&self, model: &str) -> DiscoveredEfforts {
-        use futures_util::future::join_all;
-
-        // every probe goes at once: one at a time costs eight round-trips before the
-        // operator can see the levels, and each is a sentence-long request.
-        let control = self.probe_one(model, None);
-        let candidates = EFFORT_CANDIDATES
-            .iter()
-            .map(|candidate| self.probe_one(model, Some(candidate)));
-        let mut answered = join_all(std::iter::once(control).chain(candidates)).await;
-
-        let Some(control) = answered.remove(0) else {
-            // the probe itself failed: say nothing rather than invent a list.
-            return DiscoveredEfforts::default();
-        };
-        let probed = EFFORT_CANDIDATES
-            .iter()
-            .zip(answered)
-            .filter_map(|(candidate, profile)| {
-                profile.map(|profile| ((*candidate).to_owned(), profile))
-            })
-            .collect();
-        accepted_efforts(control, probed)
-    }
-
-    /// one probe: how much reasoning and answer text the model emits for this effort value,
-    /// if it answers. reasoning length is the measure of effort; answer length breaks ties
-    /// between levels that think the same amount. `None` sends no effort field, which is
-    /// the server's own default and the control the candidates are measured against.
-    async fn probe_one(&self, model: &str, effort: Option<&str>) -> Option<Profile> {
-        let mut request = CompletionRequest::new(Message::user(
-            "Think it through, then answer: what is 17*23?",
-        ))
-        .max_tokens(96)
-        .temperature(0.0);
-        if let Some(effort) = effort {
-            request = request.additional_params(serde_json::json!({"reasoning_effort": effort}));
-        }
-        let response = self.client.chat(model).call(request).await.ok()?;
-        let mut reasoning = 0_usize;
-        let mut content = 0_usize;
-        for part in &response.choice {
-            match part {
-                AssistantContent::Reasoning(text) => {
-                    reasoning = reasoning.saturating_add(text.text.chars().count());
-                }
-                AssistantContent::Text(text) => {
-                    content = content.saturating_add(text.text.chars().count());
-                }
-                _ => {}
-            }
-        }
-        Some(Profile { reasoning, content })
     }
 
     /// the models the endpoint serves, read from the raw payload: rig's typed listing keeps
@@ -459,106 +378,14 @@ impl OpenAiProvider {
                         Some(ModelInfo {
                             id: id.to_owned(),
                             context_limit: advertised_context(model),
-                            // the endpoint publishes no effort list; the daemon probes it.
-                            effort_levels: Vec::new(),
-                            default_effort: None,
+                            effort_levels: effort_levels(),
+                            default_effort: Some(DEFAULT_EFFORT_LEVEL.to_owned()),
                         })
                     })
                     .collect()
             })
             .unwrap_or_default())
     }
-}
-
-/// what one probe measured: how much the model thought, and how much it then said.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-#[non_exhaustive]
-pub struct Profile {
-    /// reasoning characters. this is the measure of effort: a level that thinks harder
-    /// emits more of it.
-    pub reasoning: usize,
-    /// answer characters, which separates levels that reason the same amount.
-    pub content: usize,
-}
-
-/// the probed effort levels, remembered so a server is asked once rather than on every
-/// start. a cache is a plain json file keyed by endpoint and model.
-#[derive(Debug)]
-pub struct EffortCache {
-    path: std::path::PathBuf,
-}
-
-impl EffortCache {
-    /// a cache backed by the json file at `path`, read on first use.
-    #[must_use]
-    pub const fn new(path: std::path::PathBuf) -> Self {
-        Self { path }
-    }
-
-    fn read(&self) -> std::collections::BTreeMap<String, DiscoveredEfforts> {
-        std::fs::read_to_string(&self.path)
-            .ok()
-            .and_then(|body| serde_json::from_str(&body).ok())
-            .unwrap_or_default()
-    }
-
-    /// what was learned about this endpoint and model, if anything was.
-    #[must_use]
-    pub fn get(&self, endpoint: &str, model: &str) -> Option<DiscoveredEfforts> {
-        self.read().remove(&effort_key(endpoint, model))
-    }
-
-    /// records what was learned, so the next start needs no probe.
-    pub fn remember(&self, endpoint: &str, model: &str, found: &DiscoveredEfforts) {
-        let mut all = self.read();
-        all.insert(effort_key(endpoint, model), found.clone());
-        if let Some(parent) = self.path.parent() {
-            drop(std::fs::create_dir_all(parent));
-        }
-        if let Ok(body) = serde_json::to_string_pretty(&all) {
-            drop(std::fs::write(&self.path, body));
-        }
-    }
-}
-
-/// the cache key: the same model on another endpoint is another question.
-#[must_use]
-pub fn effort_key(endpoint: &str, model: &str) -> String {
-    // the version prefix retires entries written by the old behaviour-clustering probe:
-    // those dropped accepted aliases and must be re-probed.
-    format!("v2|{endpoint}|{model}")
-}
-
-/// turns accepted probes into the endpoint's effort list, ordered from least to most.
-///
-/// every candidate the endpoint answered is kept: accepting a value is what makes it an
-/// available level, even when two names happen to behave the same on the probe prompt. the
-/// default is named only when exactly one accepted value matches the unknown-value control,
-/// because several aliases behaving alike cannot tell us which one the server defaults to.
-#[must_use]
-pub fn accepted_efforts(control: Profile, probed: Vec<(String, Profile)>) -> DiscoveredEfforts {
-    let mut levels: Vec<String> = probed.iter().map(|(name, _)| name.clone()).collect();
-    levels.sort_by_key(|name| {
-        EFFORT_CANDIDATES
-            .iter()
-            .position(|candidate| candidate == name)
-            .unwrap_or(usize::MAX)
-    });
-
-    // the server's default is the one accepted value whose behaviour matches the control.
-    // when several aliases behave the same on the probe prompt, guessing one would be a
-    // lie, so leave the default unknown and let the operator's configured default stand.
-    let mut matches: Vec<String> = probed
-        .into_iter()
-        .filter(|(_, profile)| *profile == control)
-        .map(|(name, _)| name)
-        .collect();
-    let default = if matches.len() == 1 {
-        matches.pop()
-    } else {
-        None
-    };
-    DiscoveredEfforts { levels, default }
 }
 
 /// rig's identifiers are newtypes that refuse an empty string, so building one is a step
@@ -575,14 +402,6 @@ fn tool_name(raw: &str) -> Result<rig_core::completion::message::ToolName, LlmEr
 }
 
 impl Provider for OpenAiProvider {
-    fn endpoint(&self) -> String {
-        self.endpoint.clone()
-    }
-
-    fn probe_efforts<'a>(&'a self, model: &'a str) -> EffortsFuture<'a> {
-        Box::pin(async move { self.discover_efforts(model).await })
-    }
-
     fn list_models(&self) -> ModelsFuture<'_> {
         Box::pin(async move { self.list_models().await })
     }
@@ -720,99 +539,13 @@ mod effort_tests {
     use super::*;
 
     #[test]
-    fn every_accepted_probe_is_kept_even_when_behaviour_matches() {
-        let control = Profile {
-            reasoning: 116,
-            content: 117,
-        };
-        let probed = vec![
-            (
-                "none".to_owned(),
-                Profile {
-                    reasoning: 0,
-                    content: 495,
-                },
-            ),
-            (
-                "low".to_owned(),
-                Profile {
-                    reasoning: 116,
-                    content: 113,
-                },
-            ),
-            ("high".to_owned(), control),
-            (
-                "max".to_owned(),
-                Profile {
-                    reasoning: 409,
-                    content: 221,
-                },
-            ),
-            ("minimal".to_owned(), control),
-            ("medium".to_owned(), control),
-            ("xhigh".to_owned(), control),
-            ("ultra".to_owned(), control),
-        ];
-
-        let found = accepted_efforts(control, probed);
-        assert_eq!(
-            found.default, None,
-            "several accepted names behave like the control, so none is uniquely the default"
-        );
-        assert_eq!(
-            found.levels,
-            ["none", "minimal", "low", "medium", "high", "xhigh", "ultra", "max"],
-            "every accepted name is listed in the documented ladder order"
-        );
-    }
-
-    #[test]
-    fn a_unique_match_is_the_default() {
-        let control = Profile {
-            reasoning: 100,
-            content: 100,
-        };
-        let found = accepted_efforts(
-            control,
-            vec![
-                (
-                    "low".to_owned(),
-                    Profile {
-                        reasoning: 40,
-                        content: 100,
-                    },
-                ),
-                ("high".to_owned(), control),
-            ],
-        );
-        assert_eq!(found.default.as_deref(), Some("high"));
-        assert_eq!(found.levels, ["low", "high"]);
-    }
-
-    #[test]
-    fn a_server_that_ignores_everything_still_lists_the_accepted_names() {
-        let control = Profile {
-            reasoning: 100,
-            content: 100,
-        };
-        let found = accepted_efforts(
-            control,
-            vec![("low".to_owned(), control), ("high".to_owned(), control)],
-        );
-        assert_eq!(found.default, None, "two matches do not pick one");
-        assert_eq!(found.levels, ["low", "high"]);
-    }
-
-    #[test]
-    fn a_failed_probe_yields_nothing() {
-        let found = accepted_efforts(
-            Profile {
-                reasoning: 1,
-                content: 1,
-            },
-            Vec::new(),
-        );
-        assert!(found.levels.is_empty(), "a failed probe invents nothing");
-        assert!(found.default.is_none());
+    fn the_effort_ladder_is_hard_coded_to_numeric_scores() {
+        assert_eq!(effort_levels(), ["low", "medium", "high", "max"]);
+        assert_eq!(effort_score("low"), Some(50));
+        assert_eq!(effort_score("medium"), Some(62));
+        assert_eq!(effort_score("high"), Some(75));
+        assert_eq!(effort_score("max"), Some(100));
+        assert_eq!(effort_score("unknown"), None);
+        assert_eq!(DEFAULT_EFFORT_LEVEL, "high");
     }
 }

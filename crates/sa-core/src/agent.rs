@@ -532,7 +532,9 @@ impl AgentHook for TurnHook {
         }
         let mut params = serde_json::Map::new();
         if let Some(effort) = &self.reasoning_effort {
-            params.insert("reasoning_effort".to_owned(), Value::String(effort.clone()));
+            let value = crate::llm::effort_score(effort)
+                .map_or_else(|| Value::String(effort.clone()), Value::from);
+            params.insert("reasoning_effort".to_owned(), value);
         }
         if self.continue_final && event.turn == 1 {
             params.insert("continue_final_message".to_owned(), Value::Bool(true));

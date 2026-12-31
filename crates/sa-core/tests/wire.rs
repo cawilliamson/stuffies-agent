@@ -186,8 +186,8 @@ async fn a_turn_round_trips_tool_rounds_over_http() {
     );
     assert_eq!(
         first["reasoning_effort"],
-        json!("high"),
-        "every turn names the effort it runs at"
+        json!(75),
+        "every turn names the effort it runs at as a numeric score"
     );
     assert_eq!(roles(first), vec!["system", "user"]);
     assert_eq!(texts_by_role(first, "user"), vec!["read the notes"]);
@@ -1311,8 +1311,8 @@ async fn per_session_model_effort_and_output_cap_reach_the_wire() {
     assert_eq!(requests[0]["model"], json!("alpha"));
     assert_eq!(
         requests[0]["reasoning_effort"],
-        json!("low"),
-        "the model's own default effort is named on the wire"
+        json!(50),
+        "the model's own default effort is sent as its numeric score"
     );
     assert_eq!(
         requests[0]["max_tokens"],
@@ -1322,13 +1322,13 @@ async fn per_session_model_effort_and_output_cap_reach_the_wire() {
     assert_eq!(requests[1]["model"], json!("beta"));
     assert_eq!(
         requests[1]["reasoning_effort"],
-        json!("high"),
+        json!(75),
         "an effort the selected model does not list becomes the nearest one it does"
     );
     assert_eq!(requests[2]["model"], json!("alpha"));
     assert_eq!(
         requests[2]["reasoning_effort"],
-        json!("low"),
+        json!(50),
         "a tie between levels prefers the lower one"
     );
 }

@@ -21,7 +21,7 @@ use rig_core::test_utils::{
 };
 use rig_core::wire::{Descriptor, Mode, Wire};
 
-use crate::llm::{DiscoveredEfforts, EffortsFuture, ModelInfo, ModelsFuture, Provider};
+use crate::llm::{ModelInfo, ModelsFuture, Provider};
 
 /// one frame of a scripted model stream.
 pub type ScriptEvent = MockStreamEvent;
@@ -182,10 +182,6 @@ impl Provider for ScriptedProvider {
     fn list_models(&self) -> ModelsFuture<'_> {
         let models = self.models.clone();
         Box::pin(async move { Ok(models) })
-    }
-
-    fn probe_efforts<'a>(&'a self, _model: &'a str) -> EffortsFuture<'a> {
-        Box::pin(async { DiscoveredEfforts::default() })
     }
 }
 
