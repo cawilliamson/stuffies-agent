@@ -528,8 +528,15 @@ where
                 for tab in &mut app.tabs {
                     tab.tick();
                 }
-                // animate the spinner while anything is in flight, including a clone.
-                if app.clone.is_some() || app.tabs.iter().any(|t| t.status.turn_running) {
+                // animate the spinner while anything is in flight, including a clone or a
+                // provider verification.
+                if app.clone.is_some()
+                    || app
+                        .provider_check
+                        .as_ref()
+                        .is_some_and(|check| matches!(check.state, app::VerifyState::Running))
+                    || app.tabs.iter().any(|t| t.status.turn_running)
+                {
                     app.spinner = app.spinner.wrapping_add(1);
                     app.touch();
                 }
@@ -1053,33 +1060,6 @@ async fn apply_provider_action(
     action: Action,
 ) -> Result<Flow, String> {
     match action {
-        Action::ProviderVerify(form) => {
-            let form = *form;
-            let daemon = form.daemon;
-            let Some(client) = daemons.client(daemon) else {
-                return Ok(Flow::Skip);
-            };
-            let profile = provider_profile_json(&form);
-            match rpc(client, "provider.verify", json!({"profile": profile})).await {
-                Ok(started) => {
-                    let job_id = started
-                        .get("job_id")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_owned();
-                    if let Some(current) = app.provider_form.as_mut() {
-                        current.verify_job = Some(job_id);
-                        current.verify = app::VerifyState::Running;
-                    }
-                }
-                Err(err) => {
-                    if let Some(current) = app.provider_form.as_mut() {
-                        current.verify = app::VerifyState::Failed(err);
-                    }
-                }
-            }
-            app.touch();
-        }
         Action::ProviderSave(form) => {
             let form = *form;
             let daemon = form.daemon;
@@ -1087,7 +1067,7 @@ async fn apply_provider_action(
                 return Ok(Flow::Skip);
             };
             let profile = provider_profile_json(&form);
-            match rpc(client, "provider.save", json!({"profile": profile})).await {
+            match rpc(client, "provider.save", json!({"profile": profile.clone()})).await {
                 Ok(list) => {
                     app.set_providers(daemon, parse_provider_list(&list));
                     app.provider_form = None;
@@ -1097,6 +1077,18 @@ async fn apply_provider_action(
                         app::Role::System,
                         format!("provider saved: {}", form.id.trim()),
                     );
+                    let name = form.id.trim();
+                    match rpc(client, "provider.verify", json!({"profile": profile})).await {
+                        Ok(started) => {
+                            let job_id = started
+                                .get("job_id")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_owned();
+                            app.start_provider_check(daemon, name, job_id);
+                        }
+                        Err(err) => app.fail_provider_check(daemon, name, err),
+                    }
                 }
                 Err(err) => {
                     let mut failed = form;
@@ -1232,10 +1224,7 @@ async fn apply_action(
 ) -> Result<Flow, String> {
     if matches!(
         &action,
-        Action::ProviderSave(_)
-            | Action::ProviderActivate(..)
-            | Action::ProviderDelete(..)
-            | Action::ProviderVerify(_)
+        Action::ProviderSave(_) | Action::ProviderActivate(..) | Action::ProviderDelete(..)
     ) {
         return apply_provider_action(daemons, app, action).await;
     }
@@ -1279,10 +1268,7 @@ async fn apply_action(
         | Action::GroupDelete(..) => {
             unreachable!("project actions are handled above");
         }
-        Action::ProviderSave(_)
-        | Action::ProviderActivate(..)
-        | Action::ProviderDelete(..)
-        | Action::ProviderVerify(_) => {
+        Action::ProviderSave(_) | Action::ProviderActivate(..) | Action::ProviderDelete(..) => {
             unreachable!("provider actions are handled above");
         }
         Action::Cancel
@@ -3718,7 +3704,7 @@ async fn apply_frame(
                 .pointer("/params/job_id")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            let models = frame
+            let models: Vec<String> = frame
                 .pointer("/params/models")
                 .and_then(Value::as_array)
                 .map(|models| {
@@ -3732,7 +3718,7 @@ async fn apply_frame(
                 .pointer("/params/latency_ms")
                 .and_then(Value::as_u64)
                 .unwrap_or_default();
-            app.provider_verify_done(job, models, latency_ms);
+            app.provider_verify_done(job, &models, latency_ms);
         }
         "provider.verify.error" => {
             let job = frame

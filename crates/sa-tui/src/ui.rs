@@ -6,7 +6,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
     Block, BorderType, Borders, Clear, List, ListItem, ListState, Padding, Paragraph, Scrollbar,
-    ScrollbarOrientation, ScrollbarState, Wrap,
+    ScrollbarOrientation, ScrollbarState,
 };
 use ratatui::Frame;
 
@@ -1150,7 +1150,7 @@ pub fn provider_form_panel(frame: &mut Frame<'_>, app: &App) {
         .saturating_sub(8)
         .clamp(36, 76)
         .min(screen.width);
-    let height = 21.min(screen.height);
+    let height = 19.min(screen.height);
     let rect = Rect {
         x: centred(screen.x, screen.width, width),
         y: centred(screen.y, screen.height, height),
@@ -1224,34 +1224,14 @@ pub fn provider_form_panel(frame: &mut Frame<'_>, app: &App) {
             error.clone(),
             Style::default().fg(app::BAD),
         )));
-    }
-    match &form.verify {
-        app::VerifyState::Idle => {}
-        app::VerifyState::Running => lines.push(Line::from(Span::styled(
-            format!(
-                " {} verifying endpoint and credentials\u{2026}",
-                busy_frame(app.spinner)
-            ),
-            Style::default().fg(app::ACCENT),
-        ))),
-        app::VerifyState::Ok { models, latency_ms } => lines.push(Line::from(Span::styled(
-            format!(
-                " \u{2713} verified in {latency_ms}ms \u{00b7} {} model(s): {}",
-                models.len(),
-                models.join(", ")
-            ),
-            Style::default().fg(app::OK),
-        ))),
-        app::VerifyState::Failed(error) => lines.push(Line::from(Span::styled(
-            format!(" \u{2717} verification failed: {error}"),
-            Style::default().fg(app::BAD),
-        ))),
+    } else {
+        lines.push(Line::from(""));
     }
     lines.push(Line::from(Span::styled(
-        "tab next \u{00b7} ctrl+v verify \u{00b7} enter save \u{00b7} esc back",
+        "tab next \u{00b7} enter save \u{00b7} esc back",
         Style::default().fg(app::FAINT),
     )));
-    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+    frame.render_widget(Paragraph::new(lines), inner);
 }
 
 /// draws the create-group form over the interface.

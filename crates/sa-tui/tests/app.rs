@@ -5483,39 +5483,60 @@ fn a_new_provider_chooses_a_rig_provider_and_submits_its_configuration() {
 }
 
 #[test]
-fn ctrl_v_verifies_the_provider_form_and_updates_its_status() {
+fn provider_verification_status_shows_in_the_picker_and_transcript() {
     let mut app = provider_app();
     app.on_key(key(KeyCode::Enter));
-    let action = app.on_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL));
-    let Action::ProviderVerify(form) = action else {
-        panic!("expected verify, got {action:?}");
-    };
-    assert_eq!(form.id, "default");
+    // saving closes the form; the picker is where the saved profile and its check live.
+    app.provider_form = None;
+    app.open_provider_picker(Daemon::Local);
+    app.start_provider_check(Daemon::Local, "default", "job-1".to_owned());
     assert_eq!(
-        app.provider_form.as_ref().expect("form").verify,
+        app.provider_check.as_ref().expect("check").state,
         VerifyState::Running
     );
-    app.provider_form.as_mut().expect("form").verify_job = Some("job-1".to_owned());
-    app.provider_verify_done("job-1", vec!["m1".to_owned(), "m2".to_owned()], 42);
+    assert!(
+        app.picker.as_ref().expect("picker").items[0]
+            .label
+            .contains("verifying default"),
+        "{:?}",
+        app.picker.as_ref().expect("picker").items
+    );
+    app.provider_verify_done("job-1", &["m1".to_owned(), "m2".to_owned()], 42);
     assert_eq!(
-        app.provider_form.as_ref().expect("form").verify,
+        app.provider_check.as_ref().expect("check").state,
         VerifyState::Ok {
             models: vec!["m1".to_owned(), "m2".to_owned()],
             latency_ms: 42,
         }
     );
-    // an old job finishing after a new verify was started is ignored.
+    let label = &app.picker.as_ref().expect("picker").items[0].label;
+    assert!(label.contains("verified default"), "{label}");
+    assert!(label.contains("2 model(s): m1, m2"), "{label}");
+    assert!(app
+        .tab()
+        .transcript
+        .iter()
+        .any(|entry| entry.text.contains("provider verified: default")));
+
+    app.start_provider_check(Daemon::Local, "default", "job-2".to_owned());
     app.provider_verify_error("stale", "ignored");
     assert!(matches!(
-        app.provider_form.as_ref().expect("form").verify,
-        VerifyState::Ok { .. }
+        app.provider_check.as_ref().expect("check").state,
+        VerifyState::Running
     ));
-    app.provider_form.as_mut().expect("form").verify_job = Some("job-2".to_owned());
     app.provider_verify_error("job-2", "401 unauthorized");
     assert_eq!(
-        app.provider_form.as_ref().expect("form").verify,
+        app.provider_check.as_ref().expect("check").state,
         VerifyState::Failed("401 unauthorized".to_owned())
     );
+    let label = &app.picker.as_ref().expect("picker").items[0].label;
+    assert!(label.contains("verification failed default"), "{label}");
+    assert!(label.contains("401 unauthorized"), "{label}");
+    assert!(app
+        .tab()
+        .transcript
+        .iter()
+        .any(|entry| entry.role == Role::Error && entry.text.contains("401 unauthorized")));
 }
 
 #[test]

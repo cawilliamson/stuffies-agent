@@ -2288,6 +2288,40 @@ pub enum VerifyState {
     Failed(String),
 }
 
+/// the status of the last automatic provider verification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ProviderCheck {
+    /// the daemon that ran the check.
+    pub daemon: Daemon,
+    /// the profile that was checked.
+    pub profile: String,
+    /// the daemon job id of the running check.
+    pub job_id: Option<String>,
+    /// the current verification state.
+    pub state: VerifyState,
+}
+
+impl ProviderCheck {
+    /// the row shown at the top of the provider picker.
+    #[must_use]
+    pub fn status_label(&self) -> String {
+        match &self.state {
+            VerifyState::Idle => format!("  {} not verified", self.profile),
+            VerifyState::Running => format!("  verifying {}...", self.profile),
+            VerifyState::Ok { models, latency_ms } => format!(
+                "  \u{2713} verified {} in {latency_ms}ms \u{00b7} {} model(s): {}",
+                self.profile,
+                models.len(),
+                models.join(", ")
+            ),
+            VerifyState::Failed(error) => {
+                format!("  \u{2717} verification failed {}: {error}", self.profile)
+            }
+        }
+    }
+}
+
 /// the add/edit-provider form.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
@@ -2328,10 +2362,6 @@ pub struct ProviderForm {
     pub field: usize,
     /// why the last enter did not submit.
     pub error: Option<String>,
-    /// the verification status shown in the form.
-    pub verify: VerifyState,
-    /// the daemon job id of an in-flight verification.
-    pub verify_job: Option<String>,
 }
 
 impl ProviderForm {
@@ -2373,8 +2403,6 @@ impl ProviderForm {
             anthropic_betas: item.anthropic_betas.join(", "),
             field: 0,
             error: None,
-            verify: VerifyState::Idle,
-            verify_job: None,
         }
     }
 
@@ -2685,8 +2713,6 @@ pub enum Action {
     ProviderActivate(Daemon, String),
     /// the operator chose a provider profile to delete.
     ProviderDelete(Daemon, String),
-    /// the operator asked to verify a provider profile before saving it.
-    ProviderVerify(Box<ProviderForm>),
     /// keystrokes for the open terminal.
     TermInput(Vec<u8>),
     /// leave the open terminal, stopping its shell.
@@ -2718,6 +2744,8 @@ pub struct App {
     pub group_form: Option<GroupForm>,
     /// the add/edit-provider form, when it is up.
     pub provider_form: Option<ProviderForm>,
+    /// the status of the last provider verification.
+    pub provider_check: Option<ProviderCheck>,
     /// each daemon's provider profiles and supported providers, as last listed.
     pub providers: std::collections::HashMap<Daemon, ProviderList>,
     /// a clone running on a daemon, shown as a progress screen.
@@ -2782,6 +2810,7 @@ impl App {
             project_form: None,
             group_form: None,
             provider_form: None,
+            provider_check: None,
             providers: std::collections::HashMap::new(),
             clone: None,
             git_jobs: std::collections::HashMap::new(),
@@ -3100,24 +3129,104 @@ impl App {
         );
     }
 
-    /// records a completed verification for the open provider form.
-    pub fn provider_verify_done(&mut self, job_id: &str, models: Vec<String>, latency_ms: u64) {
-        if let Some(form) = self.provider_form.as_mut() {
-            if form.verify_job.as_deref() == Some(job_id) {
-                form.verify = VerifyState::Ok { models, latency_ms };
-                form.verify_job = None;
-                self.touch();
-            }
-        }
+    /// starts showing verification status for a saved profile and keeps the picker in step.
+    pub fn start_provider_check(&mut self, daemon: Daemon, profile: &str, job_id: String) {
+        self.provider_check = Some(ProviderCheck {
+            daemon,
+            profile: profile.to_owned(),
+            job_id: Some(job_id),
+            state: VerifyState::Running,
+        });
+        self.sync_provider_picker(daemon);
+        self.touch();
     }
 
-    /// records a failed verification for the open provider form.
+    /// records an immediate failure to start verification for a saved profile.
+    pub fn fail_provider_check(&mut self, daemon: Daemon, profile: &str, error: impl Into<String>) {
+        self.provider_check = Some(ProviderCheck {
+            daemon,
+            profile: profile.to_owned(),
+            job_id: None,
+            state: VerifyState::Failed(error.into()),
+        });
+        self.sync_provider_picker(daemon);
+        self.touch();
+    }
+
+    /// records a completed verification for the saved profile.
+    pub fn provider_verify_done(&mut self, job_id: &str, models: &[String], latency_ms: u64) {
+        let Some((daemon, profile)) = self.pending_check(job_id) else {
+            return;
+        };
+        if let Some(check) = self.provider_check.as_mut() {
+            check.state = VerifyState::Ok {
+                models: models.to_vec(),
+                latency_ms,
+            };
+            check.job_id = None;
+        }
+        self.sync_provider_picker(daemon);
+        self.tab_mut().push(
+            Role::System,
+            format!(
+                "provider verified: {profile} \u{00b7} {} model(s): {}",
+                models.len(),
+                models.join(", ")
+            ),
+        );
+        self.touch();
+    }
+
+    /// records a failed verification for the saved profile.
     pub fn provider_verify_error(&mut self, job_id: &str, error: impl Into<String>) {
-        if let Some(form) = self.provider_form.as_mut() {
-            if form.verify_job.as_deref() == Some(job_id) {
-                form.verify = VerifyState::Failed(error.into());
-                form.verify_job = None;
-                self.touch();
+        let Some((daemon, profile)) = self.pending_check(job_id) else {
+            return;
+        };
+        let error = error.into();
+        if let Some(check) = self.provider_check.as_mut() {
+            check.state = VerifyState::Failed(error.clone());
+            check.job_id = None;
+        }
+        self.sync_provider_picker(daemon);
+        self.tab_mut()
+            .push(Role::Error, format!("provider {profile}: {error}"));
+        self.touch();
+    }
+
+    /// the daemon and profile of the pending check matching `job_id`.
+    fn pending_check(&self, job_id: &str) -> Option<(Daemon, String)> {
+        let check = self
+            .provider_check
+            .as_ref()
+            .filter(|check| check.job_id.as_deref() == Some(job_id))?;
+        Some((check.daemon, check.profile.clone()))
+    }
+
+    /// rebuilds an open provider picker with the current verification status row, keeping
+    /// the selected profile where it still exists.
+    fn sync_provider_picker(&mut self, daemon: Daemon) {
+        let open = self
+            .picker
+            .as_ref()
+            .is_some_and(|picker| picker.kind == PickerKind::Provider)
+            && self.pending_daemon == Some(daemon);
+        if !open {
+            return;
+        }
+        let selected = self
+            .picker
+            .as_ref()
+            .and_then(|picker| picker.items.get(picker.selected))
+            .map(|item| item.id.clone())
+            .unwrap_or_default();
+        self.open_provider_picker(daemon);
+        if let Some(picker) = self.picker.as_mut() {
+            if let Some(index) = picker
+                .items
+                .iter()
+                .position(|item| !item.id.is_empty() && item.id == selected)
+            {
+                picker.selected = index;
             }
         }
     }
@@ -3133,6 +3242,16 @@ impl App {
         let list = self.providers.get(&daemon).cloned().unwrap_or_default();
         let active = list.active.clone();
         let mut items: Vec<PickerItem> = Vec::new();
+        if let Some(check) = self
+            .provider_check
+            .as_ref()
+            .filter(|check| check.daemon == daemon)
+        {
+            items.push(PickerItem {
+                id: String::new(),
+                label: check.status_label(),
+            });
+        }
         if let Some(error) = &list.error {
             items.push(PickerItem {
                 id: String::new(),
@@ -3678,14 +3797,6 @@ impl App {
                 self.provider_form = None;
                 self.open_provider_picker(daemon);
                 Action::None
-            }
-            KeyCode::Char('v' | 'V') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                form.verify = VerifyState::Running;
-                form.verify_job = None;
-                form.error = None;
-                let submitted = Box::new(form.clone());
-                self.touch();
-                Action::ProviderVerify(submitted)
             }
             KeyCode::Tab | KeyCode::Down => {
                 form.field = form.field.saturating_add(1) % ProviderForm::FIELD_COUNT;
