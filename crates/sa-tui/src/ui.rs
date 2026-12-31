@@ -1003,6 +1003,12 @@ pub fn picker(frame: &mut Frame<'_>, app: &App) {
                 app::PickerKind::Group => {
                     " enter select \u{00b7} d delete \u{00b7} c create group \u{00b7} esc close "
                 }
+                app::PickerKind::Provider => {
+                    " enter edit \u{00b7} a activate \u{00b7} n new \u{00b7} d delete \u{00b7} esc close "
+                }
+                app::PickerKind::ProviderSelect => {
+                    " enter choose \u{00b7} esc back "
+                }
                 _ => " enter select \u{00b7} esc close ",
             })
             .style(Style::default().fg(app::FAINT)),
@@ -1128,6 +1134,91 @@ pub fn project_form_panel(frame: &mut Frame<'_>, app: &App) {
     }
     lines.push(Line::from(Span::styled(
         "tab next \u{00b7} enter add \u{00b7} esc cancel",
+        Style::default().fg(app::FAINT),
+    )));
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+/// draws the add/edit-provider form over the interface.
+pub fn provider_form_panel(frame: &mut Frame<'_>, app: &App) {
+    let Some(form) = &app.provider_form else {
+        return;
+    };
+    let screen = frame.area();
+    let width = screen
+        .width
+        .saturating_sub(8)
+        .clamp(36, 76)
+        .min(screen.width);
+    let height = 18.min(screen.height);
+    let rect = Rect {
+        x: centred(screen.x, screen.width, width),
+        y: centred(screen.y, screen.height, height),
+        width,
+        height,
+    };
+    frame.render_widget(Clear, rect);
+    let title = if form.editing.is_empty() {
+        format!(" add provider \u{00b7} {} ", form.daemon.name())
+    } else {
+        format!(
+            " edit provider {} \u{00b7} {} ",
+            form.editing,
+            form.daemon.name()
+        )
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(app::ACCENT))
+        .title(Line::from(title).style(Style::default().fg(app::ACCENT)));
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+
+    let field = |index: usize, label: &str, value: &str| {
+        let focused = index == form.field;
+        let mark = if focused { "\u{25b8} " } else { "  " };
+        let style = if focused {
+            Style::default().fg(app::ACCENT)
+        } else {
+            Style::default().fg(app::INK)
+        };
+        Line::from(format!("{mark}{label}: {value}")).style(style)
+    };
+    let id = if form.editing.is_empty() {
+        form.id.as_str()
+    } else {
+        &form.editing
+    };
+    let selection = form.selection();
+    let selection = if form.field == 1 {
+        format!("{selection} (enter to choose)")
+    } else {
+        selection
+    };
+    let mut lines = vec![
+        field(0, "name", id),
+        field(1, "provider", &selection),
+        field(2, "model", &form.model),
+        field(3, "base url", &form.base_url),
+        field(4, "api key env", &form.api_key_env),
+        field(5, "token file", &form.token_file),
+        field(6, "route (chat/responses)", &form.route),
+        field(7, "api version", &form.api_version),
+        field(8, "account id", &form.account_id),
+        field(9, "anthropic version", &form.anthropic_version),
+        field(10, "anthropic betas", &form.anthropic_betas),
+    ];
+    if let Some(error) = &form.error {
+        lines.push(Line::from(Span::styled(
+            error.clone(),
+            Style::default().fg(app::BAD),
+        )));
+    } else {
+        lines.push(Line::from(""));
+    }
+    lines.push(Line::from(Span::styled(
+        "tab next \u{00b7} enter save \u{00b7} esc back",
         Style::default().fg(app::FAINT),
     )));
     frame.render_widget(Paragraph::new(lines), inner);

@@ -161,6 +161,10 @@ impl Dispatcher {
             "project.group.delete" => self.project_group_delete(&params),
             "project.list" => self.project_list(),
             "project.update" => self.project_update(conn, &params),
+            "provider.activate" => self.provider_activate(&params),
+            "provider.delete" => self.provider_delete(&params),
+            "provider.list" => self.provider_list(),
+            "provider.save" => self.provider_save(&params),
             "session.attach" => self.session_attach(&params),
             "session.create" => self.session_create(conn, &params),
             "session.cwd" => self.session_cwd(&params),
@@ -596,6 +600,63 @@ impl Dispatcher {
             .start_update(conn.conn(), &group, &name)
             .map_err(|err| RpcError::new(code::INVALID_PARAMS, err.to_string()))?;
         Ok(json!({"job_id": job_id}))
+    }
+
+    fn provider_error(err: crate::providers::ProviderError) -> RpcError {
+        match err {
+            crate::providers::ProviderError::Invalid(message) => {
+                RpcError::new(code::INVALID_PARAMS, message)
+            }
+            other => RpcError::new(code::INTERNAL_ERROR, other.to_string()),
+        }
+    }
+
+    fn provider_list(&self) -> Result<Value, RpcError> {
+        let list = self.manager.provider_list().map_err(Self::provider_error)?;
+        Ok(json!(list))
+    }
+
+    fn provider_save(&self, params: &Value) -> Result<Value, RpcError> {
+        let profile: sa_paths::ProviderProfile = serde_json::from_value(
+            params
+                .get("profile")
+                .cloned()
+                .unwrap_or_else(|| params.clone()),
+        )
+        .map_err(|err| {
+            RpcError::new(code::INVALID_PARAMS, format!("bad provider profile: {err}"))
+        })?;
+        let list = self
+            .manager
+            .save_provider(profile)
+            .map_err(Self::provider_error)?;
+        Ok(json!(list))
+    }
+
+    fn provider_delete(&self, params: &Value) -> Result<Value, RpcError> {
+        let id = params
+            .get("id")
+            .or_else(|| params.get("name"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| RpcError::new(code::INVALID_PARAMS, "provider id required"))?;
+        let list = self
+            .manager
+            .delete_provider(id)
+            .map_err(Self::provider_error)?;
+        Ok(json!(list))
+    }
+
+    fn provider_activate(&self, params: &Value) -> Result<Value, RpcError> {
+        let id = params
+            .get("id")
+            .or_else(|| params.get("name"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| RpcError::new(code::INVALID_PARAMS, "provider id required"))?;
+        let list = self
+            .manager
+            .activate_provider(id)
+            .map_err(Self::provider_error)?;
+        Ok(json!(list))
     }
 
     fn project_group_delete(&self, params: &Value) -> Result<Value, RpcError> {

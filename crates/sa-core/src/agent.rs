@@ -366,7 +366,10 @@ impl Agent {
             spill_dir: request.spill_dir.clone(),
         };
 
-        let model = self.provider.model(&request.model);
+        let model = self
+            .provider
+            .model(&request.model)
+            .map_err(AgentError::Llm)?;
         let mut builder = AgentBuilder::new(model)
             .preamble(system.text())
             .add_hook(hook);

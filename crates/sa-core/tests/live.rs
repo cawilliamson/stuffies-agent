@@ -13,14 +13,17 @@
 
 use rig_core::completion::message::ToolName;
 use rig_core::completion::{AssistantContent, CompletionRequest, Message, ToolDefinition};
-use sa_core::llm::{OpenAiProvider, Provider};
+use sa_core::llm::{Provider, RigProvider};
 use serde_json::json;
 
 #[tokio::test]
 #[ignore = "needs OPENAI_API_TOKEN; run with --ignored"]
 async fn the_provider_streams_an_answer() {
-    let provider = OpenAiProvider::from_env().expect("credentials");
-    let model = provider.model(&std::env::var("SA_MODEL").unwrap_or_default());
+    let config = sa_paths::AppConfig::load().expect("config");
+    let profile = config.active_profile().expect("provider profile");
+    let provider = RigProvider::from_profile(profile, std::time::Duration::from_secs(60))
+        .expect("credentials");
+    let model = provider.model(&profile.model).expect("model");
     let request =
         CompletionRequest::new(Message::user("Reply with exactly the word: hello")).max_tokens(64);
     let response = model.call(request).await.expect("completion");
@@ -39,9 +42,12 @@ async fn the_provider_streams_an_answer() {
 #[tokio::test]
 #[ignore = "needs OPENAI_API_TOKEN; run with --ignored"]
 async fn a_tool_call_and_its_result_round_trip() {
-    let provider = OpenAiProvider::from_env().expect("credentials");
-    let model_id = std::env::var("SA_MODEL").unwrap_or_default();
-    let model = provider.model(&model_id);
+    let config = sa_paths::AppConfig::load().expect("config");
+    let profile = config.active_profile().expect("provider profile");
+    let provider = RigProvider::from_profile(profile, std::time::Duration::from_secs(60))
+        .expect("credentials");
+    let model_id = profile.model.clone();
+    let model = provider.model(&model_id).expect("model");
     let tools = vec![ToolDefinition::new(
         ToolName::new("read").expect("name"),
         "Read a file as text.",
@@ -116,7 +122,10 @@ async fn a_tool_call_and_its_result_round_trip() {
 #[tokio::test]
 #[ignore = "needs OPENAI_API_TOKEN; run with --ignored"]
 async fn the_catalog_is_read_from_the_endpoint() {
-    let provider = OpenAiProvider::from_env().expect("credentials");
+    let config = sa_paths::AppConfig::load().expect("config");
+    let profile = config.active_profile().expect("provider profile");
+    let provider = RigProvider::from_profile(profile, std::time::Duration::from_secs(60))
+        .expect("credentials");
     let models = provider.list_models().await.expect("catalog");
     assert!(!models.is_empty(), "the endpoint must list a model");
     eprintln!("catalog: {models:?}");

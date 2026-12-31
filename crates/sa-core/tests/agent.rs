@@ -168,11 +168,14 @@ impl Provider for StalledProvider {
     fn model(
         &self,
         model: &str,
-    ) -> sa_core::rig_core::DynModel<sa_core::rig_core::operation::Completion> {
+    ) -> Result<
+        sa_core::rig_core::DynModel<sa_core::rig_core::operation::Completion>,
+        sa_core::llm::LlmError,
+    > {
         let (tx, rx) = tokio::sync::mpsc::channel(4);
         // leaked so the channel stays open: the stream simply stalls.
         let _leaked = Box::leak(Box::new(tx));
-        model_from_receiver(model, rx)
+        Ok(model_from_receiver(model, rx))
     }
 }
 
@@ -1068,13 +1071,16 @@ async fn a_cancelled_turn_records_what_it_had_written() {
         fn model(
             &self,
             model: &str,
-        ) -> sa_core::rig_core::DynModel<sa_core::rig_core::operation::Completion> {
+        ) -> Result<
+            sa_core::rig_core::DynModel<sa_core::rig_core::operation::Completion>,
+            sa_core::llm::LlmError,
+        > {
             let (tx, rx) = tokio::sync::mpsc::channel(8);
             tokio::spawn(async move {
                 tx.send(text("an old")).await.unwrap_or(());
                 std::future::pending::<()>().await;
             });
-            model_from_receiver(model, rx)
+            Ok(model_from_receiver(model, rx))
         }
     }
 

@@ -13,6 +13,7 @@ use sa_core::dispatcher::Dispatcher;
 use sa_core::llm::Provider;
 use sa_core::manager::{Manager, ManagerConfig};
 use sa_core::peer;
+use sa_core::providers::ProviderRegistry;
 use sa_core::store::Store;
 use sa_proto::error::{code, RpcError};
 
@@ -22,7 +23,7 @@ use sa_proto::error::{code, RpcError};
 pub struct Config {
     /// the directory holding the socket, `$XDG_RUNTIME_DIR/stuffies-agent`.
     pub runtime_dir: PathBuf,
-    /// the socket path, `SA_SOCKET` overriding it.
+    /// the socket path from the managed config, or the runtime directory's default.
     pub socket_path: PathBuf,
     /// the state directory, `$XDG_STATE_HOME/stuffies-agent`.
     pub state_dir: PathBuf,
@@ -34,12 +35,12 @@ pub struct Config {
     pub host_fingerprint: String,
     /// the deadline in seconds for one turn.
     pub turn_timeout_secs: u64,
-    /// the deadline in seconds for one tool call, `SA_TOOL_TIMEOUT`. a call that runs past
-    /// it is stopped and the timeout returned to the model, so the turn carries on.
+    /// the deadline in seconds for one tool call. a call that runs past it is stopped and
+    /// the timeout returned to the model, so the turn carries on.
     pub tool_timeout_secs: u64,
     /// the deadline in seconds for an auxiliary model call.
     pub aux_budget_secs: u64,
-    /// the tcp address the encrypted listener binds, `SA_LISTEN`. none means unix socket only.
+    /// the tcp address the encrypted listener binds. none means unix socket only.
     pub listen: Option<SocketAddr>,
     /// this daemon's device identity key.
     pub identity_path: PathBuf,
@@ -49,41 +50,58 @@ pub struct Config {
     pub projects_dir: PathBuf,
     /// the root context and skills are read from.
     pub context_dir: PathBuf,
+    /// the cap on output tokens per model call.
+    pub max_tokens: Option<u64>,
+    /// the endpoint `web_search` queries.
+    pub web_search_endpoint: String,
+    /// whether web fetch may reach loopback and private addresses.
+    pub web_allow_local_fetch: bool,
+    /// the shell `/term` opens.
+    pub shell: String,
+    /// the workspace verification gate, when configured.
+    pub gate: Option<sa_core::manager::Gate>,
+    /// how long an http request to a provider may wait.
+    pub http_timeout_secs: u64,
+    /// managed config and its file path, when the daemon owns the provider registry.
+    pub provider_config: Option<(sa_paths::AppConfig, PathBuf)>,
 }
 
 impl Config {
-    /// the daemon-wide store. sessions record their own `cwd`. nothing is written into a
-    /// workspace: per-workspace config lives under `$XDG_CONFIG_HOME/sa/workspaces/`.
+    /// the config a daemon loads from the managed file, keeping the file path so the
+    /// provider manager can write profile changes back to it.
     #[must_use]
-    pub fn from_env() -> Self {
-        let runtime_dir = sa_paths::default_runtime_dir();
-        let state_dir = sa_paths::state_dir();
-        let socket_path = std::env::var_os("SA_SOCKET")
-            .map_or_else(|| runtime_dir.join(sa_paths::SOCKET_FILE), PathBuf::from);
+    pub fn from_app(config: sa_paths::AppConfig, path: PathBuf) -> Self {
+        let runtime_dir = config.runtime_dir();
+        let state_dir = config.state_dir();
+        let daemon = &config.daemon;
+        let gate = (!daemon.gate_command.trim().is_empty()).then(|| {
+            sa_core::manager::Gate::new(daemon.gate_command.trim(), daemon.gate_ok.trim())
+        });
         Self {
             db_path: state_dir.join("sa.db"),
-            model: std::env::var("SA_MODEL").unwrap_or_default(),
+            model: config
+                .active_profile()
+                .map(|profile| profile.model.clone())
+                .unwrap_or_default(),
             host_fingerprint: host_fingerprint(&state_dir),
-            turn_timeout_secs: std::env::var("SA_TURN_TIMEOUT")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(1800),
-            tool_timeout_secs: std::env::var("SA_TOOL_TIMEOUT")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(600),
-            aux_budget_secs: std::env::var("SA_AUX_BUDGET")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(20),
+            turn_timeout_secs: daemon.turn_timeout_secs,
+            tool_timeout_secs: daemon.tool_timeout_secs,
+            aux_budget_secs: daemon.aux_budget_secs,
             runtime_dir,
-            socket_path,
-            state_dir,
-            listen: std::env::var("SA_LISTEN").ok().and_then(|v| v.parse().ok()),
-            identity_path: sa_paths::identity_path(),
-            allowlist_path: allowlist_path(),
-            projects_dir: sa_paths::projects_dir(),
-            context_dir: sa_paths::context_dir(),
+            socket_path: config.socket_path(),
+            state_dir: config.state_dir(),
+            listen: daemon.listen,
+            identity_path: config.state_dir().join("identity.key"),
+            allowlist_path: sa_paths::config_dir().join("authorized_devices"),
+            projects_dir: config.projects_dir(),
+            context_dir: config.context_dir(),
+            max_tokens: daemon.max_tokens,
+            web_search_endpoint: config.web.search_endpoint.clone(),
+            web_allow_local_fetch: config.web.allow_local_fetch,
+            shell: daemon.shell.clone(),
+            gate,
+            http_timeout_secs: daemon.http_timeout_secs.max(1),
+            provider_config: Some((config, path)),
         }
     }
 
@@ -108,6 +126,13 @@ impl Config {
             projects_dir: PathBuf::from("/"),
             context_dir: root.join("context"),
             state_dir,
+            max_tokens: None,
+            web_search_endpoint: sa_paths::WebConfig::default().search_endpoint,
+            web_allow_local_fetch: false,
+            shell: sa_paths::DaemonConfig::default().shell,
+            gate: None,
+            http_timeout_secs: sa_paths::DEFAULT_HTTP_TIMEOUT_SECS,
+            provider_config: None,
         }
     }
 }
@@ -157,23 +182,6 @@ fn own_fingerprint(state_dir: &Path) -> std::io::Result<String> {
     Ok(host_fingerprint(state_dir))
 }
 
-/// the workspace gate, when the operator names one.
-///
-/// `SA_GATE_COMMAND` is the check to run, `SA_GATE_OK` the line it prints when it passed.
-/// unset means this deployment has no gate, which is the honest answer for a daemon serving
-/// repositories whose verification command it does not know.
-fn gate_from_env() -> Option<sa_core::manager::Gate> {
-    let command = std::env::var("SA_GATE_COMMAND").ok()?;
-    let command = command.trim().to_owned();
-    if command.is_empty() {
-        return None;
-    }
-    Some(sa_core::manager::Gate::new(
-        command,
-        std::env::var("SA_GATE_OK").unwrap_or_else(|_| "gate: ok".to_owned()),
-    ))
-}
-
 /// why the daemon could not start or serve.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -187,6 +195,9 @@ pub enum DaemonError {
     /// the manager refused the operation.
     #[error("manager: {0}")]
     Manager(#[from] sa_core::manager::ManagerError),
+    /// the managed configuration was invalid.
+    #[error("config: {0}")]
+    Config(String),
 }
 
 /// everything a daemon needs before it accepts a connection.
@@ -195,102 +206,169 @@ struct Host {
     manager: Arc<Manager>,
 }
 
-/// builds the model catalog, the mcp servers, the language servers and the manager.
-///
-/// `store` is where sessions live: the database in the state directory.
-async fn host(
+/// the provider the daemon runs turns on, its shared model catalog and the registry when the
+/// managed config owns it.
+async fn provider_state(
+    cfg: &Config,
+    explicit: Option<Arc<dyn Provider>>,
+) -> Result<
+    (
+        Arc<dyn Provider>,
+        Arc<std::sync::Mutex<Vec<sa_core::llm::ModelInfo>>>,
+        Option<Arc<ProviderRegistry>>,
+    ),
+    DaemonError,
+> {
+    if let Some((app_config, config_path)) = &cfg.provider_config {
+        let registry = Arc::new(ProviderRegistry::new(
+            app_config.clone(),
+            config_path.clone(),
+            std::time::Duration::from_secs(cfg.http_timeout_secs.max(1)),
+        ));
+        let models = registry.models();
+        startup_discovery(&registry, &models).await;
+        let provider = Arc::clone(&registry) as Arc<dyn Provider>;
+        return Ok((provider, models, Some(registry)));
+    }
+    let provider = explicit.ok_or_else(|| {
+        DaemonError::Config("no provider supplied and no managed config loaded".to_owned())
+    })?;
+    let (provider, models) = legacy_provider_state(cfg, provider).await;
+    Ok((provider, models, None))
+}
+
+/// discovers the managed provider's model catalog at start: three blocking attempts when the
+/// catalog is empty, then a background retry; a pinned model seeds the catalog and discovery
+/// refreshes it in the background.
+async fn startup_discovery(
+    registry: &Arc<ProviderRegistry>,
+    models: &Arc<std::sync::Mutex<Vec<sa_core::llm::ModelInfo>>>,
+) {
+    let empty = models.lock().map_or(true, |found| found.is_empty());
+    if !empty {
+        registry.spawn_discovery();
+        return;
+    }
+    for attempt in 1..=3 {
+        match registry.discover().await {
+            Ok(count) if count > 0 => break,
+            Ok(_) => tracing::debug!(attempt, "provider reported no models"),
+            Err(err) => tracing::debug!(attempt, %err, "provider discovery failed"),
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
+    if models.lock().map_or(true, |found| found.is_empty()) {
+        let registry = Arc::clone(registry);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+                if registry.discover().await.unwrap_or(0) > 0 {
+                    return;
+                }
+            }
+        });
+    }
+}
+
+/// the explicit provider a scenario or test hands the daemon, with its catalog kept in step.
+async fn legacy_provider_state(
     cfg: &Config,
     provider: Arc<dyn Provider>,
-    store: Store,
-) -> Result<Host, DaemonError> {
-    std::fs::create_dir_all(&cfg.state_dir)?;
+) -> (
+    Arc<dyn Provider>,
+    Arc<std::sync::Mutex<Vec<sa_core::llm::ModelInfo>>>,
+) {
+    let mut discovered = legacy_discover(cfg, &provider).await;
+    let levels = sa_core::llm::effort_levels();
+    let default_effort = Some(sa_core::llm::DEFAULT_EFFORT_LEVEL.to_owned());
+    for model in &mut discovered {
+        model.effort_levels.clone_from(&levels);
+        model.default_effort.clone_from(&default_effort);
+    }
+    let models: Arc<std::sync::Mutex<Vec<sa_core::llm::ModelInfo>>> =
+        Arc::new(std::sync::Mutex::new(discovered));
+    if models.lock().map_or(true, |found| found.is_empty()) {
+        spawn_legacy_discovery(provider.clone(), models.clone());
+    }
+    (provider, models)
+}
 
-    // ask the endpoint what it serves rather than inventing a name. if it cannot answer
-    // yet, keep asking in the background: the bar simply omits the area until it can.
-    let mut discovered = Vec::new();
+/// the explicit provider's model list at startup, with the pinned model first.
+async fn legacy_discover(
+    cfg: &Config,
+    provider: &Arc<dyn Provider>,
+) -> Vec<sa_core::llm::ModelInfo> {
     if cfg.model.trim().is_empty() {
         for attempt in 1..=3 {
             match provider.list_models().await {
-                Ok(models) if !models.is_empty() => {
-                    if let Some(first) = models.first() {
-                        tracing::info!(
-                            models = models.len(),
-                            model = %first.id,
-                            context_limit = ?first.context_limit,
-                            "resolved models from the endpoint"
-                        );
-                    }
-                    discovered = models;
-                    break;
-                }
+                Ok(models) if !models.is_empty() => return models,
                 Ok(_) => tracing::debug!(attempt, "endpoint reported no models"),
                 Err(err) => tracing::debug!(attempt, %err, "model discovery failed"),
             }
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         }
+        return Vec::new();
+    }
+    let pinned = cfg.model.clone();
+    let catalog = provider.list_models().await.unwrap_or_default();
+    if catalog.is_empty() {
+        return vec![sa_core::llm::ModelInfo::new(pinned, None, Vec::new())];
+    }
+    let at = catalog
+        .iter()
+        .position(|model| model.id == pinned)
+        .unwrap_or(0);
+    let mut ordered = catalog;
+    if ordered.get(at).is_some_and(|model| model.id == pinned) {
+        let chosen = ordered.remove(at);
+        ordered.insert(0, chosen);
     } else {
-        // a pinned model is the default, not the whole catalog: the endpoint's other models
-        // stay selectable. keep the pin first and, when the endpoint does not list it, keep
-        // it as the only known entry rather than inventing a window for it.
-        let pinned = cfg.model.clone();
-        let catalog = provider.list_models().await.unwrap_or_default();
-        if catalog.is_empty() {
-            discovered.push(sa_core::llm::ModelInfo::new(pinned, None, Vec::new()));
-        } else {
-            let at = catalog
-                .iter()
-                .position(|model| model.id == pinned)
-                .unwrap_or(0);
-            let mut ordered = catalog;
-            if ordered.get(at).is_some_and(|model| model.id == pinned) {
-                let chosen = ordered.remove(at);
-                ordered.insert(0, chosen);
-            } else {
-                ordered.insert(0, sa_core::llm::ModelInfo::new(pinned, None, Vec::new()));
-            }
-            discovered = ordered;
-        }
+        ordered.insert(0, sa_core::llm::ModelInfo::new(pinned, None, Vec::new()));
     }
+    ordered
+}
 
-    // effort levels and their scores are fixed by the protocol table, not discovered.
-    let levels = sa_core::llm::effort_levels();
-    let default_effort = Some(sa_core::llm::DEFAULT_EFFORT_LEVEL.to_owned());
-    for model in &mut discovered {
-        model.effort_levels = levels.clone();
-        model.default_effort.clone_from(&default_effort);
-    }
-
-    let models: Arc<std::sync::Mutex<Vec<sa_core::llm::ModelInfo>>> =
-        Arc::new(std::sync::Mutex::new(discovered));
-
-    if models.lock().map_or(true, |m| m.is_empty()) {
-        let slot = Arc::clone(&models);
-        let provider = Arc::clone(&provider);
-        tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(std::time::Duration::from_secs(20)).await;
-                if let Ok(mut found) = provider.list_models().await {
-                    if let Some(first) = found.first() {
-                        tracing::info!(
-                            model = %first.id,
-                            context_limit = ?first.context_limit,
-                            "resolved model from the endpoint"
-                        );
-                        let levels = sa_core::llm::effort_levels();
-                        let default_effort = Some(sa_core::llm::DEFAULT_EFFORT_LEVEL.to_owned());
-                        for model in &mut found {
-                            model.effort_levels = levels.clone();
-                            model.default_effort.clone_from(&default_effort);
-                        }
-                        if let Ok(mut guard) = slot.lock() {
-                            *guard = found;
-                        }
-                        return;
+/// keeps asking an unreachable explicit provider for its catalog.
+fn spawn_legacy_discovery(
+    provider: Arc<dyn Provider>,
+    slot: Arc<std::sync::Mutex<Vec<sa_core::llm::ModelInfo>>>,
+) {
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+            if let Ok(mut found) = provider.list_models().await {
+                if let Some(first) = found.first() {
+                    tracing::info!(
+                        model = %first.id,
+                        context_limit = ?first.context_limit,
+                        "resolved model from the endpoint"
+                    );
+                    let levels = sa_core::llm::effort_levels();
+                    let default_effort = Some(sa_core::llm::DEFAULT_EFFORT_LEVEL.to_owned());
+                    for model in &mut found {
+                        model.effort_levels.clone_from(&levels);
+                        model.default_effort.clone_from(&default_effort);
                     }
+                    if let Ok(mut guard) = slot.lock() {
+                        *guard = found;
+                    }
+                    return;
                 }
             }
-        });
-    }
+        }
+    });
+}
+
+/// builds the model catalog, the mcp servers, the language servers and the manager.
+///
+/// `store` is where sessions live: the database in the state directory.
+async fn host(
+    cfg: &Config,
+    provider: Option<Arc<dyn Provider>>,
+    store: Store,
+) -> Result<Host, DaemonError> {
+    std::fs::create_dir_all(&cfg.state_dir)?;
+    let (provider, models, providers) = provider_state(cfg, provider).await?;
 
     // mcp servers are reached once, for the daemon's lifetime, so a turn never pays for a
     // server start. a server that fails is reported and the rest still work.
@@ -312,29 +390,33 @@ async fn host(
     // that never touches a project pays nothing for them.
     let lsp = Arc::new(sa_core::lsp::Hub::new());
 
-    let manager = Arc::new(Manager::new(
-        store,
-        Arc::new(
-            ManagerConfig::new(cfg.host_fingerprint.clone(), provider)
-                .with_max_tokens(
-                    std::env::var("SA_MAX_TOKENS")
-                        .ok()
-                        .and_then(|v| v.parse().ok()),
-                )
-                .with_lock_dir(cfg.runtime_dir.join("locks"))
-                .with_checkpoint_dir(cfg.state_dir.join("checkpoints"))
-                .with_spill_dir(cfg.state_dir.join("spill"))
-                .with_projects_dir(cfg.projects_dir.clone())
-                .with_context_dir(cfg.context_dir.clone())
-                .with_turn_timeout_secs(cfg.turn_timeout_secs)
-                .with_tool_timeout_secs(cfg.tool_timeout_secs)
-                .with_aux_budget_secs(cfg.aux_budget_secs)
-                .with_models(models)
-                .with_mcp(mcp)
-                .with_lsp(lsp)
-                .with_gate(gate_from_env()),
-        ),
-    ));
+    let mut manager_config = ManagerConfig::new(cfg.host_fingerprint.clone(), provider)
+        .with_max_tokens(cfg.max_tokens)
+        .with_lock_dir(cfg.runtime_dir.join("locks"))
+        .with_checkpoint_dir(cfg.state_dir.join("checkpoints"))
+        .with_spill_dir(cfg.state_dir.join("spill"))
+        .with_projects_dir(cfg.projects_dir.clone())
+        .with_context_dir(cfg.context_dir.clone())
+        .with_turn_timeout_secs(cfg.turn_timeout_secs)
+        .with_tool_timeout_secs(cfg.tool_timeout_secs)
+        .with_aux_budget_secs(cfg.aux_budget_secs)
+        .with_models(models)
+        .with_mcp(mcp)
+        .with_lsp(lsp)
+        .with_web(
+            cfg.web_search_endpoint.clone(),
+            if cfg.web_allow_local_fetch {
+                sa_core::web::LocalNetwork::Allowed
+            } else {
+                sa_core::web::LocalNetwork::Denied
+            },
+        )
+        .with_shell(cfg.shell.clone())
+        .with_gate(cfg.gate.clone());
+    if let Some(registry) = providers {
+        manager_config = manager_config.with_providers(registry);
+    }
+    let manager = Arc::new(Manager::new(store, Arc::new(manager_config)));
 
     // a checkpoint nothing will restore is a leak. expire them at startup rather than on a
     // timer: a daemon that is not running has nothing to expire on behalf of.
@@ -361,7 +443,7 @@ async fn host(
 /// runs the daemon until `shutdown` resolves.
 pub async fn run(
     mut cfg: Config,
-    provider: Arc<dyn Provider>,
+    provider: Option<Arc<dyn Provider>>,
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), DaemonError> {
     socket::prepare_runtime_dir(&cfg.runtime_dir)?;

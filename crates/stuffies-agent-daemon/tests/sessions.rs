@@ -333,11 +333,14 @@ impl Provider for HangingProvider {
     fn model(
         &self,
         model: &str,
-    ) -> sa_core::rig_core::DynModel<sa_core::rig_core::operation::Completion> {
+    ) -> Result<
+        sa_core::rig_core::DynModel<sa_core::rig_core::operation::Completion>,
+        sa_core::llm::LlmError,
+    > {
         let (tx, rx) = tokio::sync::mpsc::channel(1);
         // the sender is leaked so the channel never closes: the stream simply stalls.
         let _leaked = Box::leak(Box::new(tx));
-        model_from_receiver(model, rx)
+        Ok(model_from_receiver(model, rx))
     }
 }
 
@@ -375,12 +378,15 @@ impl Provider for ToolThenHang {
     fn model(
         &self,
         model: &str,
-    ) -> sa_core::rig_core::DynModel<sa_core::rig_core::operation::Completion> {
+    ) -> Result<
+        sa_core::rig_core::DynModel<sa_core::rig_core::operation::Completion>,
+        sa_core::llm::LlmError,
+    > {
         let (tx, rx) = tokio::sync::mpsc::channel(4);
         if self.asked.swap(true, std::sync::atomic::Ordering::SeqCst) {
             // leaked, so the channel never closes and the second round-trip stalls.
             let _leaked = Box::leak(Box::new(tx));
-            return model_from_receiver(model, rx);
+            return Ok(model_from_receiver(model, rx));
         }
         tx.try_send(tool_call(
             "c1",
@@ -389,7 +395,7 @@ impl Provider for ToolThenHang {
         ))
         .unwrap_or(());
         tx.try_send(done("tool_calls", 1, 1, 0)).unwrap_or(());
-        model_from_receiver(model, rx)
+        Ok(model_from_receiver(model, rx))
     }
 }
 

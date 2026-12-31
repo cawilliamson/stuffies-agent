@@ -30,6 +30,9 @@ pub enum LlmError {
     /// no api key or endpoint was configured.
     #[error("no credentials configured: {0}")]
     NoCredentials(String),
+    /// the provider configuration was invalid.
+    #[error("config: {0}")]
+    Config(String),
     /// the provider closed the stream before a completion arrived.
     #[error("provider closed the stream without a completion")]
     Truncated,
@@ -292,7 +295,10 @@ fn advertised_context(model: &Value) -> Option<u64> {
 /// a model endpoint: the rig completion model for a model id, plus discovery.
 pub trait Provider: Send + Sync {
     /// the rig completion model for `model`, ready for a run or a compaction call.
-    fn model(&self, model: &str) -> rig_core::DynModel<rig_core::operation::Completion>;
+    fn model(
+        &self,
+        model: &str,
+    ) -> Result<rig_core::DynModel<rig_core::operation::Completion>, LlmError>;
 
     /// the models the endpoint actually serves. empty when unknown.
     fn list_models(&self) -> ModelsFuture<'_> {
@@ -300,57 +306,209 @@ pub trait Provider: Send + Sync {
     }
 }
 
-/// talks to any openai-compatible chat completions endpoint, through rig's provider.
-///
-/// the wire work — sse framing, tool-call deltas, retries and reasoning fields — is rig's
-/// client and wire. the one exception is the model listing, whose advertised context
-/// window rig drops (see `list_models`).
-pub struct OpenAiProvider {
-    client: rig_core::providers::openai::OpenAI,
-    /// the same endpoint over plain http, for the one read rig's typed listing cannot make:
-    /// the fields a given server names its own way.
-    http: wreq::Client,
+/// one provider selection this build's rig knows, for the operator to choose.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[non_exhaustive]
+pub struct SupportedProvider {
+    /// the canonical `vendor/format` selection.
+    pub selection: String,
+    /// the vendor name.
+    pub vendor: String,
+    /// the protocol family: `openai`, `anthropic` or `gemini`.
+    pub format: String,
+    /// the environment variables rig reads the key from, in order.
+    pub api_key_envs: Vec<String>,
+    /// whether the provider requires a credential.
+    pub requires_credential: bool,
+    /// the provider's default base url.
+    pub default_base_url: String,
+}
+
+/// every provider selection this build registers with rig, sorted by selection.
+#[must_use]
+pub fn supported_providers() -> Vec<SupportedProvider> {
+    let mut out: Vec<SupportedProvider> = rig_core::providers::registry::ProviderId::all()
+        .map(|id| {
+            let default_base_url = id
+                .config("")
+                .map(|config| config.base_url().to_owned())
+                .unwrap_or_default();
+            SupportedProvider {
+                selection: id.to_string(),
+                vendor: id.vendor().to_owned(),
+                format: id
+                    .format()
+                    .map(|format| format.as_str().to_owned())
+                    .unwrap_or_default(),
+                api_key_envs: id.api_key_envs().into_iter().map(str::to_owned).collect(),
+                requires_credential: id.requires_credential(),
+                default_base_url,
+            }
+        })
+        .collect();
+    out.sort_by(|left, right| left.selection.cmp(&right.selection));
+    out
+}
+
+/// the api key for a profile: from the file `token_file` names when set, otherwise from the
+/// profile's `api_key_env`, otherwise from the provider's own environment variables.
+pub fn credential_from_profile(profile: &sa_paths::ProviderProfile) -> Result<String, LlmError> {
+    let selection = profile.selection();
+    let id = rig_core::providers::registry::ProviderId::resolve(&selection)
+        .map_err(|err| LlmError::Config(format!("{selection}: {err}")))?;
+    let token_file = profile.token_file.trim();
+    if !token_file.is_empty() {
+        let raw = std::fs::read_to_string(token_file)
+            .map_err(|err| LlmError::NoCredentials(format!("{token_file}: {err}")))?;
+        return token_from_file(&raw)
+            .ok_or_else(|| LlmError::NoCredentials(format!("{token_file}: not a token file")));
+    }
+    let mut tried: Vec<String> = Vec::new();
+    if profile.api_key_env.trim().is_empty() {
+        tried.extend(id.api_key_envs().into_iter().map(str::to_owned));
+        if id.vendor() == "openai" {
+            // the api key variables the daemon accepted before providers became managed.
+            for legacy in ["OPENAI_API_TOKEN", "VLLM_API_KEY"] {
+                if !tried.iter().any(|name| name == legacy) {
+                    tried.push(legacy.to_owned());
+                }
+            }
+        }
+    } else {
+        tried.push(profile.api_key_env.trim().to_owned());
+    }
+    for name in &tried {
+        if let Ok(token) = std::env::var(name) {
+            let token = token.trim().to_owned();
+            if !token.is_empty() {
+                return Ok(token);
+            }
+        }
+    }
+    if id.requires_credential() {
+        return Err(LlmError::NoCredentials(format!(
+            "{selection}: set {} or configure a token file",
+            tried.join(" or ")
+        )));
+    }
+    Ok(String::new())
+}
+
+/// a provider backed by rig's own provider registry: every openai-, anthropic- and
+/// gemini-shaped provider rig supports, with the profile's endpoint and typed options.
+pub struct RigProvider {
+    config: rig_core::providers::registry::ProviderConfig,
+    id: rig_core::providers::registry::ProviderId,
+    http: rig_core::http_client::DynHttpClient,
+    raw_http: wreq::Client,
     endpoint: String,
     api_key: String,
 }
 
-impl OpenAiProvider {
-    /// a provider against `endpoint` using `api_key`.
+impl RigProvider {
+    /// a provider against an openai-compatible `endpoint` using `api_key`, for tests and
+    /// bootstrap callers that already hold both.
     pub fn new(endpoint: impl Into<String>, api_key: impl Into<String>) -> Result<Self, LlmError> {
         let endpoint = endpoint.into();
         let api_key = api_key.into();
+        let id = rig_core::providers::registry::ProviderId::new(
+            "openai",
+            rig_core::providers::registry::Format::OpenAi,
+        )
+        .ok_or_else(|| LlmError::Config("openai is not a registered provider".to_owned()))?;
         let mut config = rig_core::providers::openai::OpenAIConfig::new(api_key.clone());
         config.base_url = endpoint.trim_end_matches('/').to_owned();
-        let http = wreq::Client::builder()
-            .timeout(HTTP_TIMEOUT)
+        config.route = Some(rig_core::providers::openai::Route::Chat);
+        Self::build(
+            rig_core::providers::registry::ProviderConfig::OpenAi(config),
+            &id,
+            endpoint,
+            api_key,
+            HTTP_TIMEOUT,
+        )
+    }
+
+    /// a provider built from one managed profile.
+    pub fn from_profile(
+        profile: &sa_paths::ProviderProfile,
+        http_timeout: std::time::Duration,
+    ) -> Result<Self, LlmError> {
+        let selection = profile.selection();
+        let id = rig_core::providers::registry::ProviderId::resolve(&selection)
+            .map_err(|err| LlmError::Config(format!("{selection}: {err}")))?;
+        if !id.is_registered() {
+            return Err(LlmError::Config(format!(
+                "{selection}: rig cannot configure this catalog-only provider"
+            )));
+        }
+        let api_key = credential_from_profile(profile)?;
+        let mut config = id
+            .config(api_key.clone())
+            .ok_or_else(|| LlmError::Config(format!("{selection}: no provider configuration")))?;
+        let base_url = profile.base_url.trim();
+        if !base_url.is_empty() {
+            let parsed = url::Url::parse(base_url)
+                .map_err(|err| LlmError::Config(format!("base url {base_url}: {err}")))?;
+            if !matches!(parsed.scheme(), "http" | "https") {
+                return Err(LlmError::Config(format!(
+                    "base url {base_url}: only http and https are supported"
+                )));
+            }
+            config = config.with_base_url(base_url);
+        }
+        config = apply_profile_options(config, profile)?;
+        let endpoint = config.base_url().trim_end_matches('/').to_owned();
+        Self::build(config, &id, endpoint, api_key, http_timeout)
+    }
+
+    fn build(
+        config: rig_core::providers::registry::ProviderConfig,
+        id: &rig_core::providers::registry::ProviderId,
+        endpoint: String,
+        api_key: String,
+        http_timeout: std::time::Duration,
+    ) -> Result<Self, LlmError> {
+        let raw_http = wreq::Client::builder()
+            .timeout(http_timeout)
             .build()
             .map_err(|err| LlmError::Http(err.to_string()))?;
         Ok(Self {
-            client: config.client(),
-            http,
+            config,
+            id: *id,
+            http: rig_reqwest::shared(),
+            raw_http,
             endpoint,
             api_key,
         })
     }
 
-    /// reads `OPENAI_API_ENDPOINT` and the token from the environment.
-    ///
-    /// the token comes from `OPENAI_API_TOKEN`, or from the file `SA_TOKEN_FILE` names. a
-    /// file is what a secret manager hands over, and reading it here means whatever starts
-    /// the daemon needs no `sed` to take the value back out of it.
-    pub fn from_env() -> Result<Self, LlmError> {
-        let endpoint = std::env::var("OPENAI_API_ENDPOINT")
-            .unwrap_or_else(|_| "https://api.openai.com/v1".to_owned());
-        Self::new(endpoint, token_from_env()?)
+    /// the models the endpoint serves, read from the raw payload for openai-shaped providers:
+    /// rig's typed listing keeps the ids but drops `max_model_len`, which is the only field a
+    /// vllm-backed gateway reports the window in. other families read rig's built-in catalog.
+    pub async fn list_models(&self) -> Result<Vec<ModelInfo>, LlmError> {
+        if self.id.format() == Some(rig_core::providers::registry::Format::OpenAi) {
+            return self.list_openai_models().await;
+        }
+        let catalog = rig_core::catalog::Catalog::builtin();
+        let levels = effort_levels();
+        let default_effort = Some(DEFAULT_EFFORT_LEVEL.to_owned());
+        let models: Vec<ModelInfo> = catalog
+            .iter()
+            .filter(|spec| spec.provider == self.id || spec.provider.vendor() == self.id.vendor())
+            .map(|spec| ModelInfo {
+                id: spec.id.clone(),
+                context_limit: spec.context_window.map(u64::from),
+                effort_levels: levels.clone(),
+                default_effort: default_effort.clone(),
+            })
+            .collect();
+        Ok(models)
     }
 
-    /// the models the endpoint serves, read from the raw payload: rig's typed listing keeps
-    /// the ids but drops `max_model_len`, which is the only field a vllm-backed gateway
-    /// reports the window in, and a window no client can see is one the bar cannot draw.
-    pub async fn list_models(&self) -> Result<Vec<ModelInfo>, LlmError> {
+    async fn list_openai_models(&self) -> Result<Vec<ModelInfo>, LlmError> {
         let url = format!("{}/models", self.endpoint.trim_end_matches('/'));
         let response = self
-            .http
+            .raw_http
             .get(&url)
             .bearer_auth(&self.api_key)
             .send()
@@ -388,6 +546,63 @@ impl OpenAiProvider {
     }
 }
 
+/// applies a profile's typed provider options to the preset rig built from its selection.
+fn apply_profile_options(
+    mut config: rig_core::providers::registry::ProviderConfig,
+    profile: &sa_paths::ProviderProfile,
+) -> Result<rig_core::providers::registry::ProviderConfig, LlmError> {
+    match &mut config {
+        rig_core::providers::registry::ProviderConfig::OpenAi(openai) => {
+            let route = profile.route.trim().to_ascii_lowercase();
+            match route.as_str() {
+                "" => {}
+                "chat" => openai.route = Some(rig_core::providers::openai::Route::Chat),
+                "responses" => openai.route = Some(rig_core::providers::openai::Route::Responses),
+                other => {
+                    return Err(LlmError::Config(format!(
+                        "route {other:?}: expected chat or responses"
+                    )));
+                }
+            }
+            if !profile.api_version.trim().is_empty() {
+                openai.api_version = Some(profile.api_version.trim().to_owned());
+            }
+            if !profile.account_id.trim().is_empty() {
+                openai.account_id = Some(profile.account_id.trim().to_owned());
+            }
+        }
+        rig_core::providers::registry::ProviderConfig::Anthropic(anthropic) => {
+            if !profile.anthropic_version.trim().is_empty() {
+                anthropic.version = profile.anthropic_version.trim().to_owned();
+            }
+            for beta in &profile.anthropic_betas {
+                let beta = beta.trim();
+                if !beta.is_empty() {
+                    anthropic.betas.push(beta.to_owned());
+                }
+            }
+        }
+        rig_core::providers::registry::ProviderConfig::Gemini(_) => {}
+    }
+    Ok(config)
+}
+
+impl Provider for RigProvider {
+    fn list_models(&self) -> ModelsFuture<'_> {
+        Box::pin(async move { Self::list_models(self).await })
+    }
+
+    fn model(
+        &self,
+        model: &str,
+    ) -> Result<rig_core::DynModel<rig_core::operation::Completion>, LlmError> {
+        let facts = rig_core::catalog::Catalog::builtin().facts(self.id, model);
+        Ok(self
+            .config
+            .completion_model(model, self.http.clone(), facts))
+    }
+}
+
 /// rig's identifiers are newtypes that refuse an empty string, so building one is a step
 /// that can fail rather than a cast.
 fn rig_call_id(raw: &str) -> Result<rig_core::completion::message::CallId, LlmError> {
@@ -399,35 +614,6 @@ fn rig_call_id(raw: &str) -> Result<rig_core::completion::message::CallId, LlmEr
 fn tool_name(raw: &str) -> Result<rig_core::completion::message::ToolName, LlmError> {
     rig_core::completion::message::ToolName::new(raw)
         .map_err(|err| LlmError::Stream(format!("invalid tool name {raw:?}: {err}")))
-}
-
-impl Provider for OpenAiProvider {
-    fn list_models(&self) -> ModelsFuture<'_> {
-        Box::pin(async move { self.list_models().await })
-    }
-
-    fn model(&self, model: &str) -> rig_core::DynModel<rig_core::operation::Completion> {
-        self.client.chat(model).erase()
-    }
-}
-
-/// the token, from the environment or from the file `SA_TOKEN_FILE` names.
-pub fn token_from_env() -> Result<String, LlmError> {
-    if let Ok(token) = std::env::var("OPENAI_API_TOKEN") {
-        let token = token.trim().to_owned();
-        if !token.is_empty() {
-            return Ok(token);
-        }
-    }
-    let Some(path) = std::env::var_os("SA_TOKEN_FILE") else {
-        return Err(LlmError::NoCredentials(
-            "SA_TOKEN_FILE is not set".to_owned(),
-        ));
-    };
-    let raw = std::fs::read_to_string(&path)
-        .map_err(|err| LlmError::NoCredentials(format!("{}: {err}", path.display())))?;
-    token_from_file(&raw)
-        .ok_or_else(|| LlmError::NoCredentials(format!("{}: not a token file", path.display())))
 }
 
 /// a token file is either the token itself or an environment file that holds one.

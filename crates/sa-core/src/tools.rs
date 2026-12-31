@@ -129,8 +129,12 @@ impl ToolRegistry {
         Self {
             mcp: None,
             todo: TodoTool,
-            web_fetch: WebFetchTool,
-            web_search: WebSearchTool,
+            web_fetch: WebFetchTool {
+                local: crate::web::LocalNetwork::Denied,
+            },
+            web_search: WebSearchTool {
+                endpoint: sa_paths::WebConfig::default().search_endpoint,
+            },
             lsp_tool,
             rig,
             specs: OnceLock::new(),
@@ -165,12 +169,28 @@ impl ToolRegistry {
         Self {
             mcp: Some(mcp),
             todo: TodoTool,
-            web_fetch: WebFetchTool,
-            web_search: WebSearchTool,
+            web_fetch: WebFetchTool {
+                local: crate::web::LocalNetwork::Denied,
+            },
+            web_search: WebSearchTool {
+                endpoint: sa_paths::WebConfig::default().search_endpoint,
+            },
             lsp_tool,
             rig,
             specs: OnceLock::new(),
         }
+    }
+
+    /// applies the daemon's managed web tool settings.
+    #[must_use]
+    pub fn with_web(
+        mut self,
+        search_endpoint: impl Into<String>,
+        local: crate::web::LocalNetwork,
+    ) -> Self {
+        self.web_fetch.local = local;
+        self.web_search.endpoint = search_endpoint.into();
+        self
     }
 
     /// checks a call against the tool's own schema before it runs, so a mistake is
@@ -395,7 +415,9 @@ impl Tool for TodoTool {
 
 /// fetches a web page as readable markdown.
 #[derive(Debug, Clone, Default)]
-struct WebFetchTool;
+struct WebFetchTool {
+    local: crate::web::LocalNetwork,
+}
 
 /// arguments of `web_fetch`.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
@@ -426,13 +448,15 @@ impl Tool for WebFetchTool {
         _context: &mut ToolContext,
         args: WebFetchArgs,
     ) -> Result<String, ToolError> {
-        crate::web::fetch(&args.url).await
+        crate::web::fetch_with(&args.url, self.local).await
     }
 }
 
 /// searches the web and returns a numbered list of results.
-#[derive(Debug, Clone, Default)]
-struct WebSearchTool;
+#[derive(Debug, Clone)]
+struct WebSearchTool {
+    endpoint: String,
+}
 
 /// arguments of `web_search`.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
@@ -463,7 +487,12 @@ impl Tool for WebSearchTool {
         _context: &mut ToolContext,
         args: WebSearchArgs,
     ) -> Result<String, ToolError> {
-        crate::web::search(&args.query, crate::web::limit_from(args.limit)).await
+        crate::web::search_with(
+            &self.endpoint,
+            &args.query,
+            crate::web::limit_from(args.limit),
+        )
+        .await
     }
 }
 

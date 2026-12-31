@@ -61,24 +61,12 @@ fn client() -> Result<&'static wreq::Client, ToolError> {
 /// metadata endpoint, a router's admin page. what the tool speaks for is a browser on the
 /// public web, so that is what it may reach.
 ///
-/// whether this process may reach a host on its own machine or network.
-///
-/// off unless the operator says otherwise: a model that can reach loopback can reach
-/// everything the operator never exposed. `SA_ALLOW_LOCAL_FETCH` is for a machine whose
-/// private network is the point, and for the tests that serve a page on loopback.
-///
-/// read per call rather than remembered: a cached permission is one that cannot be withdrawn,
-/// and it made the first refused fetch in a process decide the answer for every later one.
-#[must_use]
-pub fn local_fetch_allowed() -> bool {
-    std::env::var("SA_ALLOW_LOCAL_FETCH").is_ok_and(|value| !value.trim().is_empty())
-}
-
 /// whether a fetch may reach this machine's own network.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum LocalNetwork {
     /// loopback and private addresses are refused.
+    #[default]
     Denied,
     /// loopback and private addresses are allowed.
     Allowed,
@@ -155,11 +143,6 @@ fn is_local_address(ip: std::net::IpAddr) -> bool {
     }
 }
 
-/// fetches a page and reduces it to readable markdown.
-pub async fn fetch(url: &str) -> Result<String, ToolError> {
-    fetch_with(url, local_fetch_allowed().into()).await
-}
-
 /// fetches a page, with the permission to reach this machine's own network passed in rather
 /// than read from the environment.
 ///
@@ -192,22 +175,7 @@ pub async fn fetch_with(url: &str, local: LocalNetwork) -> Result<String, ToolEr
     Ok(format!("url: {url}\nstatus: {status}\n\n{markdown}"))
 }
 
-/// the endpoint a search is sent to. it is overridable so a scenario about an empty result
-/// needs no network, the same way the model endpoint is.
-#[must_use]
-pub fn search_endpoint() -> String {
-    std::env::var("SA_SEARCH_ENDPOINT")
-        .unwrap_or_else(|_| "https://html.duckduckgo.com/html/".to_owned())
-}
-
-/// searches the web and returns the hits as a numbered list.
-pub async fn search(query: &str, limit: usize) -> Result<String, ToolError> {
-    search_with(&search_endpoint(), query, limit).await
-}
-
-/// searches an endpoint the caller names rather than the one the environment points at.
-///
-/// a scenario about an empty result needs no network.
+/// searches `endpoint` for `query` and returns the hits as a numbered list.
 pub async fn search_with(endpoint: &str, query: &str, limit: usize) -> Result<String, ToolError> {
     let query = query.trim();
     if query.is_empty() {
@@ -469,16 +437,22 @@ mod tests {
     #[tokio::test]
     #[ignore = "network"]
     async fn a_live_page_is_fetched_as_markdown() {
-        let page = fetch("https://example.com").await.expect("fetch");
+        let page = fetch_with("https://example.com", LocalNetwork::Denied)
+            .await
+            .expect("fetch");
         assert!(page.contains("Example Domain"), "{page}");
     }
 
     #[tokio::test]
     #[ignore = "network"]
     async fn a_live_search_returns_hits() {
-        let results = search("rust programming language", 3)
-            .await
-            .expect("search");
+        let results = search_with(
+            &sa_paths::WebConfig::default().search_endpoint,
+            "rust programming language",
+            3,
+        )
+        .await
+        .expect("search");
         assert!(results.contains("rust-lang.org"), "{results}");
     }
 }

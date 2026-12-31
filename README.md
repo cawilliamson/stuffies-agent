@@ -12,13 +12,41 @@ refuses a public item without a doc comment.
 Build with `cargo build`, test with `cargo test`, and run the full gate with `./ci/gate.sh`.
 
 Configuration is daemon-local under `$XDG_CONFIG_HOME/stuffies-agent`; nothing is written into a
-workspace. Projects and their context live under `$SA_DIR`, which defaults to
-`$XDG_DATA_HOME/stuffies-agent`: `$SA_DIR/projects/<group>/<name>` is the only tree a session may
-work in, and `$SA_DIR/context/_global/` (or the context root itself) holds global context,
-`$SA_DIR/context/<group>/` group context and `$SA_DIR/context/<group>/<name>/` project
-context, each with the same `skills/` layout. The file
-tools and the shell's working directory are confined to the session's project; a command run in
-the shell is not sandboxed.
+workspace. Everything is managed in `$XDG_CONFIG_HOME/stuffies-agent/config.json`; environment
+variables carry only provider api keys. The file holds:
+
+- `paths`: optional `data_dir`, `state_dir`, `runtime_dir` and `socket_path` overrides. Defaults
+  are `$XDG_DATA_HOME/stuffies-agent`, `$XDG_STATE_HOME/stuffies-agent` and
+  `$XDG_RUNTIME_DIR/stuffies-agent/daemon.sock`.
+- `daemon`: `listen`, `max_tokens`, `turn_timeout_secs`, `tool_timeout_secs`,
+  `aux_budget_secs`, `http_timeout_secs`, `shell`, `gate_command` and `gate_ok`.
+- `client`: `remote` (the other daemon's address), `daemon_key` (its pinned public key as hex)
+  and `keylog`.
+- `web`: `search_endpoint` and `allow_local_fetch`.
+- `lsp`: `search_path` directories, in order.
+- `providers`: `active` and the list of provider profiles.
+
+Provider profiles cover every provider selection `rig-core` registers (`openai`, `anthropic`,
+`gemini` and each vendor dialect) and their settings: `id`, `vendor`, `format`, `model`,
+`base_url`, `api_key_env`, `token_file`, `route` (`chat` or `responses`), `api_version`,
+`account_id`, `anthropic_version` and `anthropic_betas`. An api key is never written into the
+config file: it is read from `api_key_env` (empty uses rig's own environment variable names) or
+from the file `token_file` names, which may hold the token alone or an `OPENAI_API_TOKEN` /
+`VLLM_API_KEY` line.
+
+`/providers` opens the provider manager for the active tab's daemon. `enter` edits the selected
+profile, `a` activates it, `n` adds a new one and `d` deletes a non-active profile. The add/edit
+form edits the profile fields above; on the provider field, `enter` opens a picker over every
+provider rig supports. Saving or activating writes the config file and swaps the live provider
+and model catalog without restarting. The daemon starts even when the active profile has no
+credential, so the manager remains reachable and a turn reports the missing key.
+
+Projects and their context live under the data directory, which defaults to
+`$XDG_DATA_HOME/stuffies-agent`: `<data_dir>/projects/<group>/<name>` is the only tree a session
+may work in, and `<data_dir>/context/_global/` (or the context root itself) holds global context,
+`<data_dir>/context/<group>/` group context and `<data_dir>/context/<group>/<name>/` project
+context, each with the same `skills/` layout. The file tools and the shell's working directory
+are confined to the session's project; a command run in the shell is not sandboxed.
 
 ## the build goal: lean on the modules we already depend on
 
@@ -65,19 +93,21 @@ the client goes away.
 
 ## remote connectivity
 
-Setting `SA_LISTEN` to an address gives the daemon a second listener beside the unix socket.
+Setting `daemon.listen` to an address in the daemon's managed config gives it a second listener
+beside the unix socket.
 There is no plaintext path: every connection is tls 1.3 with the hybrid post-quantum key
 exchange and the peer's identity is its ed25519 key (rfc 7250 raw public keys). The daemon's
 own key is created at `$XDG_STATE_HOME/stuffies-agent/identity.key` on the first start and its
 public half is logged there to copy out; a client is admitted only when its public key is a line
 in `$XDG_CONFIG_HOME/stuffies-agent/authorized_devices`, which is re-read on every handshake.
 
-The client half is `SA_REMOTE` (the address) and `SA_DAEMON_KEY` (the daemon's public key as
-hex, pinned in the handshake); without `SA_DAEMON_KEY` it refuses to connect rather than trust
-whatever answers. A one-shot command (`sa run`, `sa sessions`, …) uses that connection alone.
+The client half is `client.remote` (the address) and `client.daemon_key` (the daemon's public
+key as hex, pinned in the handshake) in the client's managed config; without `client.daemon_key`
+it refuses to connect rather than trust whatever answers. A one-shot command (`sa run`,
+`sa sessions`, …) uses that connection alone.
 
 The terminal window holds both daemons at once. The local one is always attached, and the
-remote one joins it when `SA_REMOTE` is set and the handshake succeeds; a host that does not
+remote one joins it when `client.remote` is set and the handshake succeeds; a host that does not
 answer leaves the window working locally and says so once. Every session either daemon knows
 about is a tab in the same strip, tagged with the host it is on (`1L` / `1R`, and the status
 bar names it), because that is what decides whose files the turn edits.

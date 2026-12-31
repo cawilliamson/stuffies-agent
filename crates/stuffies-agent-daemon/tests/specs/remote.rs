@@ -145,7 +145,7 @@ pub(crate) fn the_pin_survives_a_restart(world: &mut Spec) {
 ///
 /// Requirement: Encrypted remote transport
 /// The daemon SHALL serve the same protocol over tcp with tls 1.3 and raw public key identity when
-/// `SA_LISTEN` names an address. A connection SHALL be admitted only when the client's key is named
+/// `daemon.listen` names an address. A connection SHALL be admitted only when the client's key is named
 /// in the allowlist file, and a client SHALL refuse a daemon whose key is not the one it pinned. A
 /// refused peer SHALL never reach the dispatcher.
 #[tokio::test(flavor = "multi_thread")]
@@ -159,7 +159,7 @@ async fn a_named_device_is_served_over_the_encrypted_listener() {
 ///
 /// Requirement: Encrypted remote transport
 /// The daemon SHALL serve the same protocol over tcp with tls 1.3 and raw public key identity when
-/// `SA_LISTEN` names an address. A connection SHALL be admitted only when the client's key is named
+/// `daemon.listen` names an address. A connection SHALL be admitted only when the client's key is named
 /// in the allowlist file, and a client SHALL refuse a daemon whose key is not the one it pinned. A
 /// refused peer SHALL never reach the dispatcher.
 #[tokio::test(flavor = "multi_thread")]
@@ -173,7 +173,7 @@ async fn a_device_the_allowlist_does_not_name_is_refused() {
 ///
 /// Requirement: Encrypted remote transport
 /// The daemon SHALL serve the same protocol over tcp with tls 1.3 and raw public key identity when
-/// `SA_LISTEN` names an address. A connection SHALL be admitted only when the client's key is named
+/// `daemon.listen` names an address. A connection SHALL be admitted only when the client's key is named
 /// in the allowlist file, and a client SHALL refuse a daemon whose key is not the one it pinned. A
 /// refused peer SHALL never reach the dispatcher.
 #[tokio::test(flavor = "multi_thread")]
@@ -187,7 +187,7 @@ async fn a_client_refuses_a_daemon_it_did_not_pin() {
 ///
 /// Requirement: Encrypted remote transport
 /// The daemon SHALL serve the same protocol over tcp with tls 1.3 and raw public key identity when
-/// `SA_LISTEN` names an address. A connection SHALL be admitted only when the client's key is named
+/// `daemon.listen` names an address. A connection SHALL be admitted only when the client's key is named
 /// in the allowlist file, and a client SHALL refuse a daemon whose key is not the one it pinned. A
 /// refused peer SHALL never reach the dispatcher.
 #[tokio::test(flavor = "multi_thread")]

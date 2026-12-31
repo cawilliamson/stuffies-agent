@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use sa_core::agent::ToolExecutor as _;
-use sa_core::llm::{Provider, ToolCall};
+use sa_core::llm::{LlmError, Provider, ToolCall};
 use sa_core::manager::{Manager, ManagerConfig, NewTurn};
 use sa_core::rig_core::driver::DynModel;
 use sa_core::rig_core::operation::Completion;
@@ -28,14 +28,14 @@ struct BarrierProvider {
 }
 
 impl Provider for BarrierProvider {
-    fn model(&self, model: &str) -> DynModel<Completion> {
+    fn model(&self, model: &str) -> Result<DynModel<Completion>, LlmError> {
         let barrier = Arc::clone(&self.barrier);
         let (tx, rx) = mpsc::channel(8);
         tokio::spawn(async move {
             barrier.wait().await;
             tx.send(done("stop", 1, 1, 0)).await.unwrap_or(());
         });
-        model_from_receiver(model, rx)
+        Ok(model_from_receiver(model, rx))
     }
 }
 

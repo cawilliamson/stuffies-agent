@@ -625,10 +625,13 @@ impl Provider for HangingProvider {
     fn model(
         &self,
         model: &str,
-    ) -> sa_core::rig_core::DynModel<sa_core::rig_core::operation::Completion> {
+    ) -> Result<
+        sa_core::rig_core::DynModel<sa_core::rig_core::operation::Completion>,
+        sa_core::llm::LlmError,
+    > {
         let (tx, rx) = tokio::sync::mpsc::channel(1);
         let _leaked = Box::leak(Box::new(tx));
-        sa_core::test_model::model_from_receiver(model, rx)
+        Ok(sa_core::test_model::model_from_receiver(model, rx))
     }
 }
 

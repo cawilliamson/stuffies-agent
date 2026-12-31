@@ -9,7 +9,7 @@
 mod common;
 
 use common::MockLlm;
-use sa_core::llm::{LlmError, OpenAiProvider};
+use sa_core::llm::{LlmError, RigProvider};
 use serde_json::json;
 
 const MODEL: &str = "wire-model";
@@ -27,7 +27,7 @@ async fn the_model_catalog_is_read_from_the_endpoint_over_http() {
             {"id": "silent", "object": "model"}
         ]
     }));
-    let provider = OpenAiProvider::new(mock.endpoint(), "sk-catalog").expect("provider");
+    let provider = RigProvider::new(mock.endpoint(), "sk-catalog").expect("provider");
 
     let models = provider.list_models().await.expect("catalog");
     let ids: Vec<&str> = models.iter().map(|model| model.id.as_str()).collect();

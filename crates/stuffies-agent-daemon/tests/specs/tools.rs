@@ -812,7 +812,7 @@ pub(crate) fn the_turn_carries_on(world: &mut Spec) {
 /// A command past its deadline is returned to the model
 ///
 /// Requirement: Tool deadline
-/// A tool call SHALL be bounded by `SA_TOOL_TIMEOUT` seconds, default 600. A call that runs past it
+/// A tool call SHALL be bounded by `daemon.tool_timeout_secs` seconds, default 600. A call that runs past it
 /// SHALL be stopped, recorded as one `tool.failed`, and its timeout SHALL be returned to the model
 /// as the call's result so the turn continues. The turn's own timeout SHALL remain the backstop for
 /// a stalled provider.

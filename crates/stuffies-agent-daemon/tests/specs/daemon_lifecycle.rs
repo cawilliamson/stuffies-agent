@@ -212,7 +212,7 @@ pub(crate) async fn the_detached_turn_completes(world: &mut Spec) {
 ///
 /// Requirement: Socket binding and permissions
 /// The daemon SHALL bind a unix socket at `$XDG_RUNTIME_DIR/stuffies-agent/daemon.sock`, with
-/// `SA_SOCKET` overriding the path. The containing directory SHALL be created or corrected to mode
+/// `paths.socket_path` overriding the path. The containing directory SHALL be created or corrected to mode
 /// `0700` and the socket SHALL be mode `0600`.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_socket_and_its_directory_are_private() {
@@ -225,7 +225,7 @@ async fn the_socket_and_its_directory_are_private() {
 ///
 /// Requirement: Socket binding and permissions
 /// The daemon SHALL bind a unix socket at `$XDG_RUNTIME_DIR/stuffies-agent/daemon.sock`, with
-/// `SA_SOCKET` overriding the path. The containing directory SHALL be created or corrected to mode
+/// `paths.socket_path` overriding the path. The containing directory SHALL be created or corrected to mode
 /// `0700` and the socket SHALL be mode `0600`.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_custom_socket_path_still_gets_a_private_directory() {

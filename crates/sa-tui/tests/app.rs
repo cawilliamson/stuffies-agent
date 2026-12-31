@@ -11,7 +11,7 @@ use ratatui::backend::TestBackend;
 use ratatui::Terminal;
 use sa_tui::app::{
     transcript_lines, Action, App, CloneProgress, Daemon, PickerItem, PickerKind, ProjectItem,
-    Role, ServedModel,
+    ProviderItem, ProviderList, Role, ServedModel, SupportedItem,
 };
 use sa_tui::ui::{picker_text_area, tab_hits};
 use serde_json::json;
@@ -5336,4 +5336,140 @@ fn the_daemon_s_terminal_output_is_drawn_cell_for_cell() {
     let drawn = pane(&mut app, 44, 14);
     assert!(drawn.contains("$ echo hi"), "{drawn}");
     assert!(drawn.contains("hi"), "{drawn}");
+}
+
+fn sample_providers() -> ProviderList {
+    let mut default = ProviderItem::default();
+    default.id = "default".to_owned();
+    default.vendor = "openai".to_owned();
+    default.format = "openai".to_owned();
+    default.model = "gpt-test".to_owned();
+    default.api_key_env = "OPENAI_API_KEY".to_owned();
+
+    let mut openai = SupportedItem::default();
+    openai.selection = "openai/openai".to_owned();
+    openai.vendor = "openai".to_owned();
+    openai.format = "openai".to_owned();
+    openai.api_key_envs = vec!["OPENAI_API_KEY".to_owned()];
+    openai.requires_credential = true;
+    openai.default_base_url = "https://api.openai.com/v1".to_owned();
+
+    let mut anthropic = SupportedItem::default();
+    anthropic.selection = "anthropic/anthropic".to_owned();
+    anthropic.vendor = "anthropic".to_owned();
+    anthropic.format = "anthropic".to_owned();
+    anthropic.api_key_envs = vec!["ANTHROPIC_API_KEY".to_owned()];
+    anthropic.requires_credential = true;
+    anthropic.default_base_url = "https://api.anthropic.com".to_owned();
+
+    let mut list = ProviderList::default();
+    list.active = "default".to_owned();
+    list.profiles = vec![default];
+    list.supported = vec![anthropic, openai];
+    list.config_path = "/tmp/config.json".to_owned();
+    list
+}
+
+fn provider_app() -> App {
+    let mut app = App::new("s", "m");
+    app.daemons = vec![Daemon::Local];
+    app.set_providers(Daemon::Local, sample_providers());
+    app.open_provider_picker(Daemon::Local);
+    app
+}
+
+#[test]
+fn the_provider_picker_lists_profiles_and_offers_management() {
+    let mut app = provider_app();
+    let picker = app.picker.as_ref().expect("picker");
+    assert_eq!(picker.kind, PickerKind::Provider);
+    assert!(
+        picker.items[0].label.contains("default"),
+        "{:?}",
+        picker.items
+    );
+    assert!(
+        picker.items[0].label.contains("gpt-test"),
+        "{:?}",
+        picker.items
+    );
+    assert!(
+        picker.items[0].label.starts_with('\u{25cf}'),
+        "active mark: {:?}",
+        picker.items
+    );
+    assert_eq!(
+        picker.items.last().map(|item| item.id.as_str()),
+        Some("__add__")
+    );
+
+    assert_eq!(
+        app.on_key(key(KeyCode::Char('a'))),
+        Action::ProviderActivate(Daemon::Local, "default".to_owned())
+    );
+
+    app.open_provider_picker(Daemon::Local);
+    assert_eq!(
+        app.on_key(key(KeyCode::Char('d'))),
+        Action::ProviderDelete(Daemon::Local, "default".to_owned())
+    );
+
+    app.open_provider_picker(Daemon::Local);
+    assert_eq!(app.on_key(key(KeyCode::Enter)), Action::None);
+    let form = app.provider_form.as_ref().expect("edit form");
+    assert_eq!(form.editing, "default");
+    assert_eq!(form.vendor, "openai");
+    assert_eq!(form.model, "gpt-test");
+    assert!(app.picker.is_none());
+}
+
+#[test]
+fn a_new_provider_chooses_a_rig_provider_and_submits_its_configuration() {
+    let mut app = provider_app();
+    assert_eq!(app.on_key(key(KeyCode::Char('n'))), Action::None);
+    let form = app.provider_form.as_ref().expect("new form");
+    assert_eq!(form.editing, "");
+    assert_eq!(form.vendor, "openai");
+    assert_eq!(form.api_key_env, "OPENAI_API_KEY");
+
+    typed(&mut app, "clankers");
+    assert_eq!(app.provider_form.as_ref().expect("form").id, "clankers");
+    app.on_key(key(KeyCode::Tab));
+    assert_eq!(app.provider_form.as_ref().expect("form").field, 1);
+    assert_eq!(app.on_key(key(KeyCode::Enter)), Action::None);
+    assert!(matches!(
+        app.picker.as_ref().map(|picker| picker.kind),
+        Some(PickerKind::ProviderSelect)
+    ));
+    let anthropic = app
+        .picker
+        .as_ref()
+        .expect("picker")
+        .items
+        .iter()
+        .position(|item| item.id == "anthropic/anthropic")
+        .expect("anthropic row");
+    assert_eq!(app.pick_at(anthropic), Action::None);
+    let form = app.provider_form.as_ref().expect("form");
+    assert_eq!(form.vendor, "anthropic");
+    assert_eq!(form.format, "anthropic");
+    assert_eq!(form.api_key_env, "ANTHROPIC_API_KEY");
+    assert!(app.picker.is_none());
+
+    app.on_key(key(KeyCode::Tab));
+    typed(&mut app, "claude-test");
+    let action = app.on_key(key(KeyCode::Enter));
+    let Action::ProviderSave(form) = action else {
+        panic!("expected a provider save, got {action:?}");
+    };
+    assert_eq!(form.id, "clankers");
+    assert_eq!(form.vendor, "anthropic");
+    assert_eq!(form.model, "claude-test");
+    assert_eq!(form.api_key_env, "ANTHROPIC_API_KEY");
+    assert!(app.provider_form.is_none());
+}
+
+#[test]
+fn the_provider_help_lists_the_management_command() {
+    assert!(sa_tui::app::HELP_COMMANDS.contains("/providers"));
 }

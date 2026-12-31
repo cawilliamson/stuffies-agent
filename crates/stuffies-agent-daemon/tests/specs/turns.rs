@@ -831,7 +831,7 @@ async fn cancelling_an_idle_session_is_not_an_error() {
 /// A stalled stream is interrupted
 ///
 /// Requirement: Turn timeout
-/// A turn that produces no terminal event within `SA_TURN_TIMEOUT` seconds, default 1800, SHALL be
+/// A turn that produces no terminal event within `daemon.turn_timeout_secs` seconds, default 1800, SHALL be
 /// interrupted with cause naming the timeout, and the session SHALL remain usable.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stalled_stream_is_interrupted() {

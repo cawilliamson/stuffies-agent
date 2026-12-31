@@ -207,7 +207,7 @@ async fn an_absent_config_leaves_the_built_ins() {
 ///
 /// Requirement: A server must be installed to be chosen
 /// A server SHALL be chosen only when its binary is found on the search path, which is
-/// `SA_LSP_PATH` when set, then the daemon's own path, then the path a login shell reports, then
+/// `lsp.search_path` when set, then the daemon's own path, then the path a login shell reports, then
 /// `~/.local/bin`. No distribution's directories SHALL be named in the code.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_uninstalled_server_is_never_started() {
@@ -220,7 +220,7 @@ async fn an_uninstalled_server_is_never_started() {
 ///
 /// Requirement: A server must be installed to be chosen
 /// A server SHALL be chosen only when its binary is found on the search path, which is
-/// `SA_LSP_PATH` when set, then the daemon's own path, then the path a login shell reports, then
+/// `lsp.search_path` when set, then the daemon's own path, then the path a login shell reports, then
 /// `~/.local/bin`. No distribution's directories SHALL be named in the code.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_search_path_is_reported() {

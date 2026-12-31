@@ -408,34 +408,34 @@ impl Config {
 
 /// where a command is looked for.
 ///
-/// `SA_LSP_PATH`, then the daemon's own path, then the path a login shell reports, then
-/// `~/.local/bin`. asking the shell is the portable part: a service is handed a thin path
-/// that omits whatever the user's profile adds, on every distribution, and a login shell is
-/// what a terminal would have had. no distribution's directories are named here.
+/// the configured `lsp.search_path` first, then the daemon's own path, then the path a login
+/// shell reports, then `~/.local/bin`. asking the shell is the portable part: a service is
+/// handed a thin path that omits whatever the user's profile adds, on every distribution,
+/// and a login shell is what a terminal would have had. no distribution's directories are
+/// named here.
 #[must_use]
-pub fn search_paths() -> &'static [PathBuf] {
-    static PATHS: std::sync::OnceLock<Vec<PathBuf>> = std::sync::OnceLock::new();
-    PATHS.get_or_init(|| {
-        compose_paths(
-            std::env::var_os("SA_LSP_PATH").as_deref(),
-            std::env::var_os("PATH").as_deref(),
-            login_shell_path(),
-            std::env::var_os("HOME").map(PathBuf::from),
-        )
-    })
+pub fn search_paths() -> Vec<PathBuf> {
+    let config = sa_paths::AppConfig::load().unwrap_or_default();
+    let home = directories::BaseDirs::new().map(|dirs| dirs.home_dir().to_path_buf());
+    compose_paths(
+        &config.lsp.search_path,
+        std::env::var_os("PATH").as_deref(),
+        login_shell_path(&config.daemon.shell),
+        home,
+    )
 }
 
 /// the search path, in the order a command is looked for. a caller's own setting wins over
 /// everything, because it is the one answer that is never a guess.
 #[must_use]
 fn compose_paths(
-    explicit: Option<&std::ffi::OsStr>,
+    explicit: &[PathBuf],
     own: Option<&std::ffi::OsStr>,
     shell: Vec<PathBuf>,
     home: Option<PathBuf>,
 ) -> Vec<PathBuf> {
-    let mut paths = Vec::new();
-    for value in [explicit, own].into_iter().flatten() {
+    let mut paths = explicit.to_vec();
+    if let Some(value) = own {
         paths.extend(std::env::split_paths(value));
     }
     paths.extend(shell);
@@ -451,11 +451,13 @@ fn compose_paths(
 
 /// the path a login shell reports. bounded, because a profile that waits on a network mount
 /// must not hold up the first query.
-fn login_shell_path() -> Vec<PathBuf> {
+fn login_shell_path(shell: &str) -> Vec<PathBuf> {
     const SHELL_TIMEOUT: Duration = Duration::from_secs(5);
-    let Some(shell) = std::env::var_os("SHELL").filter(|shell| !shell.is_empty()) else {
+    let shell = shell.trim();
+    if shell.is_empty() {
         return Vec::new();
-    };
+    }
+    let shell = shell.to_owned();
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let output = std::process::Command::new(shell)
@@ -1453,7 +1455,7 @@ mod tests {
     #[test]
     fn an_explicit_search_path_comes_first_and_the_rest_follow() {
         let paths = compose_paths(
-            Some(std::ffi::OsStr::new("/opt/tools/bin")),
+            &[PathBuf::from("/opt/tools/bin")],
             Some(std::ffi::OsStr::new("/usr/bin")),
             vec![PathBuf::from("/home/someone/.nix-profile/bin")],
             Some(PathBuf::from("/home/someone")),
@@ -1472,7 +1474,7 @@ mod tests {
     #[test]
     fn a_repeated_directory_is_named_once() {
         let paths = compose_paths(
-            None,
+            &[],
             Some(std::ffi::OsStr::new("/usr/bin:/usr/bin:/bin")),
             vec![PathBuf::from("/usr/bin")],
             None,

@@ -41,7 +41,10 @@ impl Provider for GatedProvider {
     fn model(
         &self,
         model: &str,
-    ) -> sa_core::rig_core::DynModel<sa_core::rig_core::operation::Completion> {
+    ) -> Result<
+        sa_core::rig_core::DynModel<sa_core::rig_core::operation::Completion>,
+        sa_core::llm::LlmError,
+    > {
         let entered = Arc::clone(&self.entered);
         let release = Arc::clone(&self.release);
         let fail = self.fail.load(Ordering::SeqCst);
@@ -56,7 +59,7 @@ impl Provider for GatedProvider {
             };
             tx.send(last).await.unwrap_or(());
         });
-        model_from_receiver(model, rx)
+        Ok(model_from_receiver(model, rx))
     }
 }
 

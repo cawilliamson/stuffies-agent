@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::{MockLlm, MockResponse, Reply};
-use sa_core::llm::{ModelInfo, OpenAiProvider, Provider};
+use sa_core::llm::{ModelInfo, Provider, RigProvider};
 use sa_core::manager::{Manager, ManagerConfig, NewTurn};
 use sa_core::store::Store;
 use sa_proto::session::ImageAttachment;
@@ -37,7 +37,7 @@ fn manager_with(
     models: Vec<ModelInfo>,
     max_tokens: Option<u64>,
 ) -> Arc<Manager> {
-    let provider = OpenAiProvider::new(endpoint, "test-token").expect("provider");
+    let provider = RigProvider::new(endpoint, "test-token").expect("provider");
     let store = Store::open(&dir.join("sa.db")).expect("store");
     Arc::new(Manager::new(
         store,

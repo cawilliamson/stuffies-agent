@@ -117,7 +117,7 @@ impl Daemon {
         let socket = cfg.socket_path.clone();
         let (stop, wait) = tokio::sync::oneshot::channel();
         let handle = tokio::spawn(async move {
-            run(cfg, provider, async move {
+            run(cfg, Some(provider), async move {
                 drop(wait.await);
             })
             .await

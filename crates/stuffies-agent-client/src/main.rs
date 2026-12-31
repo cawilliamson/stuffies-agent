@@ -137,7 +137,7 @@ fn init_tracing(level: &str, screen: Screen) {
 
 /// where the tui's log goes: the state directory the daemon keeps.
 fn log_dir() -> std::path::PathBuf {
-    sa_paths::state_dir()
+    sa_paths::AppConfig::load().unwrap_or_default().state_dir()
 }
 
 /// the file the tui's log goes to, or none when the directory cannot be written.

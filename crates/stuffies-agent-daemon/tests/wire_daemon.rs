@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use common::{call, create, Daemon, Wire};
 use llm_mock::{MockLlm, MockResponse, Reply};
-use sa_core::llm::{OpenAiProvider, Provider};
+use sa_core::llm::{Provider, RigProvider};
 use serde_json::{json, Value};
 
 async fn wait_completed_turns(wire: &mut Wire, session: &str, count: usize) -> Vec<Value> {
@@ -67,7 +67,7 @@ async fn the_daemon_discovers_a_model_and_runs_turns_over_http() {
     })
     .await;
     let provider: Arc<dyn Provider> =
-        Arc::new(OpenAiProvider::new(mock.endpoint(), "sk-daemon").expect("provider"));
+        Arc::new(RigProvider::new(mock.endpoint(), "sk-daemon").expect("provider"));
     let daemon = Daemon::with_provider(provider, |cfg| {
         cfg.model = String::new();
     })

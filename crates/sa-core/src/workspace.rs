@@ -47,12 +47,7 @@ const REF_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 /// workspace itself.
 #[must_use]
 pub fn config_dir() -> PathBuf {
-    directories::BaseDirs::new()
-        .map_or_else(
-            || PathBuf::from(".config"),
-            |dirs| dirs.config_dir().to_path_buf(),
-        )
-        .join("stuffies-agent")
+    sa_paths::config_dir()
 }
 
 /// the context files pi-contexts deploys, in injection order.
@@ -82,11 +77,8 @@ pub struct ContextFile {
 /// project's own layers over both. a directory outside the projects root sees only global.
 #[must_use]
 pub fn context_roots(workspace: &Path) -> Vec<PathBuf> {
-    context_roots_in(
-        workspace,
-        &sa_paths::projects_dir(),
-        &sa_paths::context_dir(),
-    )
+    let config = sa_paths::AppConfig::load().unwrap_or_default();
+    context_roots_in(workspace, &config.projects_dir(), &config.context_dir())
 }
 
 /// the same, against explicit roots. keeps tests free of process-global environment.

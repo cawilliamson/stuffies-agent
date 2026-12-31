@@ -5429,6 +5429,7 @@ dependencies = [
  "rig-cassette",
  "rig-core",
  "rig-memory",
+ "rig-reqwest",
  "rig-rmcp",
  "rig-tools",
  "rmcp",
@@ -5455,6 +5456,10 @@ version = "0.1.0"
 dependencies = [
  "directories",
  "nix 0.29.0",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -5494,6 +5499,7 @@ dependencies = [
  "ratatui",
  "ratatui-image",
  "sa-client",
+ "sa-paths",
  "sa-proto",
  "serde_json",
  "tempfile",

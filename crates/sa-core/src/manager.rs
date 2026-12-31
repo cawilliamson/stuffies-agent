@@ -125,6 +125,8 @@ pub struct ManagerConfig {
     pub host_fingerprint: String,
     /// the model provider every turn streams from.
     pub provider: Arc<dyn Provider>,
+    /// the managed provider registry, when this daemon exposes provider management.
+    pub providers: Option<Arc<crate::providers::ProviderRegistry>>,
     /// the cap on output tokens per model call.
     pub max_tokens: Option<u64>,
     /// the directory holding the per-workspace lock files.
@@ -145,6 +147,12 @@ pub struct ManagerConfig {
     /// how long an auxiliary model call (title, compaction) may take before it is abandoned.
     /// without this a stalled provider blocks the turn before the agent even starts.
     pub aux_budget_secs: u64,
+    /// the endpoint `web_search` queries.
+    pub web_search_endpoint: String,
+    /// whether web fetch may reach loopback and private addresses.
+    pub web_allow_local_fetch: bool,
+    /// the shell `/term` opens on the daemon's host.
+    pub shell: String,
     /// what the endpoint reports it serves. shared so a background refresher can fill it in.
     pub models: Arc<Mutex<Vec<crate::llm::ModelInfo>>>,
     /// the mcp servers this daemon reached. their tools join the built-ins for every turn.
@@ -168,6 +176,7 @@ impl ManagerConfig {
         Self {
             host_fingerprint: host_fingerprint.into(),
             provider,
+            providers: None,
             max_tokens: None,
             lock_dir: PathBuf::new(),
             checkpoint_dir: PathBuf::new(),
@@ -177,11 +186,40 @@ impl ManagerConfig {
             turn_timeout_secs: 1800,
             tool_timeout_secs: 600,
             aux_budget_secs: 30,
+            web_search_endpoint: sa_paths::WebConfig::default().search_endpoint,
+            web_allow_local_fetch: false,
+            shell: sa_paths::DaemonConfig::default().shell,
             models: Arc::new(Mutex::new(Vec::new())),
             mcp: Arc::new(crate::mcp::Hub::empty()),
             lsp: Arc::new(crate::lsp::Hub::new()),
             gate: None,
         }
+    }
+
+    /// the managed provider registry.
+    #[must_use]
+    pub fn with_providers(mut self, providers: Arc<crate::providers::ProviderRegistry>) -> Self {
+        self.providers = Some(providers);
+        self
+    }
+
+    /// the web tool settings.
+    #[must_use]
+    pub fn with_web(
+        mut self,
+        search_endpoint: impl Into<String>,
+        local: crate::web::LocalNetwork,
+    ) -> Self {
+        self.web_search_endpoint = search_endpoint.into();
+        self.web_allow_local_fetch = matches!(local, crate::web::LocalNetwork::Allowed);
+        self
+    }
+
+    /// the shell `/term` opens.
+    #[must_use]
+    pub fn with_shell(mut self, shell: impl Into<String>) -> Self {
+        self.shell = shell.into();
+        self
     }
 
     /// the cap on output tokens per model call.
@@ -731,6 +769,75 @@ impl Manager {
     #[must_use]
     pub fn lsp_status(&self) -> Vec<crate::lsp::ServerStatus> {
         self.config.lsp.status()
+    }
+
+    /// the managed provider profiles and the providers rig supports.
+    pub fn provider_list(
+        &self,
+    ) -> Result<crate::providers::ProviderList, crate::providers::ProviderError> {
+        self.config
+            .providers
+            .as_ref()
+            .map(|providers| providers.view())
+            .ok_or_else(|| {
+                crate::providers::ProviderError::Invalid(
+                    "provider management is not enabled".to_owned(),
+                )
+            })
+    }
+
+    /// saves a provider profile.
+    pub fn save_provider(
+        &self,
+        profile: sa_paths::ProviderProfile,
+    ) -> Result<crate::providers::ProviderList, crate::providers::ProviderError> {
+        self.config
+            .providers
+            .as_ref()
+            .ok_or_else(|| {
+                crate::providers::ProviderError::Invalid(
+                    "provider management is not enabled".to_owned(),
+                )
+            })?
+            .save(profile)
+    }
+
+    /// deletes a provider profile.
+    pub fn delete_provider(
+        &self,
+        id: &str,
+    ) -> Result<crate::providers::ProviderList, crate::providers::ProviderError> {
+        self.config
+            .providers
+            .as_ref()
+            .ok_or_else(|| {
+                crate::providers::ProviderError::Invalid(
+                    "provider management is not enabled".to_owned(),
+                )
+            })?
+            .delete(id)
+    }
+
+    /// activates a provider profile.
+    pub fn activate_provider(
+        &self,
+        id: &str,
+    ) -> Result<crate::providers::ProviderList, crate::providers::ProviderError> {
+        self.config
+            .providers
+            .as_ref()
+            .ok_or_else(|| {
+                crate::providers::ProviderError::Invalid(
+                    "provider management is not enabled".to_owned(),
+                )
+            })?
+            .activate(id)
+    }
+
+    /// the shell `/term` opens on this daemon's host.
+    #[must_use]
+    pub fn shell(&self) -> &str {
+        &self.config.shell
     }
 
     /// the effort a session should start on: the level the server itself defaults to,
@@ -1558,6 +1665,14 @@ impl Manager {
                 seen,
                 Arc::clone(&self.config.mcp),
                 Arc::clone(&self.config.lsp),
+            )
+            .with_web(
+                self.config.web_search_endpoint.clone(),
+                if self.config.web_allow_local_fetch {
+                    crate::web::LocalNetwork::Allowed
+                } else {
+                    crate::web::LocalNetwork::Denied
+                },
             ),
             Arc::clone(&self.gate),
             workspace.clone(),
@@ -2250,6 +2365,7 @@ impl Manager {
             .config
             .provider
             .model(model)
+            .map_err(ManagerError::Llm)?
             .call(request)
             .await
             .map_err(|err| ManagerError::Llm(crate::llm::LlmError::Stream(err.to_string())))?;
@@ -2279,6 +2395,7 @@ impl Manager {
                 .config
                 .provider
                 .model(model)
+                .map_err(ManagerError::Llm)?
                 .call(prefix_request)
                 .await
                 .map_err(|err| ManagerError::Llm(crate::llm::LlmError::Stream(err.to_string())))?;

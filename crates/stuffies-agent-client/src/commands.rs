@@ -14,17 +14,14 @@ const TOOL_PREVIEW_LINES: usize = 8;
 /// the terminal.
 const TOOL_PREVIEW_CHARS: usize = 160;
 
-fn socket() -> std::path::PathBuf {
-    crate::cli::socket_path()
-}
-
 /// the byte stream to the backend: a socket to the daemon, or an encrypted connection to a
 /// remote one.
 pub async fn stream() -> Result<Box<dyn sa_client::Stream>> {
-    if let Some(addr) = crate::cli::remote_addr() {
-        return remote_stream(&addr).await;
+    let config = crate::cli::config()?;
+    if let Some(addr) = crate::cli::remote_addr(&config) {
+        return remote_stream(&config, &addr).await;
     }
-    let path = socket();
+    let path = crate::cli::socket_path(&config);
     let stream = sa_client::connect_raw(&path)
         .await
         .map_err(|e| format!("cannot reach daemon at {}: {e}", path.display()))?;
@@ -32,13 +29,18 @@ pub async fn stream() -> Result<Box<dyn sa_client::Stream>> {
 }
 
 /// the encrypted stream to a remote daemon. this device's identity and the daemon's pinned
-/// public key both come from the environment, and neither has an unverified fallback.
-async fn remote_stream(addr: &str) -> Result<Box<dyn sa_client::Stream>> {
-    let key = crate::cli::daemon_key()
-        .ok_or_else(|| format!("SA_DAEMON_KEY must name the public key of the daemon at {addr}"))?;
+/// public key come from the managed config, and the key has no unverified fallback.
+async fn remote_stream(
+    config: &sa_paths::AppConfig,
+    addr: &str,
+) -> Result<Box<dyn sa_client::Stream>> {
+    let key = crate::cli::daemon_key(config).ok_or_else(|| {
+        format!("client.daemon_key must name the public key of the daemon at {addr}")
+    })?;
     let key = sa_transport::from_hex(&key)
-        .ok_or_else(|| "SA_DAEMON_KEY is not a hex public key".to_owned())?;
-    let identity = sa_transport::Identity::load_or_create(&sa_paths::identity_path())
+        .ok_or_else(|| "client.daemon_key is not a hex public key".to_owned())?;
+    let identity_path = config.state_dir().join("identity.key");
+    let identity = sa_transport::Identity::load_or_create(&identity_path)
         .map_err(|e| format!("cannot read device identity: {e}"))?;
     sa_client::connect_remote(addr, &identity, &key)
         .await
@@ -49,13 +51,14 @@ pub async fn connect() -> Result<Client> {
     connect_over(stream().await?).await
 }
 
-/// connects to the local daemon's unix socket, ignoring `SA_REMOTE`.
+/// connects to the local daemon's unix socket, ignoring `client.remote`.
 ///
 /// the terminal window always holds the local daemon as well as the remote one; using
-/// `connect()` for the local half would connect to the remote daemon twice when `SA_REMOTE`
+/// `connect()` for the local half would connect to the remote daemon twice when `client.remote`
 /// is set, subscribing every session twice and streaming each delta twice.
 async fn connect_local() -> Result<Client> {
-    let path = socket();
+    let config = crate::cli::config()?;
+    let path = crate::cli::socket_path(&config);
     let stream = sa_client::connect_raw(&path)
         .await
         .map_err(|e| format!("cannot reach daemon at {}: {e}", path.display()))?;
@@ -73,9 +76,9 @@ async fn connect_over(stream: Box<dyn sa_client::Stream>) -> Result<Client> {
     Ok(client)
 }
 
-/// the client for the daemon on the other host, when `SA_REMOTE` names one.
-async fn remote_client(addr: &str) -> Result<Client> {
-    connect_over(remote_stream(addr).await?).await
+/// the client for the daemon on the other host, when `client.remote` names one.
+async fn remote_client(config: &sa_paths::AppConfig, addr: &str) -> Result<Client> {
+    connect_over(remote_stream(config, addr).await?).await
 }
 
 // ---- rendering ----------------------------------------------------------
@@ -930,10 +933,11 @@ async fn slash_command(
     reason = "the tui editor holds an rc clipboard, so this future runs on the main task and is never spawned"
 )]
 async fn attach_screen(request: AttachRequest) -> Result<()> {
+    let config = crate::cli::config()?;
     let local = connect_local().await?;
     let mut daemons = sa_tui::Daemons::local(local);
-    if let Some(addr) = crate::cli::remote_addr() {
-        daemons = match remote_client(&addr).await {
+    if let Some(addr) = crate::cli::remote_addr(&config) {
+        daemons = match remote_client(&config, &addr).await {
             Ok(client) => daemons.with_remote(client),
             Err(err) => daemons.with_remote_error(err),
         };

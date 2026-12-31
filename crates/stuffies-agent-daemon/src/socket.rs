@@ -14,7 +14,7 @@ pub fn prepare_runtime_dir(dir: &Path) -> io::Result<()> {
 ///
 /// a socket left behind by a dead daemon is replaced; a socket held by a live one is not.
 pub fn bind(path: &Path) -> io::Result<tokio::net::UnixListener> {
-    // the socket's own directory is secured even when SA_SOCKET points somewhere custom.
+    // the socket's own directory is secured even when the managed config points it elsewhere.
     if let Some(parent) = path.parent() {
         prepare_runtime_dir(parent)?;
     }

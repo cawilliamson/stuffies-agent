@@ -348,6 +348,7 @@ session
 model
   /effort [level] — show or set the reasoning effort; tab completes the levels
   /model <name> — switch the model for this tab; tab completes the served models
+  /providers — manage the rig providers and their configuration
 
 workspace
   /checkpoints — list this project's checkpoints, newest first
@@ -2146,6 +2147,221 @@ pub fn group_summary(group: &str, count: usize) -> String {
     )
 }
 
+/// one configured provider profile, as the provider manager lists it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ProviderItem {
+    /// the profile's unique name.
+    pub id: String,
+    /// the rig provider vendor.
+    pub vendor: String,
+    /// the protocol family.
+    pub format: String,
+    /// the default model for new sessions.
+    pub model: String,
+    /// the endpoint override, when any.
+    pub base_url: String,
+    /// the environment variable the api key is read from.
+    pub api_key_env: String,
+    /// the token file the api key is read from.
+    pub token_file: String,
+    /// the openai-family completion route override.
+    pub route: String,
+    /// azure's api-version query parameter.
+    pub api_version: String,
+    /// the account id a gateway requires.
+    pub account_id: String,
+    /// the anthropic-version header override.
+    pub anthropic_version: String,
+    /// anthropic beta flags.
+    pub anthropic_betas: Vec<String>,
+}
+
+impl ProviderItem {
+    /// the `vendor/format` selection this profile names.
+    #[must_use]
+    pub fn selection(&self) -> String {
+        if self.format.is_empty() {
+            self.vendor.clone()
+        } else {
+            format!("{}/{}", self.vendor, self.format)
+        }
+    }
+
+    /// the row the provider picker shows.
+    #[must_use]
+    pub fn summary(&self) -> String {
+        let model = if self.model.is_empty() {
+            "no model"
+        } else {
+            &self.model
+        };
+        format!("{} \u{00b7} {} \u{00b7} {model}", self.id, self.selection())
+    }
+}
+
+/// one provider selection rig supports, for the provider chooser.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SupportedItem {
+    /// the canonical `vendor/format` selection.
+    pub selection: String,
+    /// the vendor name.
+    pub vendor: String,
+    /// the protocol family.
+    pub format: String,
+    /// the environment variables rig reads the key from.
+    pub api_key_envs: Vec<String>,
+    /// whether the provider needs a credential.
+    pub requires_credential: bool,
+    /// the provider's default base url.
+    pub default_base_url: String,
+}
+
+/// the provider manager's state for one daemon.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ProviderList {
+    /// the active profile's id.
+    pub active: String,
+    /// the configured profiles.
+    pub profiles: Vec<ProviderItem>,
+    /// every provider selection rig knows.
+    pub supported: Vec<SupportedItem>,
+    /// the managed configuration file's path.
+    pub config_path: String,
+    /// why the active profile could not be built.
+    pub error: Option<String>,
+}
+
+impl ProviderList {
+    /// the profile with `id`.
+    #[must_use]
+    pub fn profile(&self, id: &str) -> Option<&ProviderItem> {
+        self.profiles.iter().find(|profile| profile.id == id)
+    }
+
+    /// the supported selection `selection`.
+    #[must_use]
+    pub fn supported(&self, selection: &str) -> Option<&SupportedItem> {
+        self.supported
+            .iter()
+            .find(|item| item.selection == selection)
+    }
+}
+
+/// the add/edit-provider form.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ProviderForm {
+    /// the daemon whose config is being edited.
+    pub daemon: Daemon,
+    /// the existing profile id when editing; empty when creating.
+    pub editing: String,
+    /// the profile name.
+    pub id: String,
+    /// the rig provider vendor.
+    pub vendor: String,
+    /// the protocol family.
+    pub format: String,
+    /// the default model.
+    pub model: String,
+    /// the endpoint override.
+    pub base_url: String,
+    /// the api key environment variable.
+    pub api_key_env: String,
+    /// the token file path.
+    pub token_file: String,
+    /// the openai-family completion route.
+    pub route: String,
+    /// azure's api-version query parameter.
+    pub api_version: String,
+    /// the account id a gateway requires.
+    pub account_id: String,
+    /// the anthropic-version header override.
+    pub anthropic_version: String,
+    /// comma-separated anthropic beta flags.
+    pub anthropic_betas: String,
+    /// which field the keys edit.
+    pub field: usize,
+    /// why the last enter did not submit.
+    pub error: Option<String>,
+}
+
+impl ProviderForm {
+    /// the number of editable fields.
+    pub const FIELD_COUNT: usize = 11;
+
+    /// a form for a new profile on `daemon`.
+    #[must_use]
+    pub fn new(daemon: Daemon) -> Self {
+        Self {
+            daemon,
+            vendor: "openai".to_owned(),
+            format: "openai".to_owned(),
+            api_key_env: "OPENAI_API_KEY".to_owned(),
+            route: "chat".to_owned(),
+            ..Self::default()
+        }
+    }
+
+    /// a form populated from an existing profile.
+    #[must_use]
+    pub fn from_item(daemon: Daemon, item: &ProviderItem) -> Self {
+        Self {
+            daemon,
+            editing: item.id.clone(),
+            id: item.id.clone(),
+            vendor: item.vendor.clone(),
+            format: item.format.clone(),
+            model: item.model.clone(),
+            base_url: item.base_url.clone(),
+            api_key_env: item.api_key_env.clone(),
+            token_file: item.token_file.clone(),
+            route: item.route.clone(),
+            api_version: item.api_version.clone(),
+            account_id: item.account_id.clone(),
+            anthropic_version: item.anthropic_version.clone(),
+            anthropic_betas: item.anthropic_betas.join(", "),
+            field: 0,
+            error: None,
+        }
+    }
+
+    /// the `vendor/format` selection this form will save.
+    #[must_use]
+    pub fn selection(&self) -> String {
+        if self.format.trim().is_empty() {
+            self.vendor.trim().to_owned()
+        } else {
+            format!("{}/{}", self.vendor.trim(), self.format.trim())
+        }
+    }
+}
+
+/// edits the focused provider field. the provider selection is chosen from the picker, and
+/// the name of an existing profile is its identity, so neither takes typed characters.
+fn edit_provider_field(form: &mut ProviderForm, character: Option<char>) {
+    let target = match form.field {
+        0 if form.editing.is_empty() => &mut form.id,
+        2 => &mut form.model,
+        3 => &mut form.base_url,
+        4 => &mut form.api_key_env,
+        5 => &mut form.token_file,
+        6 => &mut form.route,
+        7 => &mut form.api_version,
+        8 => &mut form.account_id,
+        9 => &mut form.anthropic_version,
+        10 => &mut form.anthropic_betas,
+        _ => return,
+    };
+    if let Some(character) = character {
+        target.push(character);
+    } else {
+        target.pop();
+    }
+}
+
 /// the add-new-project form: a group chosen from the daemon's list, a project name and an
 /// optional git url.
 #[derive(Debug, Clone, Default)]
@@ -2292,6 +2508,10 @@ pub enum PickerKind {
     Project,
     /// a group to add a new project under.
     Group,
+    /// a configured provider profile to edit or manage.
+    Provider,
+    /// a rig provider selection for the provider form.
+    ProviderSelect,
 }
 
 /// a list the operator chooses from, drawn over the interface.
@@ -2367,6 +2587,12 @@ pub enum Action {
     GroupAdd(Daemon, String),
     /// the operator confirmed deleting a group.
     GroupDelete(Daemon, String),
+    /// the operator submitted the add/edit-provider form.
+    ProviderSave(Box<ProviderForm>),
+    /// the operator chose a provider profile to activate.
+    ProviderActivate(Daemon, String),
+    /// the operator chose a provider profile to delete.
+    ProviderDelete(Daemon, String),
     /// keystrokes for the open terminal.
     TermInput(Vec<u8>),
     /// leave the open terminal, stopping its shell.
@@ -2396,6 +2622,10 @@ pub struct App {
     pub project_form: Option<ProjectForm>,
     /// the create-group form, when it is up.
     pub group_form: Option<GroupForm>,
+    /// the add/edit-provider form, when it is up.
+    pub provider_form: Option<ProviderForm>,
+    /// each daemon's provider profiles and supported providers, as last listed.
+    pub providers: std::collections::HashMap<Daemon, ProviderList>,
     /// a clone running on a daemon, shown as a progress screen.
     pub clone: Option<CloneProgress>,
     /// background git updates by daemon job id, so their result finds the right tab.
@@ -2457,6 +2687,8 @@ impl App {
             picker: None,
             project_form: None,
             group_form: None,
+            provider_form: None,
+            providers: std::collections::HashMap::new(),
             clone: None,
             git_jobs: std::collections::HashMap::new(),
             delete_confirm: None,
@@ -2774,6 +3006,70 @@ impl App {
         );
     }
 
+    /// stores the provider list one daemon reported.
+    pub fn set_providers(&mut self, daemon: Daemon, list: ProviderList) {
+        self.providers.insert(daemon, list);
+        self.touch();
+    }
+
+    /// opens the provider manager picker for `daemon`.
+    pub fn open_provider_picker(&mut self, daemon: Daemon) {
+        let list = self.providers.get(&daemon).cloned().unwrap_or_default();
+        let active = list.active.clone();
+        let mut items: Vec<PickerItem> = Vec::new();
+        if let Some(error) = &list.error {
+            items.push(PickerItem {
+                id: String::new(),
+                label: format!("  error: {error}"),
+            });
+        }
+        items.extend(list.profiles.iter().map(|profile| PickerItem {
+            id: profile.id.clone(),
+            label: format!(
+                "{} {}",
+                if profile.id == active {
+                    "\u{25cf}"
+                } else {
+                    "\u{25cb}"
+                },
+                profile.summary()
+            ),
+        }));
+        items.push(PickerItem {
+            id: "__add__".to_owned(),
+            label: "+ add provider".to_owned(),
+        });
+        self.pending_daemon = Some(daemon);
+        self.pending_group = None;
+        self.open_picker(
+            PickerKind::Provider,
+            format!("providers \u{00b7} {}", daemon.name()),
+            items,
+        );
+    }
+
+    /// opens the rig provider chooser over the provider form.
+    pub fn open_provider_select(&mut self, daemon: Daemon) {
+        let list = self.providers.get(&daemon).cloned().unwrap_or_default();
+        let items: Vec<PickerItem> = list
+            .supported
+            .iter()
+            .map(|provider| {
+                let key = if provider.api_key_envs.is_empty() {
+                    "no key".to_owned()
+                } else {
+                    provider.api_key_envs.join(", ")
+                };
+                PickerItem {
+                    id: provider.selection.clone(),
+                    label: format!("{} (key: {key})", provider.selection),
+                }
+            })
+            .collect();
+        self.pending_daemon = Some(daemon);
+        self.open_picker(PickerKind::ProviderSelect, "rig providers", items);
+    }
+
     /// opens a picker over the interface, replacing any that is already up.
     pub fn open_picker(
         &mut self,
@@ -2875,6 +3171,53 @@ impl App {
         picked.map_or(Action::None, |(kind, id)| match kind {
             PickerKind::Resume => Action::ResumePicked(id),
             PickerKind::Effort => Action::EffortPicked(id),
+            PickerKind::Provider if id == "__add__" => {
+                let daemon = self.pending_daemon.unwrap_or_else(|| self.tab().daemon);
+                let list = self.providers.get(&daemon).cloned().unwrap_or_default();
+                let mut form = ProviderForm::new(daemon);
+                if let Some(openai) = list.supported.first() {
+                    // keep the default openai profile when the list has it; otherwise take
+                    // the first provider rig supports so the form is always saveable.
+                    let preferred = list.supported("openai/openai").unwrap_or(openai);
+                    form.vendor.clone_from(&preferred.vendor);
+                    form.format.clone_from(&preferred.format);
+                    if let Some(env) = preferred.api_key_envs.first() {
+                        form.api_key_env.clone_from(env);
+                    }
+                }
+                self.provider_form = Some(form);
+                self.touch();
+                Action::None
+            }
+            PickerKind::Provider => {
+                let daemon = self.pending_daemon.unwrap_or_else(|| self.tab().daemon);
+                let item = self
+                    .providers
+                    .get(&daemon)
+                    .and_then(|list| list.profile(&id))
+                    .cloned();
+                if let Some(item) = item {
+                    self.provider_form = Some(ProviderForm::from_item(daemon, &item));
+                    self.touch();
+                }
+                Action::None
+            }
+            PickerKind::ProviderSelect => {
+                let daemon = self.pending_daemon.unwrap_or_else(|| self.tab().daemon);
+                let supported = self
+                    .providers
+                    .get(&daemon)
+                    .and_then(|list| list.supported(&id))
+                    .cloned();
+                if let (Some(form), Some(supported)) = (self.provider_form.as_mut(), supported) {
+                    form.vendor.clone_from(&supported.vendor);
+                    form.format.clone_from(&supported.format);
+                    form.api_key_env = supported.api_key_envs.first().cloned().unwrap_or_default();
+                    form.error = None;
+                }
+                self.touch();
+                Action::None
+            }
             PickerKind::Project if id == "__add__" => {
                 let daemon = self.pending_daemon.unwrap_or_else(|| self.tab().daemon);
                 self.project_form = Some(ProjectForm {
@@ -3067,6 +3410,57 @@ impl App {
                     self.pick_selected()
                 }
             }
+            KeyCode::Char('a')
+                if key.modifiers == KeyModifiers::NONE
+                    && self
+                        .picker
+                        .as_ref()
+                        .is_some_and(|picker| picker.kind == PickerKind::Provider) =>
+            {
+                let chosen = self.picker.as_ref().and_then(|picker| {
+                    let item = picker.items.get(picker.selected)?;
+                    (!item.id.is_empty() && item.id != "__add__").then(|| item.id.clone())
+                });
+                if let Some(id) = chosen {
+                    let daemon = self.pending_daemon.unwrap_or_else(|| self.tab().daemon);
+                    self.picker = None;
+                    self.touch();
+                    return Action::ProviderActivate(daemon, id);
+                }
+                Action::None
+            }
+            KeyCode::Char('n')
+                if key.modifiers == KeyModifiers::NONE
+                    && self
+                        .picker
+                        .as_ref()
+                        .is_some_and(|picker| picker.kind == PickerKind::Provider) =>
+            {
+                let daemon = self.pending_daemon.unwrap_or_else(|| self.tab().daemon);
+                self.picker = None;
+                self.provider_form = Some(ProviderForm::new(daemon));
+                self.touch();
+                Action::None
+            }
+            KeyCode::Char('d')
+                if key.modifiers == KeyModifiers::NONE
+                    && self
+                        .picker
+                        .as_ref()
+                        .is_some_and(|picker| picker.kind == PickerKind::Provider) =>
+            {
+                let chosen = self.picker.as_ref().and_then(|picker| {
+                    let item = picker.items.get(picker.selected)?;
+                    (!item.id.is_empty() && item.id != "__add__").then(|| item.id.clone())
+                });
+                if let Some(id) = chosen {
+                    let daemon = self.pending_daemon.unwrap_or_else(|| self.tab().daemon);
+                    self.picker = None;
+                    self.touch();
+                    return Action::ProviderDelete(daemon, id);
+                }
+                Action::None
+            }
             KeyCode::Char('c')
                 if key.modifiers == KeyModifiers::NONE
                     && self.picker.as_ref().is_some_and(|picker| {
@@ -3139,6 +3533,15 @@ impl App {
                 if self
                     .picker
                     .as_ref()
+                    .is_some_and(|picker| picker.kind == PickerKind::ProviderSelect)
+                {
+                    self.picker = None;
+                    self.touch();
+                    return Action::None;
+                }
+                if self
+                    .picker
+                    .as_ref()
                     .is_some_and(|picker| picker.kind == PickerKind::Project)
                 {
                     self.open_group_picker();
@@ -3152,6 +3555,75 @@ impl App {
                 self.delete_confirm = None;
                 self.touch();
                 Action::None
+            }
+            _ => Action::None,
+        }
+    }
+
+    /// keys while the add/edit-provider form is open.
+    fn on_provider_form_key(&mut self, key: KeyEvent) -> Action {
+        let Some(form) = self.provider_form.as_mut() else {
+            return Action::None;
+        };
+        match key.code {
+            KeyCode::Esc => {
+                let daemon = form.daemon;
+                self.provider_form = None;
+                self.open_provider_picker(daemon);
+                Action::None
+            }
+            KeyCode::Tab | KeyCode::Down => {
+                form.field = form.field.saturating_add(1) % ProviderForm::FIELD_COUNT;
+                form.error = None;
+                self.touch();
+                Action::None
+            }
+            KeyCode::Up | KeyCode::BackTab => {
+                form.field = form
+                    .field
+                    .checked_sub(1)
+                    .unwrap_or(ProviderForm::FIELD_COUNT - 1);
+                form.error = None;
+                self.touch();
+                Action::None
+            }
+            KeyCode::Backspace => {
+                edit_provider_field(form, None);
+                self.touch();
+                Action::None
+            }
+            KeyCode::Char(c) => {
+                edit_provider_field(form, Some(c));
+                form.error = None;
+                self.touch();
+                Action::None
+            }
+            KeyCode::Enter => {
+                if form.field == 1 {
+                    let daemon = form.daemon;
+                    self.open_provider_select(daemon);
+                    return Action::None;
+                }
+                let id = form.id.trim().to_owned();
+                if id.is_empty()
+                    || !id
+                        .chars()
+                        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
+                {
+                    form.error =
+                        Some("name must be letters, digits, dot, dash or underscore".to_owned());
+                    self.touch();
+                    return Action::None;
+                }
+                if form.vendor.trim().is_empty() {
+                    form.error = Some("choose a rig provider".to_owned());
+                    self.touch();
+                    return Action::None;
+                }
+                let submitted = Box::new(form.clone());
+                self.provider_form = None;
+                self.touch();
+                Action::ProviderSave(submitted)
             }
             _ => Action::None,
         }
@@ -3421,6 +3893,9 @@ impl App {
         }
         if self.picker.is_some() {
             return self.on_picker_key(key);
+        }
+        if self.provider_form.is_some() {
+            return self.on_provider_form_key(key);
         }
         if self.tab().queue_focus.is_some() {
             return self.on_queue_key(key);

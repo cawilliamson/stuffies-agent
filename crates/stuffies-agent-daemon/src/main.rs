@@ -12,9 +12,6 @@
 )]
 
 use std::process::ExitCode;
-use std::sync::Arc;
-
-use sa_core::llm::{OpenAiProvider, Provider};
 use stuffies_agent_daemon::{run, Config};
 
 #[tokio::main]
@@ -28,30 +25,21 @@ async fn main() -> ExitCode {
         )
         .init();
 
-    let provider = match provider() {
-        Ok(provider) => provider,
-        Err(message) => {
-            eprintln!("sa-daemon: {message}");
+    let path = sa_paths::config_path();
+    let app_config = match sa_paths::AppConfig::load_from(&path) {
+        Ok(config) => config,
+        Err(err) => {
+            eprintln!("sa-daemon: {err}");
             return ExitCode::FAILURE;
         }
     };
-
-    match run(Config::from_env(), provider, shutdown_signal()).await {
+    match run(Config::from_app(app_config, path), None, shutdown_signal()).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("sa-daemon: {err}");
             ExitCode::FAILURE
         }
     }
-}
-
-/// the model provider, built from the environment.
-fn provider() -> Result<Arc<dyn Provider>, String> {
-    OpenAiProvider::from_env()
-        .map(|provider| Arc::new(provider) as Arc<dyn Provider>)
-        .map_err(|err| {
-            format!("no model credentials ({err}); set OPENAI_API_TOKEN or SA_TOKEN_FILE")
-        })
 }
 
 /// resolves on ctrl-c or sigterm, which is what a service manager sends.

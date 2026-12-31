@@ -60,24 +60,33 @@ pub enum Command {
     Sessions,
 }
 
-/// the daemon socket. `SA_SOCKET` overrides the default so several daemons can coexist.
-#[must_use]
-pub fn socket_path() -> PathBuf {
-    std::env::var_os("SA_SOCKET").map_or_else(sa_paths::default_socket_path, PathBuf::from)
+/// the managed configuration, or the reason it could not be read.
+pub fn config() -> std::result::Result<sa_paths::AppConfig, String> {
+    sa_paths::AppConfig::load().map_err(|err| err.to_string())
 }
 
-/// the remote daemon's address (`SA_REMOTE`), which replaces the unix socket when set.
+/// the daemon socket from the managed config.
 #[must_use]
-pub fn remote_addr() -> Option<String> {
-    std::env::var("SA_REMOTE")
-        .ok()
+pub fn socket_path(config: &sa_paths::AppConfig) -> PathBuf {
+    config.socket_path()
+}
+
+/// the remote daemon's address from the managed config, when one is set.
+#[must_use]
+pub fn remote_addr(config: &sa_paths::AppConfig) -> Option<String> {
+    config
+        .client
+        .remote
+        .clone()
         .filter(|addr| !addr.trim().is_empty())
 }
 
-/// the remote daemon's public key as hex (`SA_DAEMON_KEY`), which a tcp client pins.
+/// the remote daemon's public key as hex from the managed config, which a tcp client pins.
 #[must_use]
-pub fn daemon_key() -> Option<String> {
-    std::env::var("SA_DAEMON_KEY")
-        .ok()
+pub fn daemon_key(config: &sa_paths::AppConfig) -> Option<String> {
+    config
+        .client
+        .daemon_key
+        .clone()
         .filter(|key| !key.trim().is_empty())
 }

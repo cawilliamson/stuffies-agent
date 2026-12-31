@@ -99,7 +99,7 @@ impl Hub {
             .openpty(size)
             .map_err(|err| TermError::Io(err.to_string()))?;
 
-        let cmd = shell_command(cwd);
+        let cmd = shell_command(self.manager.shell(), cwd);
 
         let mut child = pair
             .slave
@@ -245,8 +245,13 @@ impl Hub {
 /// carries the guards that say the login files have already been sourced. the operator's own
 /// shell must build its own: the guards are dropped, or a nixos shell keeps the daemon's path
 /// and everything in the user's profile (`zoxide`, `direnv`) is missing.
-fn shell_command(cwd: Option<&str>) -> CommandBuilder {
-    let mut cmd = CommandBuilder::new(shell());
+fn shell_command(shell: &str, cwd: Option<&str>) -> CommandBuilder {
+    let shell = if shell.trim().is_empty() {
+        "/bin/sh"
+    } else {
+        shell.trim()
+    };
+    let mut cmd = CommandBuilder::new(shell);
     cmd.env("TERM", "xterm-256color");
     for guard in SHELL_SETUP_GUARDS {
         cmd.env_remove(guard);
@@ -268,14 +273,6 @@ const SHELL_SETUP_GUARDS: &[&str] = &[
     "__HM_ZSH_SESS_VARS_SOURCED",
     "__NIXOS_SET_ENVIRONMENT_DONE",
 ];
-
-/// the shell a terminal opens: the operator's own, from `SHELL`, and `sh` when unset.
-fn shell() -> String {
-    std::env::var("SHELL")
-        .ok()
-        .filter(|shell| !shell.trim().is_empty())
-        .unwrap_or_else(|| "/bin/sh".to_owned())
-}
 
 /// the params every terminal method names its terminal with.
 pub fn term_id(params: &Value) -> Result<String, RpcError> {
@@ -316,7 +313,7 @@ mod tests {
     #[test]
     fn the_shell_is_not_told_its_startup_files_are_already_sourced() {
         if std::env::var("SA_TERM_GUARD_PROBE").is_ok() {
-            let cmd = shell_command(None);
+            let cmd = shell_command("/bin/sh", None);
             for guard in SHELL_SETUP_GUARDS {
                 assert!(
                     cmd.get_env(guard).is_none(),

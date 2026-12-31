@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use rig_cassette::http::{CassetteMode, CassetteSpec, ProviderCassette, RecordVia};
 use sa_core::agent::{Agent, BoxFuture, EventSink, ToolExecutor, ToolOutcome, TurnRequest};
-use sa_core::llm::{OpenAiProvider, Provider, ToolCall, ToolSpec};
+use sa_core::llm::{Provider, RigProvider, ToolCall, ToolSpec};
 use sa_core::store::StoreError;
 use serde_json::{json, Value};
 
@@ -240,7 +240,7 @@ async fn a_recorded_turn_replays_without_a_provider() {
     )
     .await;
 
-    let provider = OpenAiProvider::new(cassette.base_url(), cassette.api_key("OPENAI_API_TOKEN"))
+    let provider = RigProvider::new(cassette.base_url(), cassette.api_key("OPENAI_API_TOKEN"))
         .expect("provider");
     let sink = Arc::new(RecordingSink::default());
     let agent = Agent::new(

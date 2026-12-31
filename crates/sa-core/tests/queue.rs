@@ -36,7 +36,10 @@ impl Provider for GatedProvider {
     fn model(
         &self,
         model: &str,
-    ) -> sa_core::rig_core::DynModel<sa_core::rig_core::operation::Completion> {
+    ) -> Result<
+        sa_core::rig_core::DynModel<sa_core::rig_core::operation::Completion>,
+        sa_core::llm::LlmError,
+    > {
         let entered = Arc::clone(&self.entered);
         let release = Arc::clone(&self.release);
         let (tx, rx) = mpsc::channel(8);
@@ -45,7 +48,7 @@ impl Provider for GatedProvider {
             release.notified().await;
             tx.send(done("stop", 1, 1, 0)).await.unwrap_or(());
         });
-        model_from_receiver(model, rx)
+        Ok(model_from_receiver(model, rx))
     }
 }
 

@@ -6,18 +6,29 @@
     reason = "tests assert by panicking"
 )]
 
-use std::io::{BufRead, BufReader, Read as _, Write};
-use std::path::PathBuf;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 const CLIENT: &str = env!("CARGO_BIN_EXE_sa");
 
-/// a client process with the ambient remote-daemon settings cleared, so the tests speak to
-/// the daemon they started over its unix socket.
+/// a client process with a clean environment; tests that speak to a daemon point
+/// `XDG_CONFIG_HOME` at the config root they wrote.
 fn client() -> Command {
     let mut command = Command::new(CLIENT);
-    command.env_remove("SA_REMOTE").env_remove("SA_DAEMON_KEY");
+    for var in [
+        "SA_REMOTE",
+        "SA_DAEMON_KEY",
+        "SA_SOCKET",
+        "SA_DIR",
+        "SA_STATE_DIR",
+        "SA_TOKEN_FILE",
+        "OPENAI_API_ENDPOINT",
+        "OPENAI_API_TOKEN",
+    ] {
+        command.env_remove(var);
+    }
     command
 }
 
@@ -29,9 +40,46 @@ fn daemon_bin() -> PathBuf {
     ))
 }
 
+/// writes a managed config file under `dir/config/stuffies-agent/config.json` and returns
+/// the config home to hand the client or daemon in `XDG_CONFIG_HOME`.
+fn write_config(dir: &Path, value: &serde_json::Value) -> PathBuf {
+    let home = dir.join("config");
+    let file = home.join("stuffies-agent").join("config.json");
+    std::fs::create_dir_all(file.parent().expect("parent")).expect("config dirs");
+    std::fs::write(&file, serde_json::to_string_pretty(value).expect("json")).expect("write");
+    home
+}
+
+/// a config that points the daemon and client at explicit paths and a closed provider port.
+fn test_config(socket: &Path, root: &Path) -> serde_json::Value {
+    let app = root.join("app");
+    let state = root.join("state");
+    let token = root.join("token");
+    std::fs::write(&token, "test-token").expect("write token");
+    serde_json::json!({
+        "paths": {
+            "runtime_dir": root,
+            "socket_path": socket,
+            "state_dir": state,
+            "data_dir": app,
+        },
+        "providers": {
+            "active": "default",
+            "profiles": [{
+                "id": "default",
+                "vendor": "openai",
+                "format": "openai",
+                "model": "",
+                "base_url": "http://127.0.0.1:1/v1",
+                "token_file": token,
+            }]
+        }
+    })
+}
+
 struct Daemon {
     child: Child,
-    socket: PathBuf,
+    config_home: PathBuf,
     dir: tempfile::TempDir,
 }
 
@@ -48,24 +96,12 @@ impl Daemon {
     fn start() -> Self {
         let dir = tempfile::tempdir().expect("tempdir");
         let socket = dir.path().join("daemon.sock");
-
-        // a placeholder token, so the backend starts: it refuses to run without one, and the
-        // suite stays hermetic whatever the shell that started it exported. no turn here
-        // reaches an endpoint, so the value never matters.
-        let token = dir.path().join("token");
-        std::fs::write(&token, "test-token").expect("write token");
+        let config_home = write_config(dir.path(), &test_config(&socket, dir.path()));
         let child = Command::new(daemon_bin())
-            .env_remove("SA_REMOTE")
-            .env_remove("SA_DAEMON_KEY")
-            .env("SA_SOCKET", &socket)
+            .env("XDG_CONFIG_HOME", &config_home)
             .env("XDG_RUNTIME_DIR", dir.path())
-            .env("XDG_CONFIG_HOME", dir.path().join("config"))
-            .env("SA_STATE_DIR", dir.path().join("state"))
-            .env("SA_DIR", dir.path().join("app"))
-            .env("SA_TOKEN_FILE", &token)
-            // a closed port, so a turn fails on the connection rather than the internet.
-            .env("OPENAI_API_ENDPOINT", "http://127.0.0.1:1/v1")
-            .env_remove("OPENAI_API_TOKEN")
+            .env("XDG_STATE_HOME", dir.path())
+            .env("XDG_DATA_HOME", dir.path())
             .stderr(Stdio::null())
             .stdout(Stdio::null())
             .spawn()
@@ -76,7 +112,11 @@ impl Daemon {
             .expect("deadline");
         while sa_core::clock::now() < deadline {
             if socket.exists() {
-                return Self { child, socket, dir };
+                return Self {
+                    child,
+                    config_home,
+                    dir,
+                };
             }
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -133,7 +173,7 @@ fn ping_cli_reports_version() {
 
     let out = client()
         .arg("ping")
-        .env("SA_SOCKET", &daemon.socket)
+        .env("XDG_CONFIG_HOME", &daemon.config_home)
         .output()
         .expect("run sa ping");
 
@@ -153,10 +193,14 @@ fn ping_cli_reports_version() {
 fn ping_cli_fails_when_the_daemon_is_absent() {
     let dir = tempfile::tempdir().expect("tempdir");
     let missing = dir.path().join("nope.sock");
+    let config_home = write_config(
+        dir.path(),
+        &serde_json::json!({"paths": {"socket_path": missing}}),
+    );
 
     let out = client()
         .arg("ping")
-        .env("SA_SOCKET", &missing)
+        .env("XDG_CONFIG_HOME", &config_home)
         .output()
         .expect("run sa ping");
 
@@ -171,7 +215,7 @@ fn stdio_proxy_serves_ping() {
 
     let mut child = client()
         .args(["rpc", "--stdio"])
-        .env("SA_SOCKET", &daemon.socket)
+        .env("XDG_CONFIG_HOME", &daemon.config_home)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -209,7 +253,7 @@ fn stdio_proxy_relays_errors_verbatim() {
 
     let mut child = client()
         .args(["rpc", "--stdio"])
-        .env("SA_SOCKET", &daemon.socket)
+        .env("XDG_CONFIG_HOME", &daemon.config_home)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -238,10 +282,14 @@ fn stdio_proxy_relays_errors_verbatim() {
 fn stdio_proxy_exits_nonzero_when_daemon_absent() {
     let dir = tempfile::tempdir().expect("tempdir");
     let missing = dir.path().join("nope.sock");
+    let config_home = write_config(
+        dir.path(),
+        &serde_json::json!({"paths": {"socket_path": missing}}),
+    );
 
     let status = client()
         .args(["rpc", "--stdio"])
-        .env("SA_SOCKET", &missing)
+        .env("XDG_CONFIG_HOME", &config_home)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -258,7 +306,7 @@ fn no_subcommand_attaches_to_the_most_recent_session() {
     // stdin is not a terminal here, so attach falls back to line mode; with no input it
     // attaches, prints the banner, then exits on EOF.
     let out = client()
-        .env("SA_SOCKET", &daemon.socket)
+        .env("XDG_CONFIG_HOME", &daemon.config_home)
         .stdin(Stdio::null())
         .output()
         .expect("run sa with no arguments");
@@ -289,7 +337,7 @@ fn attached_id(stdout: &str) -> String {
 fn sa(daemon: &Daemon, work: &std::path::Path, args: &[&str]) -> String {
     let out = client()
         .args(args)
-        .env("SA_SOCKET", &daemon.socket)
+        .env("XDG_CONFIG_HOME", &daemon.config_home)
         .current_dir(work)
         .stdin(Stdio::null())
         .output()
@@ -327,11 +375,14 @@ fn context_is_inspectable_before_a_session_exists() {
     std::fs::create_dir_all(&project).expect("dirs");
     std::fs::create_dir_all(app.join("context/work/demo")).expect("dirs");
     std::fs::write(app.join("context/work/demo/AGENTS.md"), "be brief").expect("write");
+    let config_home = write_config(
+        work.path(),
+        &serde_json::json!({"paths": {"data_dir": app}}),
+    );
     let out = client()
         .args(["context", "--dir", project.to_str().expect("utf8")])
         .current_dir(work.path())
-        .env("SA_DIR", &app)
-        .env("XDG_CONFIG_HOME", work.path().join("config"))
+        .env("XDG_CONFIG_HOME", config_home)
         .output()
         .expect("run sa context");
     assert!(
@@ -378,7 +429,7 @@ fn an_unknown_session_id_is_refused() {
     let daemon = Daemon::start();
     let out = client()
         .args(["attach", "--session", "nope"])
-        .env("SA_SOCKET", &daemon.socket)
+        .env("XDG_CONFIG_HOME", &daemon.config_home)
         .stdin(Stdio::null())
         .output()
         .expect("run sa attach");
@@ -420,21 +471,13 @@ fn first_run_needs_no_setup() {
     let dir = tempfile::tempdir().expect("tempdir");
     let runtime = dir.path().join("run/nested");
     let state = dir.path().join("state/nested");
-    let token = dir.path().join("token");
-    std::fs::write(&token, "test-token").expect("write token");
     let socket = runtime.join("stuffies-agent").join("daemon.sock");
 
     let mut child = Command::new(daemon_bin())
-        .env_remove("SA_REMOTE")
-        .env_remove("SA_DAEMON_KEY")
         .env("XDG_RUNTIME_DIR", &runtime)
-        .env_remove("SA_SOCKET")
-        .env("SA_STATE_DIR", &state)
+        .env("XDG_STATE_HOME", &state)
+        .env("XDG_DATA_HOME", dir.path().join("data"))
         .env("XDG_CONFIG_HOME", dir.path().join("config"))
-        .env("SA_DIR", dir.path().join("app"))
-        .env("SA_TOKEN_FILE", &token)
-        .env("OPENAI_API_ENDPOINT", "http://127.0.0.1:1/v1")
-        .env_remove("OPENAI_API_TOKEN")
         .stderr(Stdio::null())
         .stdout(Stdio::null())
         .spawn()
@@ -452,7 +495,7 @@ fn first_run_needs_no_setup() {
         socket.display()
     );
     assert!(
-        state.join("sa.db").exists(),
+        state.join("stuffies-agent/sa.db").exists(),
         "the daemon did not create its state directory at {}",
         state.display()
     );
@@ -460,66 +503,67 @@ fn first_run_needs_no_setup() {
     drop(child.wait());
 }
 
-/// a missing token is an error at start: the daemon refuses to run rather than serving
-/// turns it cannot answer. the environment is the child process's own, so nothing here
-/// touches the environment the test runs in.
+/// a missing token does not stop the daemon: the provider manager has to stay reachable so
+/// the operator can configure one. the missing credential fails on the first model call.
 ///
 /// Requirement: Credentials belong to the daemon
-/// The daemon SHALL read the endpoint from `OPENAI_API_ENDPOINT` and the token from
-/// `OPENAI_API_TOKEN`, or from the file named by `SA_TOKEN_FILE`. That file MAY hold the token
-/// alone or an environment file with an `OPENAI_API_TOKEN` or `VLLM_API_KEY` line, quoted or bare.
-/// Clients SHALL never see a key.
+/// The daemon SHALL start without provider credentials so the provider manager can be used,
+/// and SHALL fail a model call that has none with the missing credential named.
 #[test]
 #[expect(
     clippy::disallowed_methods,
     reason = "a synchronous test helper polls the daemon child with a short sleep"
 )]
-fn a_missing_token_is_an_error_at_start() {
+fn a_missing_token_does_not_prevent_start() {
     let dir = tempfile::tempdir().expect("tempdir");
+    let socket = dir.path().join("daemon.sock");
+    let config_home = write_config(
+        dir.path(),
+        &serde_json::json!({
+            "paths": {
+                "runtime_dir": dir.path(),
+                "socket_path": socket,
+                "state_dir": dir.path().join("state"),
+                "data_dir": dir.path().join("app"),
+            },
+            "providers": {
+                "active": "default",
+                "profiles": [{
+                    "id": "default",
+                    "vendor": "openai",
+                    "format": "openai",
+                    "token_file": dir.path().join("absent"),
+                }]
+            }
+        }),
+    );
     let mut child = Command::new(daemon_bin())
-        .env("SA_SOCKET", dir.path().join("daemon.sock"))
+        .env("XDG_CONFIG_HOME", &config_home)
         .env("XDG_RUNTIME_DIR", dir.path())
-        .env("XDG_CONFIG_HOME", dir.path().join("config"))
-        .env("SA_STATE_DIR", dir.path().join("state"))
-        .env("SA_TOKEN_FILE", dir.path().join("absent"))
-        .env_remove("OPENAI_API_TOKEN")
+        .env("XDG_STATE_HOME", dir.path())
+        .env("XDG_DATA_HOME", dir.path())
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .spawn()
         .expect("spawn daemon");
 
-    // a daemon that started anyway would run for ever, so the wait is bounded and the child
-    // is killed rather than left behind.
     let deadline = sa_core::clock::now()
         .checked_add(Duration::from_secs(10))
         .expect("deadline");
-    let status = loop {
-        if let Some(status) = child.try_wait().expect("try_wait") {
-            break Some(status);
-        }
-        if sa_core::clock::now() >= deadline {
-            break None;
-        }
+    while sa_core::clock::now() < deadline && !socket.exists() {
         std::thread::sleep(Duration::from_millis(20));
-    };
-    let Some(status) = status else {
-        drop(child.kill());
-        drop(child.wait());
-        panic!("the daemon started without a token and kept running");
-    };
-    assert!(!status.success(), "a missing token must fail the start");
-    let mut stderr = String::new();
-    child
-        .stderr
-        .take()
-        .expect("stderr")
-        .read_to_string(&mut stderr)
-        .expect("read stderr");
+    }
     assert!(
-        stderr.contains("no model credentials"),
-        "the cause is not named: {stderr}"
+        socket.exists(),
+        "the daemon did not start without credentials"
     );
+    assert!(
+        child.try_wait().expect("try_wait").is_none(),
+        "the daemon exited instead of staying up for provider management"
+    );
+    drop(child.kill());
+    drop(child.wait());
 }
 
 /// a turn that never reached its own end is a failure, and the exit status is the only way
@@ -531,7 +575,7 @@ fn run_cli_exits_nonzero_when_the_turn_fails() {
 
     let out = client()
         .args(["run", "-p", "hello"])
-        .env("SA_SOCKET", &daemon.socket)
+        .env("XDG_CONFIG_HOME", &daemon.config_home)
         .current_dir(work.path())
         .stdin(Stdio::null())
         .output()
@@ -558,7 +602,7 @@ fn opening_sa_ignores_the_launch_directory_and_reuses_the_project_session() {
 
     let run = |dir: &std::path::Path| {
         let out = client()
-            .env("SA_SOCKET", &daemon.socket)
+            .env("XDG_CONFIG_HOME", &daemon.config_home)
             .current_dir(dir)
             .stdin(Stdio::null())
             .output()

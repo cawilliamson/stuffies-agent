@@ -71,8 +71,8 @@ impl Daemons {
     /// every event a daemon emits is delivered once per subscribed connection. attaching the
     /// same daemon as both local and remote would therefore apply each delta twice, which is
     /// how a transcript starts saying everything twice. the handshake gives each daemon
-    /// process an instance id, so this cannot slip through as a misconfigured `SA_REMOTE`
-    /// or `SA_SOCKET`.
+    /// process an instance id, so this cannot slip through as a misconfigured `client.remote`
+    /// or `paths.socket_path`.
     #[must_use]
     pub fn with_remote(mut self, client: Client) -> Self {
         let local = self.local.instance_id();
@@ -215,6 +215,7 @@ pub fn draw<B: ratatui::backend::Backend>(
                 frame.set_cursor_position((x, y));
             }
             ui::attachment_preview(frame, app);
+            ui::provider_form_panel(frame, app);
             ui::picker(frame, app);
             ui::project_form_panel(frame, app);
             ui::group_form_panel(frame, app);
@@ -247,9 +248,12 @@ pub async fn run(daemons: &mut Daemons, landing: Landing) -> Result<(), String> 
     // newline arrives as a send. it is pushed unconditionally: asking first needs a reply
     // many terminals never send, and one that does not speak the protocol ignores the
     // sequence.
-    // SA_KEYLOG writes what the terminal actually delivers, which is the only way to tell a
-    // key the terminal cannot report from a key we mishandle.
-    let keylog = std::env::var_os("SA_KEYLOG").map(std::path::PathBuf::from);
+    // client.keylog writes what the terminal actually delivers, which is the only way to
+    // tell a key the terminal cannot report from a key we mishandle.
+    let keylog = sa_paths::AppConfig::load()
+        .unwrap_or_default()
+        .client
+        .keylog;
     if let Some(path) = &keylog {
         use std::io::Write as _;
         let mut file = std::fs::File::create(path).ok();
@@ -465,8 +469,11 @@ where
         app.tab_mut().push(app::Role::Error, notice);
     }
 
-    // what the terminal actually delivers, when SA_KEYLOG names a file.
-    let keylog = std::env::var_os("SA_KEYLOG").map(std::path::PathBuf::from);
+    // what the terminal actually delivers, when client.keylog names a file.
+    let keylog = sa_paths::AppConfig::load()
+        .unwrap_or_default()
+        .client
+        .keylog;
 
     let mut ticker = tokio::time::interval(std::time::Duration::from_millis(250));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -864,6 +871,243 @@ async fn apply_project_action(
     Ok(Flow::Continue)
 }
 
+/// reads a provider list response into the app's shape.
+fn parse_provider_list(value: &Value) -> app::ProviderList {
+    let profiles = value
+        .get("profiles")
+        .and_then(Value::as_array)
+        .map(|profiles| {
+            profiles
+                .iter()
+                .filter_map(|profile| {
+                    Some(app::ProviderItem {
+                        id: profile.get("id")?.as_str()?.to_owned(),
+                        vendor: profile.get("vendor")?.as_str()?.to_owned(),
+                        format: profile
+                            .get("format")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned(),
+                        model: profile
+                            .get("model")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned(),
+                        base_url: profile
+                            .get("base_url")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned(),
+                        api_key_env: profile
+                            .get("api_key_env")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned(),
+                        token_file: profile
+                            .get("token_file")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned(),
+                        route: profile
+                            .get("route")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned(),
+                        api_version: profile
+                            .get("api_version")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned(),
+                        account_id: profile
+                            .get("account_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned(),
+                        anthropic_version: profile
+                            .get("anthropic_version")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned(),
+                        anthropic_betas: profile
+                            .get("anthropic_betas")
+                            .and_then(Value::as_array)
+                            .map(|betas| {
+                                betas
+                                    .iter()
+                                    .filter_map(|beta| beta.as_str().map(str::to_owned))
+                                    .collect()
+                            })
+                            .unwrap_or_default(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let supported = value
+        .get("supported")
+        .and_then(Value::as_array)
+        .map(|supported| {
+            supported
+                .iter()
+                .filter_map(|provider| {
+                    Some(app::SupportedItem {
+                        selection: provider.get("selection")?.as_str()?.to_owned(),
+                        vendor: provider.get("vendor")?.as_str()?.to_owned(),
+                        format: provider
+                            .get("format")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned(),
+                        api_key_envs: provider
+                            .get("api_key_envs")
+                            .and_then(Value::as_array)
+                            .map(|envs| {
+                                envs.iter()
+                                    .filter_map(|env| env.as_str().map(str::to_owned))
+                                    .collect()
+                            })
+                            .unwrap_or_default(),
+                        requires_credential: provider
+                            .get("requires_credential")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                        default_base_url: provider
+                            .get("default_base_url")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    app::ProviderList {
+        active: value
+            .get("active")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        profiles,
+        supported,
+        config_path: value
+            .get("config_path")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        error: value
+            .get("error")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+    }
+}
+
+/// the provider profile json the daemon expects from one form.
+fn provider_profile_json(form: &app::ProviderForm) -> Value {
+    let betas: Vec<String> = form
+        .anthropic_betas
+        .split(',')
+        .map(|beta| beta.trim().to_owned())
+        .filter(|beta| !beta.is_empty())
+        .collect();
+    json!({
+        "id": form.id.trim(),
+        "vendor": form.vendor.trim(),
+        "format": form.format.trim(),
+        "model": form.model.trim(),
+        "base_url": form.base_url.trim(),
+        "api_key_env": form.api_key_env.trim(),
+        "token_file": form.token_file.trim(),
+        "route": form.route.trim(),
+        "api_version": form.api_version.trim(),
+        "account_id": form.account_id.trim(),
+        "anthropic_version": form.anthropic_version.trim(),
+        "anthropic_betas": betas,
+    })
+}
+
+/// saves, activates or deletes one provider profile and refreshes the manager.
+#[expect(
+    clippy::future_not_send,
+    reason = "the tui editor holds an rc clipboard, so this future runs on the main task and is never spawned"
+)]
+async fn apply_provider_action(
+    daemons: &mut Daemons,
+    app: &mut App,
+    action: Action,
+) -> Result<Flow, String> {
+    match action {
+        Action::ProviderSave(form) => {
+            let form = *form;
+            let daemon = form.daemon;
+            let Some(client) = daemons.client(daemon) else {
+                return Ok(Flow::Skip);
+            };
+            let profile = provider_profile_json(&form);
+            match rpc(client, "provider.save", json!({"profile": profile})).await {
+                Ok(list) => {
+                    app.set_providers(daemon, parse_provider_list(&list));
+                    app.provider_form = None;
+                    app.served = model_catalog(client).await.into_iter().collect();
+                    app.open_provider_picker(daemon);
+                    app.tab_mut().push(
+                        app::Role::System,
+                        format!("provider saved: {}", form.id.trim()),
+                    );
+                }
+                Err(err) => {
+                    let mut failed = form;
+                    failed.error = Some(err.clone());
+                    app.provider_form = Some(failed);
+                    app.tab_mut().push(app::Role::Error, err);
+                }
+            }
+        }
+        Action::ProviderActivate(daemon, id) => {
+            let Some(client) = daemons.client(daemon) else {
+                return Ok(Flow::Skip);
+            };
+            match rpc(client, "provider.activate", json!({"id": id})).await {
+                Ok(list) => {
+                    let parsed = parse_provider_list(&list);
+                    if let Some(error) = &parsed.error {
+                        app.tab_mut()
+                            .push(app::Role::Error, format!("provider: {error}"));
+                    }
+                    app.set_providers(daemon, parsed);
+                    app.served = model_catalog(client).await.into_iter().collect();
+                    app.open_provider_picker(daemon);
+                    app.tab_mut()
+                        .push(app::Role::System, format!("provider activated: {id}"));
+                }
+                Err(err) => {
+                    app.tab_mut().push(app::Role::Error, err);
+                    app.open_provider_picker(daemon);
+                }
+            }
+        }
+        Action::ProviderDelete(daemon, id) => {
+            let Some(client) = daemons.client(daemon) else {
+                return Ok(Flow::Skip);
+            };
+            match rpc(client, "provider.delete", json!({"id": id})).await {
+                Ok(list) => {
+                    app.set_providers(daemon, parse_provider_list(&list));
+                    app.open_provider_picker(daemon);
+                    app.tab_mut()
+                        .push(app::Role::System, format!("provider deleted: {id}"));
+                }
+                Err(err) => {
+                    app.tab_mut().push(app::Role::Error, err);
+                    app.open_provider_picker(daemon);
+                }
+            }
+        }
+        _ => {}
+    }
+    app.touch();
+    Ok(Flow::Continue)
+}
+
 /// the queue actions: editing, dropping and taking back messages waiting for the turn.
 #[expect(
     clippy::future_not_send,
@@ -944,6 +1188,12 @@ async fn apply_action(
 ) -> Result<Flow, String> {
     if matches!(
         &action,
+        Action::ProviderSave(_) | Action::ProviderActivate(..) | Action::ProviderDelete(..)
+    ) {
+        return apply_provider_action(daemons, app, action).await;
+    }
+    if matches!(
+        &action,
         Action::ProjectPicked(..)
             | Action::ProjectAdd { .. }
             | Action::ProjectDelete(..)
@@ -981,6 +1231,9 @@ async fn apply_action(
         | Action::GroupAdd(..)
         | Action::GroupDelete(..) => {
             unreachable!("project actions are handled above");
+        }
+        Action::ProviderSave(_) | Action::ProviderActivate(..) | Action::ProviderDelete(..) => {
+            unreachable!("provider actions are handled above");
         }
         Action::Cancel
         | Action::Dequeue
@@ -2969,6 +3222,13 @@ async fn run_command(
             drop(rpc(client, "turn.cancel", json!({"session_id": sid})).await);
         }
         "/project" | "/projects" => project_command(client, app, name, arg, daemon).await?,
+        "/providers" | "/provider" => match rpc(client, "provider.list", json!({})).await {
+            Ok(list) => {
+                app.set_providers(daemon, parse_provider_list(&list));
+                app.open_provider_picker(daemon);
+            }
+            Err(err) => app.tab_mut().push(app::Role::Error, err),
+        },
         "/effort" if arg.is_empty() => {
             // the catalog is read at startup, so refresh it when there is nothing to
             // offer yet.

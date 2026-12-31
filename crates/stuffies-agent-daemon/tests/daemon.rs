@@ -161,9 +161,13 @@ async fn refuses_to_bind_over_a_live_daemon() {
     let daemon = Daemon::start().await;
 
     let cfg = daemon.config();
-    let err = run(cfg, Arc::new(ScriptedProvider::new(Vec::new())), async {})
-        .await
-        .expect_err("must refuse");
+    let err = run(
+        cfg,
+        Some(Arc::new(ScriptedProvider::new(Vec::new()))),
+        async {},
+    )
+    .await
+    .expect_err("must refuse");
     assert!(
         err.to_string().contains("another daemon"),
         "unexpected error: {err}"
@@ -193,7 +197,7 @@ async fn bind_creates_a_missing_socket_directory() {
 #[test]
 fn the_default_state_dir_is_absolute_and_outside_the_cwd() {
     // an unset XDG_STATE_HOME must fall back to $HOME/.local/state, never to `./.sa`.
-    let cfg = Config::from_env();
+    let cfg = Config::from_app(sa_paths::AppConfig::default(), sa_paths::config_path());
     assert!(
         cfg.state_dir.is_absolute(),
         "state dir must be absolute, got {}",

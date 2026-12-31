@@ -6,6 +6,13 @@
 
 use std::path::PathBuf;
 
+mod config;
+
+pub use config::{
+    AppConfig, ClientConfig, ConfigError, DaemonConfig, LspConfig, PathsConfig, ProviderProfile,
+    ProvidersConfig, WebConfig, CONFIG_FILE, DEFAULT_HTTP_TIMEOUT_SECS,
+};
+
 /// the socket file name inside the runtime directory.
 pub const SOCKET_FILE: &str = "daemon.sock";
 
@@ -22,27 +29,45 @@ pub fn default_runtime_dir() -> PathBuf {
         })
 }
 
-/// the default socket path under the runtime directory, overridden by `SA_SOCKET`.
+/// the default socket path under the runtime directory.
 #[must_use]
 pub fn default_socket_path() -> PathBuf {
     default_runtime_dir().join(SOCKET_FILE)
 }
 
-/// the state directory, `$XDG_STATE_HOME/stuffies-agent`, overridden by `SA_STATE_DIR`.
+/// the default state directory, `$XDG_STATE_HOME/stuffies-agent`.
 ///
 /// never a relative path: an unset `XDG_STATE_HOME` must not drop `.sa/` into the daemon's
 /// cwd, which is usually a workspace.
 #[must_use]
+pub fn default_state_dir() -> PathBuf {
+    directories::BaseDirs::new()
+        .and_then(|dirs| dirs.state_dir().map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
+        .join("stuffies-agent")
+}
+
+/// the default state directory. kept as a short alias for callers that use the xdg default.
+#[must_use]
 pub fn state_dir() -> PathBuf {
-    std::env::var_os("SA_STATE_DIR").map_or_else(
-        || {
-            directories::BaseDirs::new()
-                .and_then(|dirs| dirs.state_dir().map(PathBuf::from))
-                .unwrap_or_else(|| PathBuf::from("/tmp"))
-                .join("stuffies-agent")
-        },
-        PathBuf::from,
-    )
+    default_state_dir()
+}
+
+/// the configuration directory, `$XDG_CONFIG_HOME/stuffies-agent`.
+#[must_use]
+pub fn config_dir() -> PathBuf {
+    directories::BaseDirs::new()
+        .map_or_else(
+            || PathBuf::from("/tmp"),
+            |dirs| dirs.config_dir().to_path_buf(),
+        )
+        .join("stuffies-agent")
+}
+
+/// the managed configuration file path.
+#[must_use]
+pub fn config_path() -> PathBuf {
+    config_dir().join(CONFIG_FILE)
 }
 
 /// the device identity key: written by the daemon on the first tcp start, read by a client
@@ -52,22 +77,23 @@ pub fn identity_path() -> PathBuf {
     state_dir().join("identity.key")
 }
 
-/// the user's sa directory, `$XDG_DATA_HOME/stuffies-agent`, overridden by `SA_DIR`.
+/// the default data directory, `$XDG_DATA_HOME/stuffies-agent`.
 ///
-/// this is where projects and their context live: the only tree the daemon works inside.
+/// this is where projects and their context live unless the managed config overrides it.
+#[must_use]
+pub fn default_data_dir() -> PathBuf {
+    directories::BaseDirs::new()
+        .map_or_else(
+            || PathBuf::from("/tmp"),
+            |dirs| dirs.data_dir().to_path_buf(),
+        )
+        .join("stuffies-agent")
+}
+
+/// the default data directory. kept as a short alias for callers that use the xdg default.
 #[must_use]
 pub fn app_dir() -> PathBuf {
-    std::env::var_os("SA_DIR").map_or_else(
-        || {
-            directories::BaseDirs::new()
-                .map_or_else(
-                    || PathBuf::from("/tmp"),
-                    |dirs| dirs.data_dir().to_path_buf(),
-                )
-                .join("stuffies-agent")
-        },
-        PathBuf::from,
-    )
+    default_data_dir()
 }
 
 /// the projects root, `<app_dir>/projects`. each project is `<group>/<name>` under it.

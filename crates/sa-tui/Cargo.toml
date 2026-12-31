@@ -24,6 +24,7 @@ infer.workspace = true
 ratatui.workspace = true
 ratatui-image.workspace = true
 sa-client.workspace = true
+sa-paths.workspace = true
 sa-proto.workspace = true
 serde_json.workspace = true
 termtree.workspace = true

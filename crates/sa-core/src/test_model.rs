@@ -21,7 +21,7 @@ use rig_core::test_utils::{
 };
 use rig_core::wire::{Descriptor, Mode, Wire};
 
-use crate::llm::{ModelInfo, ModelsFuture, Provider};
+use crate::llm::{LlmError, ModelInfo, ModelsFuture, Provider};
 
 /// one frame of a scripted model stream.
 pub type ScriptEvent = MockStreamEvent;
@@ -169,14 +169,14 @@ impl ScriptedProvider {
 }
 
 impl Provider for ScriptedProvider {
-    fn model(&self, id: &str) -> DynModel<Completion> {
-        Model::new(
+    fn model(&self, id: &str) -> Result<DynModel<Completion>, LlmError> {
+        Ok(Model::new(
             test_wire(id),
             TestTransport {
                 state: Arc::clone(&self.state),
             },
         )
-        .erase()
+        .erase())
     }
 
     fn list_models(&self) -> ModelsFuture<'_> {
