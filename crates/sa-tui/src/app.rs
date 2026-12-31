@@ -356,6 +356,9 @@ workspace
   /projects — list the projects on this daemon
   /rewind <id> — restore the project to a checkpoint
 
+keys
+  /keys — manage ssh and gpg keys for signing and pushing commits
+
 servers
   /lsp — list the language servers, whether each is installed, and whether it is running
   /mcp — list the mcp servers and their tools
@@ -2322,6 +2325,105 @@ impl ProviderCheck {
     }
 }
 
+/// one managed signing/push key, as the key picker lists it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct KeyItem {
+    /// the key's unique name.
+    pub name: String,
+    /// ssh or gpg.
+    pub kind: String,
+    /// `global`, `group:<group>` or `project:<group>/<name>`.
+    pub scope: String,
+    /// the fingerprint computed by the daemon.
+    pub fingerprint: String,
+}
+
+impl KeyItem {
+    /// the row the key picker shows.
+    #[must_use]
+    pub fn summary(&self) -> String {
+        let short = self.fingerprint.chars().take(18).collect::<String>();
+        if short.is_empty() {
+            format!(
+                "{} \u{00b7} {} \u{00b7} {}",
+                self.name, self.kind, self.scope
+            )
+        } else {
+            format!(
+                "{} \u{00b7} {} \u{00b7} {} \u{00b7} {short}",
+                self.name, self.kind, self.scope
+            )
+        }
+    }
+}
+
+/// the add/edit-key form.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct KeyForm {
+    /// the existing key name when editing; empty when adding.
+    pub editing: String,
+    /// the key's unique name.
+    pub name: String,
+    /// ssh or gpg.
+    pub kind: String,
+    /// `global`, `group:<group>` or `project:<group>/<name>`.
+    pub scope: String,
+    /// path to the private key file on the client host; blank keeps an existing key.
+    pub path: String,
+    /// which field the keys edit.
+    pub field: usize,
+    /// why the last enter did not submit.
+    pub error: Option<String>,
+}
+
+impl KeyForm {
+    /// the number of editable fields.
+    pub const FIELD_COUNT: usize = 4;
+
+    /// a form for a new key.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            kind: "ssh".to_owned(),
+            scope: "global".to_owned(),
+            ..Self::default()
+        }
+    }
+
+    /// a form populated from an existing key.
+    #[must_use]
+    pub fn from_item(item: &KeyItem) -> Self {
+        Self {
+            editing: item.name.clone(),
+            name: item.name.clone(),
+            kind: item.kind.clone(),
+            scope: item.scope.clone(),
+            path: String::new(),
+            field: 0,
+            error: None,
+        }
+    }
+}
+
+/// edits the focused key field. the name of an existing key is its identity, so it does not
+/// take typed characters.
+fn edit_key_field(form: &mut KeyForm, character: Option<char>) {
+    let target = match form.field {
+        0 if form.editing.is_empty() => &mut form.name,
+        1 => &mut form.kind,
+        2 => &mut form.scope,
+        3 => &mut form.path,
+        _ => return,
+    };
+    if let Some(character) = character {
+        target.push(character);
+    } else {
+        target.pop();
+    }
+}
+
 /// the add/edit-provider form.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
@@ -2632,6 +2734,8 @@ pub enum PickerKind {
     Provider,
     /// a rig provider selection for the provider form.
     ProviderSelect,
+    /// a managed signing/push key.
+    Key,
 }
 
 /// a list the operator chooses from, drawn over the interface.
@@ -2713,6 +2817,10 @@ pub enum Action {
     ProviderActivate(Daemon, String),
     /// the operator chose a provider profile to delete.
     ProviderDelete(Daemon, String),
+    /// the operator submitted the add/edit-key form.
+    KeySave(Box<KeyForm>),
+    /// the operator chose a key to delete.
+    KeyDelete(String),
     /// keystrokes for the open terminal.
     TermInput(Vec<u8>),
     /// leave the open terminal, stopping its shell.
@@ -2748,6 +2856,10 @@ pub struct App {
     pub provider_check: Option<ProviderCheck>,
     /// each daemon's provider profiles and supported providers, as last listed.
     pub providers: std::collections::HashMap<Daemon, ProviderList>,
+    /// the managed signing/push keys, as last listed from the local daemon.
+    pub keys: Vec<KeyItem>,
+    /// the add/edit-key form, when it is up.
+    pub key_form: Option<KeyForm>,
     /// a clone running on a daemon, shown as a progress screen.
     pub clone: Option<CloneProgress>,
     /// background git updates by daemon job id, so their result finds the right tab.
@@ -2812,6 +2924,8 @@ impl App {
             provider_form: None,
             provider_check: None,
             providers: std::collections::HashMap::new(),
+            keys: Vec::new(),
+            key_form: None,
             clone: None,
             git_jobs: std::collections::HashMap::new(),
             delete_confirm: None,
@@ -3231,6 +3345,29 @@ impl App {
         }
     }
 
+    /// stores the keys the local daemon reported.
+    pub fn set_keys(&mut self, keys: Vec<KeyItem>) {
+        self.keys = keys;
+        self.touch();
+    }
+
+    /// opens the key manager picker.
+    pub fn open_key_picker(&mut self) {
+        let mut items: Vec<PickerItem> = self
+            .keys
+            .iter()
+            .map(|key| PickerItem {
+                id: key.name.clone(),
+                label: key.summary(),
+            })
+            .collect();
+        items.push(PickerItem {
+            id: "__add__".to_owned(),
+            label: "+ add key".to_owned(),
+        });
+        self.open_picker(PickerKind::Key, "managed keys", items);
+    }
+
     /// stores the provider list one daemon reported.
     pub fn set_providers(&mut self, daemon: Daemon, list: ProviderList) {
         self.providers.insert(daemon, list);
@@ -3442,6 +3579,19 @@ impl App {
                     apply_provider_defaults(form, &supported, previous.as_ref());
                 }
                 self.touch();
+                Action::None
+            }
+            PickerKind::Key if id == "__add__" => {
+                self.key_form = Some(KeyForm::new());
+                self.touch();
+                Action::None
+            }
+            PickerKind::Key => {
+                let item = self.keys.iter().find(|key| key.name == id).cloned();
+                if let Some(item) = item {
+                    self.key_form = Some(KeyForm::from_item(&item));
+                    self.touch();
+                }
                 Action::None
             }
             PickerKind::Project if id == "__add__" => {
@@ -3660,6 +3810,36 @@ impl App {
                     && self
                         .picker
                         .as_ref()
+                        .is_some_and(|picker| picker.kind == PickerKind::Key) =>
+            {
+                self.picker = None;
+                self.key_form = Some(KeyForm::new());
+                self.touch();
+                Action::None
+            }
+            KeyCode::Char('d')
+                if key.modifiers == KeyModifiers::NONE
+                    && self
+                        .picker
+                        .as_ref()
+                        .is_some_and(|picker| picker.kind == PickerKind::Key) =>
+            {
+                let chosen = self.picker.as_ref().and_then(|picker| {
+                    let item = picker.items.get(picker.selected)?;
+                    (!item.id.is_empty() && item.id != "__add__").then(|| item.id.clone())
+                });
+                if let Some(name) = chosen {
+                    self.picker = None;
+                    self.touch();
+                    return Action::KeyDelete(name);
+                }
+                Action::None
+            }
+            KeyCode::Char('n')
+                if key.modifiers == KeyModifiers::NONE
+                    && self
+                        .picker
+                        .as_ref()
                         .is_some_and(|picker| picker.kind == PickerKind::Provider) =>
             {
                 let daemon = self.pending_daemon.unwrap_or_else(|| self.tab().daemon);
@@ -3781,6 +3961,80 @@ impl App {
                 self.delete_confirm = None;
                 self.touch();
                 Action::None
+            }
+            _ => Action::None,
+        }
+    }
+
+    /// keys while the add/edit-key form is open.
+    fn on_key_form_key(&mut self, key: KeyEvent) -> Action {
+        let Some(form) = self.key_form.as_mut() else {
+            return Action::None;
+        };
+        match key.code {
+            KeyCode::Esc => {
+                self.key_form = None;
+                self.open_key_picker();
+                Action::None
+            }
+            KeyCode::Tab | KeyCode::Down => {
+                form.field = form.field.saturating_add(1) % KeyForm::FIELD_COUNT;
+                form.error = None;
+                self.touch();
+                Action::None
+            }
+            KeyCode::Up | KeyCode::BackTab => {
+                form.field = form
+                    .field
+                    .checked_sub(1)
+                    .unwrap_or(KeyForm::FIELD_COUNT - 1);
+                form.error = None;
+                self.touch();
+                Action::None
+            }
+            KeyCode::Backspace => {
+                edit_key_field(form, None);
+                form.error = None;
+                self.touch();
+                Action::None
+            }
+            KeyCode::Char(c) => {
+                edit_key_field(form, Some(c));
+                form.error = None;
+                self.touch();
+                Action::None
+            }
+            KeyCode::Enter => {
+                let name = form.name.trim().to_owned();
+                if name.is_empty()
+                    || !name
+                        .chars()
+                        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
+                {
+                    form.error =
+                        Some("name must be letters, digits, dot, dash or underscore".to_owned());
+                    self.touch();
+                    return Action::None;
+                }
+                if !matches!(form.kind.trim(), "ssh" | "gpg") {
+                    form.error = Some("kind must be ssh or gpg".to_owned());
+                    self.touch();
+                    return Action::None;
+                }
+                if form.scope.trim().is_empty() {
+                    form.error = Some("scope is required".to_owned());
+                    self.touch();
+                    return Action::None;
+                }
+                if form.editing.is_empty() && form.path.trim().is_empty() {
+                    form.error = Some("key file is required".to_owned());
+                    self.touch();
+                    return Action::None;
+                }
+                let submitted = Box::new(form.clone());
+                self.key_form = None;
+                self.touch();
+                Action::KeySave(submitted)
             }
             _ => Action::None,
         }
@@ -4122,6 +4376,9 @@ impl App {
         }
         if self.provider_form.is_some() {
             return self.on_provider_form_key(key);
+        }
+        if self.key_form.is_some() {
+            return self.on_key_form_key(key);
         }
         if self.tab().queue_focus.is_some() {
             return self.on_queue_key(key);

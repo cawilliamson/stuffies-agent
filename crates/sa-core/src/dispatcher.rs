@@ -148,6 +148,11 @@ impl Dispatcher {
             "goal.status" => self.goal_status(&params),
             "goal.stop" => self.goal_stop(&params),
             "hello" => self.hello(conn, Some(params)),
+            "key.add" => self.key_add(&params),
+            "key.delete" => self.key_delete(&params),
+            "key.export" => self.key_export(),
+            "key.list" => self.key_list(),
+            "key.sync" => self.key_sync(&params),
             "lsp.list" => self.lsp_list(),
             "mcp.list" => self.mcp_list(),
             "model.effort" => self.model_effort(&params),
@@ -601,6 +606,58 @@ impl Dispatcher {
             .start_update(conn.conn(), &group, &name)
             .map_err(|err| RpcError::new(code::INVALID_PARAMS, err.to_string()))?;
         Ok(json!({"job_id": job_id}))
+    }
+
+    fn key_error(err: crate::keys::KeyError) -> RpcError {
+        match err {
+            crate::keys::KeyError::Invalid(message) => RpcError::new(code::INVALID_PARAMS, message),
+            other => RpcError::new(code::INTERNAL_ERROR, other.to_string()),
+        }
+    }
+
+    fn key_list(&self) -> Result<Value, RpcError> {
+        let keys = self.manager.key_list().map_err(Self::key_error)?;
+        Ok(json!({"keys": keys}))
+    }
+
+    fn key_export(&self) -> Result<Value, RpcError> {
+        let keys = self.manager.key_export().map_err(Self::key_error)?;
+        Ok(json!({"keys": keys}))
+    }
+
+    fn key_add(&self, params: &Value) -> Result<Value, RpcError> {
+        let name = string_field(params, "name")?;
+        let kind =
+            crate::keys::KeyKind::parse(&string_field(params, "kind")?).map_err(Self::key_error)?;
+        let scope = string_field(params, "scope")?;
+        let private_key = params
+            .get("private_key")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let entry = crate::keys::KeyEntry {
+            name,
+            kind,
+            scope,
+            private_key,
+            fingerprint: String::new(),
+        };
+        let keys = self.manager.key_add(entry).map_err(Self::key_error)?;
+        Ok(json!({"keys": keys}))
+    }
+
+    fn key_delete(&self, params: &Value) -> Result<Value, RpcError> {
+        let name = string_field(params, "name")?;
+        let keys = self.manager.key_delete(&name).map_err(Self::key_error)?;
+        Ok(json!({"keys": keys}))
+    }
+
+    fn key_sync(&self, params: &Value) -> Result<Value, RpcError> {
+        let keys = params.get("keys").cloned().unwrap_or_else(|| json!([]));
+        let entries: Vec<crate::keys::KeyEntry> = serde_json::from_value(keys)
+            .map_err(|err| RpcError::new(code::INVALID_PARAMS, format!("bad keys: {err}")))?;
+        let keys = self.manager.key_sync(entries).map_err(Self::key_error)?;
+        Ok(json!({"keys": keys}))
     }
 
     fn provider_error(err: crate::providers::ProviderError) -> RpcError {

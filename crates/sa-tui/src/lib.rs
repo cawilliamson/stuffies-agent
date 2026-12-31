@@ -215,6 +215,7 @@ pub fn draw<B: ratatui::backend::Backend>(
                 frame.set_cursor_position((x, y));
             }
             ui::attachment_preview(frame, app);
+            ui::key_form_panel(frame, app);
             ui::provider_form_panel(frame, app);
             ui::picker(frame, app);
             ui::project_form_panel(frame, app);
@@ -467,6 +468,11 @@ where
     if let Some(error) = daemons.remote_error() {
         let notice = format!("remote daemon unavailable: {error}");
         app.tab_mut().push(app::Role::Error, notice);
+    }
+    // the local daemon is the source of truth for managed keys; push its snapshot to every
+    // other attached daemon as the window opens.
+    if let Err(err) = sync_keys_to_nodes(daemons).await {
+        app.tab_mut().push(app::Role::Error, err);
     }
 
     // what the terminal actually delivers, when client.keylog names a file.
@@ -878,6 +884,38 @@ async fn apply_project_action(
     Ok(Flow::Continue)
 }
 
+/// reads a key list response into the app's shape.
+fn parse_key_list(value: &Value) -> Vec<app::KeyItem> {
+    value
+        .get("keys")
+        .and_then(Value::as_array)
+        .map(|keys| {
+            keys.iter()
+                .filter_map(|key| {
+                    Some(app::KeyItem {
+                        name: key.get("name")?.as_str()?.to_owned(),
+                        kind: key
+                            .get("kind")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned(),
+                        scope: key
+                            .get("scope")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned(),
+                        fingerprint: key
+                            .get("fingerprint")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// reads a provider list response into the app's shape.
 fn parse_provider_list(value: &Value) -> app::ProviderList {
     let profiles = value
@@ -1047,6 +1085,157 @@ fn provider_profile_json(form: &app::ProviderForm) -> Value {
         "anthropic_version": form.anthropic_version.trim(),
         "anthropic_betas": betas,
     })
+}
+
+/// copies the local daemon's complete key snapshot to every other attached daemon, so a
+/// key added here is usable for commits on remote hosts too.
+async fn sync_keys_to_nodes(daemons: &mut Daemons) -> Result<(), String> {
+    let exported = {
+        let Some(local) = daemons.client(Daemon::Local) else {
+            return Err("the local daemon is not attached".to_owned());
+        };
+        rpc(local, "key.export", json!({})).await?
+    };
+    let entries = exported.get("keys").cloned().unwrap_or_else(|| json!([]));
+    let mut errors = Vec::new();
+    for which in daemons.attached() {
+        if which == Daemon::Local {
+            continue;
+        }
+        let Some(client) = daemons.client(which) else {
+            continue;
+        };
+        if let Err(err) = rpc(client, "key.sync", json!({"keys": entries.clone()})).await {
+            errors.push(format!("keys on {}: {err}", which.name()));
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
+    }
+}
+
+/// refreshes the key list from the local daemon and syncs the snapshot to every attached
+/// node. failures are reported in the transcript and the picker still opens with what the
+/// local daemon has.
+#[expect(
+    clippy::future_not_send,
+    reason = "the tui editor holds an rc clipboard, so this future runs on the main task and is never spawned"
+)]
+async fn refresh_keys(daemons: &mut Daemons, app: &mut App) {
+    let listed = {
+        let Some(local) = daemons.client(Daemon::Local) else {
+            app.tab_mut().push(
+                app::Role::Error,
+                "the local daemon is not attached".to_owned(),
+            );
+            return;
+        };
+        rpc(local, "key.list", json!({})).await
+    };
+    match listed {
+        Ok(list) => app.set_keys(parse_key_list(&list)),
+        Err(err) => app.tab_mut().push(app::Role::Error, err),
+    }
+    if let Err(err) = sync_keys_to_nodes(daemons).await {
+        app.tab_mut().push(app::Role::Error, err);
+    }
+}
+
+/// saves or deletes one managed key and refreshes/syncs the store.
+#[expect(
+    clippy::future_not_send,
+    reason = "the tui editor holds an rc clipboard, so this future runs on the main task and is never spawned"
+)]
+async fn apply_key_action(
+    daemons: &mut Daemons,
+    app: &mut App,
+    action: Action,
+) -> Result<Flow, String> {
+    match action {
+        Action::KeySave(form) => {
+            let form = *form;
+            let mut failed = form.clone();
+            let private_key = if form.path.trim().is_empty() {
+                String::new()
+            } else {
+                let path = app::expand_home(form.path.trim());
+                match std::fs::read_to_string(&path) {
+                    Ok(body) => body,
+                    Err(err) => {
+                        let message = format!("{path}: {err}");
+                        failed.error = Some(message.clone());
+                        app.key_form = Some(failed);
+                        app.tab_mut().push(app::Role::Error, message);
+                        app.touch();
+                        return Ok(Flow::Continue);
+                    }
+                }
+            };
+            let response = {
+                let Some(local) = daemons.client(Daemon::Local) else {
+                    return Ok(Flow::Skip);
+                };
+                rpc(
+                    local,
+                    "key.add",
+                    json!({
+                        "name": form.name.trim(),
+                        "kind": form.kind.trim(),
+                        "scope": form.scope.trim(),
+                        "private_key": private_key,
+                    }),
+                )
+                .await
+            };
+            match response {
+                Ok(list) => {
+                    app.set_keys(parse_key_list(&list));
+                    app.key_form = None;
+                    app.tab_mut().push(
+                        app::Role::System,
+                        format!("key saved: {}", form.name.trim()),
+                    );
+                    if let Err(err) = sync_keys_to_nodes(daemons).await {
+                        app.tab_mut().push(app::Role::Error, err);
+                    }
+                    app.open_key_picker();
+                }
+                Err(err) => {
+                    failed.error = Some(err.clone());
+                    app.key_form = Some(failed);
+                    app.tab_mut().push(app::Role::Error, err);
+                }
+            }
+        }
+        Action::KeyDelete(name) => {
+            let response = {
+                let Some(local) = daemons.client(Daemon::Local) else {
+                    return Ok(Flow::Skip);
+                };
+                rpc(local, "key.delete", json!({"name": name})).await
+            };
+            match response {
+                Ok(list) => {
+                    app.set_keys(parse_key_list(&list));
+                    app.tab_mut()
+                        .push(app::Role::System, format!("key deleted: {name}"));
+                    if let Err(err) = sync_keys_to_nodes(daemons).await {
+                        app.tab_mut().push(app::Role::Error, err);
+                    }
+                    app.open_key_picker();
+                }
+                Err(err) => {
+                    app.tab_mut().push(app::Role::Error, err);
+                    app.open_key_picker();
+                }
+            }
+        }
+        _ => {}
+    }
+    app.touch();
+    Ok(Flow::Continue)
 }
 
 /// saves, activates or deletes one provider profile and refreshes the manager.
@@ -1222,6 +1411,9 @@ async fn apply_action(
     fallback_model: &str,
     action: Action,
 ) -> Result<Flow, String> {
+    if matches!(&action, Action::KeySave(_) | Action::KeyDelete(_)) {
+        return apply_key_action(daemons, app, action).await;
+    }
     if matches!(
         &action,
         Action::ProviderSave(_) | Action::ProviderActivate(..) | Action::ProviderDelete(..)
@@ -1270,6 +1462,9 @@ async fn apply_action(
         }
         Action::ProviderSave(_) | Action::ProviderActivate(..) | Action::ProviderDelete(..) => {
             unreachable!("provider actions are handled above");
+        }
+        Action::KeySave(_) | Action::KeyDelete(_) => {
+            unreachable!("key actions are handled above");
         }
         Action::Cancel
         | Action::Dequeue
@@ -1355,6 +1550,11 @@ async fn apply_action(
             if command.trim() == "/project" {
                 refresh_all_projects(daemons, app).await;
                 app.open_group_picker();
+                return Ok(Flow::Continue);
+            }
+            if matches!(command.trim(), "/keys" | "/key") {
+                refresh_keys(daemons, app).await;
+                app.open_key_picker();
                 return Ok(Flow::Continue);
             }
             let which = app.tab().daemon;

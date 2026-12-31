@@ -10,8 +10,8 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, ModifierKe
 use ratatui::backend::TestBackend;
 use ratatui::Terminal;
 use sa_tui::app::{
-    transcript_lines, Action, App, CloneProgress, Daemon, PickerItem, PickerKind, ProjectItem,
-    ProviderItem, ProviderList, Role, ServedModel, SupportedItem, VerifyState,
+    transcript_lines, Action, App, CloneProgress, Daemon, KeyItem, PickerItem, PickerKind,
+    ProjectItem, ProviderItem, ProviderList, Role, ServedModel, SupportedItem, VerifyState,
 };
 use sa_tui::ui::{picker_text_area, tab_hits};
 use serde_json::json;
@@ -5542,4 +5542,89 @@ fn provider_verification_status_shows_in_the_picker_and_transcript() {
 #[test]
 fn the_provider_help_lists_the_management_command() {
     assert!(sa_tui::app::HELP_COMMANDS.contains("/providers"));
+}
+
+fn key_app() -> App {
+    let mut app = App::new("s", "m");
+    app.daemons = vec![Daemon::Local];
+    let mut item = KeyItem::default();
+    item.name = "work-gpg".to_owned();
+    item.kind = "gpg".to_owned();
+    item.scope = "group:work".to_owned();
+    item.fingerprint = "9EFB82E21C657C8F0C9B2ED4B79A63A5B9C859B5".to_owned();
+    app.set_keys(vec![item]);
+    app.open_key_picker();
+    app
+}
+
+#[test]
+fn the_key_picker_lists_keys_and_deletes_them() {
+    let mut app = key_app();
+    let picker = app.picker.as_ref().expect("picker");
+    assert_eq!(picker.kind, PickerKind::Key);
+    assert!(
+        picker.items[0].label.contains("work-gpg"),
+        "{:?}",
+        picker.items
+    );
+    assert!(
+        picker.items[0].label.contains("group:work"),
+        "{:?}",
+        picker.items
+    );
+    assert_eq!(
+        picker.items.last().map(|item| item.id.as_str()),
+        Some("__add__")
+    );
+    assert_eq!(
+        app.on_key(key(KeyCode::Char('d'))),
+        Action::KeyDelete("work-gpg".to_owned())
+    );
+    app.open_key_picker();
+    app.on_key(key(KeyCode::Char('n')));
+    assert!(app.picker.is_none());
+    let form = app.key_form.as_ref().expect("new key form");
+    assert_eq!(form.editing, "");
+    assert_eq!(form.kind, "ssh");
+    assert_eq!(form.scope, "global");
+}
+
+#[test]
+fn the_key_form_edits_and_submits_a_new_key() {
+    let mut app = key_app();
+    app.on_key(key(KeyCode::Char('n')));
+    typed(&mut app, "work-ssh");
+    app.on_key(key(KeyCode::Tab));
+    assert_eq!(app.key_form.as_ref().expect("form").field, 1);
+    app.on_key(key(KeyCode::Tab));
+    assert_eq!(app.key_form.as_ref().expect("form").field, 2);
+    for _ in 0..6 {
+        app.on_key(key(KeyCode::Backspace));
+    }
+    typed(&mut app, "project:work/demo");
+    app.on_key(key(KeyCode::Tab));
+    typed(&mut app, "/home/chrisaw/.ssh/work");
+    let action = app.on_key(key(KeyCode::Enter));
+    let Action::KeySave(form) = action else {
+        panic!("expected key save, got {action:?}");
+    };
+    assert_eq!(form.name, "work-ssh");
+    assert_eq!(form.kind, "ssh");
+    assert_eq!(form.scope, "project:work/demo");
+    assert_eq!(form.path, "/home/chrisaw/.ssh/work");
+    assert!(app.key_form.is_none());
+}
+
+#[test]
+fn editing_an_existing_key_leaves_the_key_file_blank() {
+    let mut app = key_app();
+    app.on_key(key(KeyCode::Enter));
+    let form = app.key_form.as_ref().expect("edit form");
+    assert_eq!(form.editing, "work-gpg");
+    assert_eq!(form.kind, "gpg");
+    assert_eq!(form.scope, "group:work");
+    assert_eq!(form.path, "");
+    app.on_key(key(KeyCode::Enter));
+    assert!(app.key_form.is_none());
+    assert!(sa_tui::app::HELP_COMMANDS.contains("/keys"));
 }

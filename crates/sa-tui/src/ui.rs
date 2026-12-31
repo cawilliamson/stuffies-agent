@@ -1009,6 +1009,9 @@ pub fn picker(frame: &mut Frame<'_>, app: &App) {
                 app::PickerKind::ProviderSelect => {
                     " enter choose \u{00b7} esc back "
                 }
+                app::PickerKind::Key => {
+                    " enter edit \u{00b7} n new \u{00b7} d delete \u{00b7} esc close "
+                }
                 _ => " enter select \u{00b7} esc close ",
             })
             .style(Style::default().fg(app::FAINT)),
@@ -1134,6 +1137,78 @@ pub fn project_form_panel(frame: &mut Frame<'_>, app: &App) {
     }
     lines.push(Line::from(Span::styled(
         "tab next \u{00b7} enter add \u{00b7} esc cancel",
+        Style::default().fg(app::FAINT),
+    )));
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+/// draws the add/edit-key form over the interface.
+pub fn key_form_panel(frame: &mut Frame<'_>, app: &App) {
+    let Some(form) = &app.key_form else {
+        return;
+    };
+    let screen = frame.area();
+    let width = screen
+        .width
+        .saturating_sub(8)
+        .clamp(40, 88)
+        .min(screen.width);
+    let height = 11.min(screen.height);
+    let rect = Rect {
+        x: centred(screen.x, screen.width, width),
+        y: centred(screen.y, screen.height, height),
+        width,
+        height,
+    };
+    frame.render_widget(Clear, rect);
+    let title = if form.editing.is_empty() {
+        " add key "
+    } else {
+        " edit key "
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(app::ACCENT))
+        .title(Line::from(title).style(Style::default().fg(app::ACCENT)));
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+    let field = |index: usize, label: &str, value: &str| {
+        let focused = index == form.field;
+        let mark = if focused { "\u{25b8} " } else { "  " };
+        let style = if focused {
+            Style::default().fg(app::ACCENT)
+        } else {
+            Style::default().fg(app::INK)
+        };
+        Line::from(format!("{mark}{label}: {value}")).style(style)
+    };
+    let name = if form.editing.is_empty() {
+        form.name.as_str()
+    } else {
+        form.editing.as_str()
+    };
+    let path = if form.path.is_empty() && !form.editing.is_empty() {
+        "(leave blank to keep)".to_owned()
+    } else {
+        form.path.clone()
+    };
+    let mut lines = vec![
+        field(0, "name", name),
+        field(1, "kind (ssh/gpg)", &form.kind),
+        field(2, "scope (global/group:x/project:x/y)", &form.scope),
+        field(3, "key file", &path),
+    ];
+    if let Some(error) = &form.error {
+        lines.push(Line::from(Span::styled(
+            error.clone(),
+            Style::default().fg(app::BAD),
+        )));
+    } else {
+        lines.push(Line::from(""));
+    }
+    lines.push(Line::from(Span::styled(
+        "tab next \u{00b7} enter save \u{00b7} esc back",
         Style::default().fg(app::FAINT),
     )));
     frame.render_widget(Paragraph::new(lines), inner);

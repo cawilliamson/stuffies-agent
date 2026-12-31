@@ -9,6 +9,7 @@ pub use rig_core;
 pub mod agent;
 pub mod clock;
 pub mod dispatcher;
+pub mod keys;
 pub mod llm;
 pub mod lsp;
 pub mod manager;

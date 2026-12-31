@@ -36,6 +36,26 @@ profile in this config file (written mode 0600); no api key environment variable
 prefill the provider's rig defaults where they exist: base url, azure api version, anthropic
 version, route `chat` and a 32768-token context limit.
 
+## managed keys
+
+`/keys` opens the managed key store. Keys are `ssh` (an unencrypted OpenSSH private key) or
+`gpg` (an ASCII-armoured private key), and are scoped as `global`, `group:<group>` or
+`project:<group>/<name>`. Precedence is project, then group, then global. The key form takes a
+path to the private key file on the client host; the daemon reads and validates the material
+(`ssh-keygen`/`gpg`), rejects passphrase-protected keys, stores the fingerprint, and keeps the
+key in `$XDG_CONFIG_HOME/stuffies-agent/keys.json` with mode 0600. Private material is never
+returned by `key.list`; `key.export` is only used for node sync.
+
+Applicable keys are materialised under the daemon's runtime key directory (mode 0700, private
+files 0600) when a shell or terminal starts and are passed to git through the environment,
+without writing anything into the workspace. SSH keys are offered to git push via
+`GIT_SSH_COMMAND` (`IdentitiesOnly=yes`, agent disabled) and sign commits with SSH when no GPG
+key applies. A GPG key takes precedence for commit signing (`GNUPGHOME` points at its private
+imported keyring, `gpg.format=openpgp`, `user.signingKey` its fingerprint, `commit.gpgsign` and
+`tag.gpgsign` enabled). The local daemon is the source of truth: its key snapshot is synced to
+every other attached daemon over the encrypted connection when the window opens and after each
+change, so remote hosts can sign and push while detached.
+
 `/providers` opens the provider manager for the active tab's daemon. `enter` edits the selected
 profile, `a` activates it, `n` adds a new one and `d` deletes a non-active profile. The add/edit
 form edits the profile fields above; on the provider field, `enter` opens a picker over every

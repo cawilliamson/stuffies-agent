@@ -27,6 +27,7 @@ use rig_memory::{
 };
 
 use crate::agent::{Agent, EventSink, ToolExecutor, TurnRequest};
+use crate::keys::{KeyEntry, KeyError, KeyStore, KeySummary};
 use crate::llm::{message, Provider};
 use crate::store::{NewSession, SessionRow, Store, StoreError};
 use crate::tools::{GatedTools, ToolRegistry};
@@ -127,6 +128,8 @@ pub struct ManagerConfig {
     pub provider: Arc<dyn Provider>,
     /// the managed provider registry, when this daemon exposes provider management.
     pub providers: Option<Arc<crate::providers::ProviderRegistry>>,
+    /// the managed signing and push keys.
+    pub keys: Arc<KeyStore>,
     /// the cap on output tokens per model call.
     pub max_tokens: Option<u64>,
     /// the directory holding the per-workspace lock files.
@@ -177,6 +180,7 @@ impl ManagerConfig {
             host_fingerprint: host_fingerprint.into(),
             provider,
             providers: None,
+            keys: Arc::new(KeyStore::empty()),
             max_tokens: None,
             lock_dir: PathBuf::new(),
             checkpoint_dir: PathBuf::new(),
@@ -200,6 +204,13 @@ impl ManagerConfig {
     #[must_use]
     pub fn with_providers(mut self, providers: Arc<crate::providers::ProviderRegistry>) -> Self {
         self.providers = Some(providers);
+        self
+    }
+
+    /// the managed signing and push keys.
+    #[must_use]
+    pub fn with_keys(mut self, keys: Arc<KeyStore>) -> Self {
+        self.keys = keys;
         self
     }
 
@@ -879,6 +890,48 @@ impl Manager {
             }
         });
         Ok(job_id)
+    }
+
+    /// the managed signing and push keys, without private material.
+    pub fn key_list(&self) -> Result<Vec<KeySummary>, KeyError> {
+        self.config.keys.list()
+    }
+
+    /// every managed key with private material, for syncing to another node.
+    pub fn key_export(&self) -> Result<Vec<KeyEntry>, KeyError> {
+        self.config.keys.export()
+    }
+
+    /// adds or replaces a managed key.
+    pub fn key_add(&self, entry: KeyEntry) -> Result<Vec<KeySummary>, KeyError> {
+        self.config.keys.add(entry)
+    }
+
+    /// removes a managed key.
+    pub fn key_delete(&self, name: &str) -> Result<Vec<KeySummary>, KeyError> {
+        self.config.keys.delete(name)
+    }
+
+    /// replaces the key store with a snapshot from another node.
+    pub fn key_sync(&self, entries: Vec<KeyEntry>) -> Result<Vec<KeySummary>, KeyError> {
+        self.config.keys.sync(entries)
+    }
+
+    /// the git environment for a workspace, from the managed keys. a key error is logged
+    /// and ignored so a bad key never breaks a turn that does not need git.
+    #[must_use]
+    pub fn key_env_for(&self, workspace: &std::path::Path) -> Vec<(String, String)> {
+        match self
+            .config
+            .keys
+            .git_env(workspace, &self.config.projects_dir)
+        {
+            Ok(env) => env,
+            Err(err) => {
+                tracing::warn!(%err, "managed git keys unavailable");
+                Vec::new()
+            }
+        }
     }
 
     /// the shell `/term` opens on this daemon's host.
@@ -1720,7 +1773,8 @@ impl Manager {
                 } else {
                     crate::web::LocalNetwork::Denied
                 },
-            ),
+            )
+            .with_git_env(self.key_env_for(&workspace)),
             Arc::clone(&self.gate),
             workspace.clone(),
             std::time::Duration::from_secs(self.config.tool_timeout_secs.max(1)),

@@ -70,6 +70,12 @@ pub fn config_path() -> PathBuf {
     config_dir().join(CONFIG_FILE)
 }
 
+/// the key store file path under the config directory.
+#[must_use]
+pub fn keys_path() -> PathBuf {
+    config_dir().join("keys.json")
+}
+
 /// the device identity key: written by the daemon on the first tcp start, read by a client
 /// that authenticates with it.
 #[must_use]

@@ -99,7 +99,10 @@ impl Hub {
             .openpty(size)
             .map_err(|err| TermError::Io(err.to_string()))?;
 
-        let cmd = shell_command(self.manager.shell(), cwd);
+        let env = self
+            .manager
+            .key_env_for(std::path::Path::new(cwd.unwrap_or_default()));
+        let cmd = shell_command(self.manager.shell(), cwd, &env);
 
         let mut child = pair
             .slave
@@ -245,7 +248,7 @@ impl Hub {
 /// carries the guards that say the login files have already been sourced. the operator's own
 /// shell must build its own: the guards are dropped, or a nixos shell keeps the daemon's path
 /// and everything in the user's profile (`zoxide`, `direnv`) is missing.
-fn shell_command(shell: &str, cwd: Option<&str>) -> CommandBuilder {
+fn shell_command(shell: &str, cwd: Option<&str>, env: &[(String, String)]) -> CommandBuilder {
     let shell = if shell.trim().is_empty() {
         "/bin/sh"
     } else {
@@ -253,6 +256,9 @@ fn shell_command(shell: &str, cwd: Option<&str>) -> CommandBuilder {
     };
     let mut cmd = CommandBuilder::new(shell);
     cmd.env("TERM", "xterm-256color");
+    for (name, value) in env {
+        cmd.env(name, value);
+    }
     for guard in SHELL_SETUP_GUARDS {
         cmd.env_remove(guard);
     }
@@ -313,7 +319,7 @@ mod tests {
     #[test]
     fn the_shell_is_not_told_its_startup_files_are_already_sourced() {
         if std::env::var("SA_TERM_GUARD_PROBE").is_ok() {
-            let cmd = shell_command("/bin/sh", None);
+            let cmd = shell_command("/bin/sh", None, &[]);
             for guard in SHELL_SETUP_GUARDS {
                 assert!(
                     cmd.get_env(guard).is_none(),

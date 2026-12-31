@@ -64,6 +64,10 @@ pub struct Config {
     pub http_timeout_secs: u64,
     /// managed config and its file path, when the daemon owns the provider registry.
     pub provider_config: Option<(sa_paths::AppConfig, PathBuf)>,
+    /// the managed key store file.
+    pub keys_path: PathBuf,
+    /// where private keys are materialised for git commands.
+    pub key_dir: PathBuf,
 }
 
 impl Config {
@@ -72,6 +76,7 @@ impl Config {
     #[must_use]
     pub fn from_app(config: sa_paths::AppConfig, path: PathBuf) -> Self {
         let runtime_dir = config.runtime_dir();
+        let key_dir = runtime_dir.join("keys");
         let state_dir = config.state_dir();
         let daemon = &config.daemon;
         let gate = (!daemon.gate_command.trim().is_empty()).then(|| {
@@ -101,6 +106,8 @@ impl Config {
             shell: daemon.shell.clone(),
             gate,
             http_timeout_secs: daemon.http_timeout_secs.max(1),
+            key_dir,
+            keys_path: sa_paths::keys_path(),
             provider_config: Some((config, path)),
         }
     }
@@ -133,6 +140,8 @@ impl Config {
             gate: None,
             http_timeout_secs: sa_paths::DEFAULT_HTTP_TIMEOUT_SECS,
             provider_config: None,
+            keys_path: root.join("config").join("keys.json"),
+            key_dir: root.join("run").join("keys"),
         }
     }
 }
@@ -370,6 +379,11 @@ async fn host(
     std::fs::create_dir_all(&cfg.state_dir)?;
     let (provider, models, providers) = provider_state(cfg, provider).await?;
 
+    let keys = Arc::new(
+        sa_core::keys::KeyStore::open(cfg.keys_path.clone(), cfg.key_dir.clone())
+            .map_err(|err| DaemonError::Config(err.to_string()))?,
+    );
+
     // mcp servers are reached once, for the daemon's lifetime, so a turn never pays for a
     // server start. a server that fails is reported and the rest still work.
     let mcp_config = sa_core::mcp::Config::load_default();
@@ -412,6 +426,7 @@ async fn host(
             },
         )
         .with_shell(cfg.shell.clone())
+        .with_keys(keys)
         .with_gate(cfg.gate.clone());
     if let Some(registry) = providers {
         manager_config = manager_config.with_providers(registry);

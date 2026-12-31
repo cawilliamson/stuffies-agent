@@ -113,6 +113,8 @@ pub struct ToolRegistry {
     lsp_tool: LspTool,
     /// the rig-tools, built once and shared by every call.
     rig: RigTools,
+    /// environment variables for git commands, derived from the managed keys.
+    git_env: Vec<(String, String)>,
     /// the tool list, built on first use.
     specs: OnceLock<Vec<ToolSpec>>,
 }
@@ -137,6 +139,7 @@ impl ToolRegistry {
             },
             lsp_tool,
             rig,
+            git_env: Vec::new(),
             specs: OnceLock::new(),
         }
     }
@@ -177,8 +180,16 @@ impl ToolRegistry {
             },
             lsp_tool,
             rig,
+            git_env: Vec::new(),
             specs: OnceLock::new(),
         }
+    }
+
+    /// applies the git environment derived from the managed signing/push keys.
+    #[must_use]
+    pub fn with_git_env(mut self, env: Vec<(String, String)>) -> Self {
+        self.git_env = env;
+        self
     }
 
     /// applies the daemon's managed web tool settings.
@@ -245,7 +256,7 @@ impl ToolRegistry {
             "lsp" => invoke(&self.lsp_tool, args.clone()).await,
             "read" => invoke(&self.rig.read, args.clone()).await,
             "search" => invoke(&self.rig.search, args.clone()).await,
-            "shell" => invoke(&self.rig.shell, args.clone()).await,
+            "shell" => invoke(&self.shell(), args.clone()).await,
             "todo" => invoke(&self.todo, args.clone()).await,
             "web_fetch" => invoke(&self.web_fetch, args.clone()).await,
             "web_search" => invoke(&self.web_search, args.clone()).await,
@@ -254,13 +265,24 @@ impl ToolRegistry {
         }
     }
 
+    /// the shell tool with the managed git environment attached.
+    fn shell(&self) -> Shell {
+        let mut shell = self.rig.shell.clone();
+        shell.launcher.env.extend(
+            self.git_env
+                .iter()
+                .map(|(name, value)| (name.clone().into(), value.clone().into())),
+        );
+        shell
+    }
+
     /// the shell tool with its live output wired to a channel the blocking command thread
     /// can send on, and the receiving end to forward from.
     fn shell_with_live(&self) -> (Shell, tokio::sync::mpsc::Receiver<String>) {
         // a flood of lines is drained in batches by the receiver: a one-line channel would
         // turn every line into a separate event commit and a slow command into a timeout.
         let (tx, rx) = tokio::sync::mpsc::channel::<String>(1024);
-        let mut shell = self.rig.shell.clone();
+        let mut shell = self.shell();
         shell.live = Some(Live::new(move |text| {
             drop(tx.blocking_send(text.to_owned()));
         }));
