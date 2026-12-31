@@ -28,10 +28,13 @@ no configuration is read from environment variables. The file holds:
 
 Provider profiles cover every provider selection `rig-core` registers (`openai`, `anthropic`,
 `gemini` and each vendor dialect) and their settings: `id`, `vendor`, `format`, `model`,
-`base_url`, `api_key`, `route` (`chat` or `responses`), `api_version`, `account_id`,
-`anthropic_version` and `anthropic_betas`. The api key lives in the profile in this config file
-(written mode 0600); no api key environment variables are read. `provider.list` reports only
-whether a key is set and never returns the key.
+`models` (additional manual model ids), `base_url`, `api_key`, `context_limit` (default 32768
+tokens when the endpoint or catalog reports none), `route` (`chat` or `responses`),
+`api_version`, `account_id`, `anthropic_version` and `anthropic_betas`. The api key lives in the
+profile in this config file (written mode 0600); no api key environment variables are read.
+`provider.list` reports only whether a key is set and never returns the key. New provider forms
+prefill the provider's rig defaults where they exist: base url, azure api version, anthropic
+version, route `chat` and a 32768-token context limit.
 
 `/providers` opens the provider manager for the active tab's daemon. `enter` edits the selected
 profile, `a` activates it, `n` adds a new one and `d` deletes a non-active profile. The add/edit

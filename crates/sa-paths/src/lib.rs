@@ -10,7 +10,7 @@ mod config;
 
 pub use config::{
     AppConfig, ClientConfig, ConfigError, DaemonConfig, LspConfig, PathsConfig, ProviderProfile,
-    ProvidersConfig, WebConfig, CONFIG_FILE, DEFAULT_HTTP_TIMEOUT_SECS,
+    ProvidersConfig, WebConfig, CONFIG_FILE, DEFAULT_CONTEXT_LIMIT, DEFAULT_HTTP_TIMEOUT_SECS,
 };
 
 /// the socket file name inside the runtime directory.

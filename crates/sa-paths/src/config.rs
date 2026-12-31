@@ -13,6 +13,9 @@ pub const CONFIG_FILE: &str = "config.json";
 /// how long a model endpoint listing or request may wait by default.
 pub const DEFAULT_HTTP_TIMEOUT_SECS: u64 = 60;
 
+/// the context window used when neither the endpoint nor the catalog advertises one.
+pub const DEFAULT_CONTEXT_LIMIT: u64 = 32_768;
+
 /// why a configuration file could not be loaded or saved.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -283,10 +286,14 @@ pub struct ProviderProfile {
     pub format: String,
     /// the model new sessions use on this profile.
     pub model: String,
+    /// additional model ids offered by this profile, beyond the default and discovery.
+    pub models: Vec<String>,
     /// the endpoint override; empty uses the provider's own base url.
     pub base_url: String,
     /// the api key, stored in the managed config file. never sent back by provider.list.
     pub api_key: String,
+    /// the context window in tokens, used when the endpoint or catalog reports none.
+    pub context_limit: u64,
     /// the openai-family completion route: `chat`, `responses`, or empty for the default.
     pub route: String,
     /// azure's api-version query parameter, when the provider needs one.
@@ -306,8 +313,10 @@ impl Default for ProviderProfile {
             vendor: "openai".to_owned(),
             format: "openai".to_owned(),
             model: String::new(),
+            models: Vec::new(),
             base_url: String::new(),
             api_key: String::new(),
+            context_limit: DEFAULT_CONTEXT_LIMIT,
             route: "chat".to_owned(),
             api_version: String::new(),
             account_id: String::new(),
@@ -343,6 +352,7 @@ mod tests {
         assert_eq!(profile.vendor, "openai");
         assert_eq!(profile.format, "openai");
         assert_eq!(profile.route, "chat");
+        assert_eq!(profile.context_limit, 32_768);
         assert!(!config.web.allow_local_fetch);
     }
 
@@ -363,7 +373,9 @@ mod tests {
             id: "clankers".to_owned(),
             base_url: "https://clankers.example/v1".to_owned(),
             model: "deepseek".to_owned(),
+            models: vec!["deepseek-reasoner".to_owned(), "deepseek-chat".to_owned()],
             api_key: "sk-clankers".to_owned(),
+            context_limit: 65_536,
             route: "responses".to_owned(),
             anthropic_betas: vec!["beta-a".to_owned()],
             ..ProviderProfile::default()
@@ -398,6 +410,8 @@ mod tests {
         let profile = loaded.active_profile().expect("active");
         assert_eq!(profile.id, "clankers");
         assert_eq!(profile.api_key, "sk-clankers");
+        assert_eq!(profile.models, ["deepseek-reasoner", "deepseek-chat"]);
+        assert_eq!(profile.context_limit, 65_536);
         assert_eq!(profile.route, "responses");
         assert_eq!(profile.anthropic_betas, ["beta-a"]);
     }

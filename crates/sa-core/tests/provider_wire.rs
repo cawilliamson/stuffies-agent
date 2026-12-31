@@ -78,3 +78,26 @@ async fn the_model_catalog_is_read_from_the_endpoint_over_http() {
         other => panic!("expected a status error, got {other}"),
     }
 }
+
+#[tokio::test]
+async fn verify_checks_the_endpoint_auth_and_lists_models() {
+    let mock = MockLlm::start(MODEL, Vec::new()).await;
+    let provider = RigProvider::new(mock.endpoint(), "sk-verify").expect("provider");
+    let models = provider.verify().await.expect("verification");
+    assert_eq!(models, vec![MODEL.to_owned()]);
+    let recorded = mock.recorded();
+    let request = recorded.last().expect("a request");
+    assert_eq!(request.method, "GET");
+    assert_eq!(request.path, "/v1/models");
+    assert_eq!(request.header("authorization"), Some("Bearer sk-verify"));
+
+    mock.set_models_error(401, r#"{"error":"invalid api key"}"#);
+    let error = provider.verify().await.expect_err("auth failure");
+    match error {
+        LlmError::Status { status, body } => {
+            assert_eq!(status, 401);
+            assert!(body.contains("invalid api key"), "{body}");
+        }
+        other => panic!("expected a status error, got {other}"),
+    }
+}

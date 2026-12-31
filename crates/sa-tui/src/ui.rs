@@ -6,7 +6,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
     Block, BorderType, Borders, Clear, List, ListItem, ListState, Padding, Paragraph, Scrollbar,
-    ScrollbarOrientation, ScrollbarState,
+    ScrollbarOrientation, ScrollbarState, Wrap,
 };
 use ratatui::Frame;
 
@@ -1150,7 +1150,7 @@ pub fn provider_form_panel(frame: &mut Frame<'_>, app: &App) {
         .saturating_sub(8)
         .clamp(36, 76)
         .min(screen.width);
-    let height = 18.min(screen.height);
+    let height = 21.min(screen.height);
     let rect = Rect {
         x: centred(screen.x, screen.width, width),
         y: centred(screen.y, screen.height, height),
@@ -1209,27 +1209,49 @@ pub fn provider_form_panel(frame: &mut Frame<'_>, app: &App) {
         field(0, "name", id),
         field(1, "provider", &selection),
         field(2, "model", &form.model),
-        field(3, "base url", &form.base_url),
-        field(4, "api key", &api_key),
-        field(5, "route (chat/responses)", &form.route),
-        field(6, "api version", &form.api_version),
-        field(7, "account id", &form.account_id),
-        field(8, "anthropic version", &form.anthropic_version),
-        field(9, "anthropic betas", &form.anthropic_betas),
+        field(3, "additional models", &form.models),
+        field(4, "base url", &form.base_url),
+        field(5, "api key", &api_key),
+        field(6, "context limit", &form.context_limit),
+        field(7, "route (chat/responses)", &form.route),
+        field(8, "api version", &form.api_version),
+        field(9, "account id", &form.account_id),
+        field(10, "anthropic version", &form.anthropic_version),
+        field(11, "anthropic betas", &form.anthropic_betas),
     ];
     if let Some(error) = &form.error {
         lines.push(Line::from(Span::styled(
             error.clone(),
             Style::default().fg(app::BAD),
         )));
-    } else {
-        lines.push(Line::from(""));
+    }
+    match &form.verify {
+        app::VerifyState::Idle => {}
+        app::VerifyState::Running => lines.push(Line::from(Span::styled(
+            format!(
+                " {} verifying endpoint and credentials\u{2026}",
+                busy_frame(app.spinner)
+            ),
+            Style::default().fg(app::ACCENT),
+        ))),
+        app::VerifyState::Ok { models, latency_ms } => lines.push(Line::from(Span::styled(
+            format!(
+                " \u{2713} verified in {latency_ms}ms \u{00b7} {} model(s): {}",
+                models.len(),
+                models.join(", ")
+            ),
+            Style::default().fg(app::OK),
+        ))),
+        app::VerifyState::Failed(error) => lines.push(Line::from(Span::styled(
+            format!(" \u{2717} verification failed: {error}"),
+            Style::default().fg(app::BAD),
+        ))),
     }
     lines.push(Line::from(Span::styled(
-        "tab next \u{00b7} enter save \u{00b7} esc back",
+        "tab next \u{00b7} ctrl+v verify \u{00b7} enter save \u{00b7} esc back",
         Style::default().fg(app::FAINT),
     )));
-    frame.render_widget(Paragraph::new(lines), inner);
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }
 
 /// draws the create-group form over the interface.

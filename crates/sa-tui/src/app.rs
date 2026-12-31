@@ -2159,10 +2159,14 @@ pub struct ProviderItem {
     pub format: String,
     /// the default model for new sessions.
     pub model: String,
+    /// additional model ids configured manually.
+    pub models: Vec<String>,
     /// the endpoint override, when any.
     pub base_url: String,
     /// whether an api key is configured for this profile.
     pub has_api_key: bool,
+    /// the fallback context window in tokens.
+    pub context_limit: u64,
     /// the openai-family completion route override.
     pub route: String,
     /// azure's api-version query parameter.
@@ -2199,8 +2203,13 @@ impl ProviderItem {
         } else {
             "no key"
         };
+        let extra = if self.models.is_empty() {
+            String::new()
+        } else {
+            format!(" \u{00b7} +{} models", self.models.len())
+        };
         format!(
-            "{} \u{00b7} {} \u{00b7} {model} \u{00b7} {key}",
+            "{} \u{00b7} {} \u{00b7} {model}{extra} \u{00b7} {key}",
             self.id,
             self.selection()
         )
@@ -2221,6 +2230,10 @@ pub struct SupportedItem {
     pub requires_credential: bool,
     /// the provider's default base url.
     pub default_base_url: String,
+    /// the provider's default api-version parameter.
+    pub default_api_version: String,
+    /// the provider's default anthropic-version header.
+    pub default_anthropic_version: String,
 }
 
 /// the provider manager's state for one daemon.
@@ -2255,6 +2268,26 @@ impl ProviderList {
     }
 }
 
+/// the provider form's non-blocking verification status.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum VerifyState {
+    /// no verification has been run for this form.
+    #[default]
+    Idle,
+    /// the daemon is checking the endpoint and credentials.
+    Running,
+    /// the endpoint accepted the credentials and listed these models.
+    Ok {
+        /// the model ids the endpoint listed.
+        models: Vec<String>,
+        /// how long the check took, in milliseconds.
+        latency_ms: u64,
+    },
+    /// the verification failed with this reason.
+    Failed(String),
+}
+
 /// the add/edit-provider form.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
@@ -2271,12 +2304,16 @@ pub struct ProviderForm {
     pub format: String,
     /// the default model.
     pub model: String,
+    /// additional model ids, comma separated.
+    pub models: String,
     /// the endpoint override.
     pub base_url: String,
     /// the api key; blank keeps an existing key when editing.
     pub api_key: String,
     /// whether the profile being edited already has a key.
     pub has_api_key: bool,
+    /// the fallback context window in tokens.
+    pub context_limit: String,
     /// the openai-family completion route.
     pub route: String,
     /// azure's api-version query parameter.
@@ -2291,11 +2328,15 @@ pub struct ProviderForm {
     pub field: usize,
     /// why the last enter did not submit.
     pub error: Option<String>,
+    /// the verification status shown in the form.
+    pub verify: VerifyState,
+    /// the daemon job id of an in-flight verification.
+    pub verify_job: Option<String>,
 }
 
 impl ProviderForm {
     /// the number of editable fields.
-    pub const FIELD_COUNT: usize = 10;
+    pub const FIELD_COUNT: usize = 12;
 
     /// a form for a new profile on `daemon`.
     #[must_use]
@@ -2304,6 +2345,7 @@ impl ProviderForm {
             daemon,
             vendor: "openai".to_owned(),
             format: "openai".to_owned(),
+            context_limit: sa_paths::DEFAULT_CONTEXT_LIMIT.to_string(),
             route: "chat".to_owned(),
             ..Self::default()
         }
@@ -2319,9 +2361,11 @@ impl ProviderForm {
             vendor: item.vendor.clone(),
             format: item.format.clone(),
             model: item.model.clone(),
+            models: item.models.join(", "),
             base_url: item.base_url.clone(),
             api_key: String::new(),
             has_api_key: item.has_api_key,
+            context_limit: item.context_limit.to_string(),
             route: item.route.clone(),
             api_version: item.api_version.clone(),
             account_id: item.account_id.clone(),
@@ -2329,6 +2373,8 @@ impl ProviderForm {
             anthropic_betas: item.anthropic_betas.join(", "),
             field: 0,
             error: None,
+            verify: VerifyState::Idle,
+            verify_job: None,
         }
     }
 
@@ -2346,16 +2392,27 @@ impl ProviderForm {
 /// edits the focused provider field. the provider selection is chosen from the picker, and
 /// the name of an existing profile is its identity, so neither takes typed characters.
 fn edit_provider_field(form: &mut ProviderForm, character: Option<char>) {
+    if form.field == 6 {
+        match character {
+            Some(character) if character.is_ascii_digit() => form.context_limit.push(character),
+            Some(_) => {}
+            None => {
+                form.context_limit.pop();
+            }
+        }
+        return;
+    }
     let target = match form.field {
         0 if form.editing.is_empty() => &mut form.id,
         2 => &mut form.model,
-        3 => &mut form.base_url,
-        4 => &mut form.api_key,
-        5 => &mut form.route,
-        6 => &mut form.api_version,
-        7 => &mut form.account_id,
-        8 => &mut form.anthropic_version,
-        9 => &mut form.anthropic_betas,
+        3 => &mut form.models,
+        4 => &mut form.base_url,
+        5 => &mut form.api_key,
+        7 => &mut form.route,
+        8 => &mut form.api_version,
+        9 => &mut form.account_id,
+        10 => &mut form.anthropic_version,
+        11 => &mut form.anthropic_betas,
         _ => return,
     };
     if let Some(character) = character {
@@ -2363,6 +2420,38 @@ fn edit_provider_field(form: &mut ProviderForm, character: Option<char>) {
     } else {
         target.pop();
     }
+}
+
+/// fills the fields that have a provider preset when the field is still its default: the
+/// endpoint, azure's api version and the anthropic version header.
+fn apply_provider_defaults(
+    form: &mut ProviderForm,
+    supported: &SupportedItem,
+    previous: Option<&SupportedItem>,
+) {
+    let keep_base = previous.is_none_or(|previous| {
+        form.base_url.trim().is_empty() || form.base_url == previous.default_base_url
+    });
+    if keep_base {
+        form.base_url.clone_from(&supported.default_base_url);
+    }
+    let keep_api_version = previous.is_none_or(|previous| {
+        form.api_version.trim().is_empty() || form.api_version == previous.default_api_version
+    });
+    if keep_api_version {
+        form.api_version.clone_from(&supported.default_api_version);
+    }
+    let keep_anthropic_version = previous.is_none_or(|previous| {
+        form.anthropic_version.trim().is_empty()
+            || form.anthropic_version == previous.default_anthropic_version
+    });
+    if keep_anthropic_version {
+        form.anthropic_version
+            .clone_from(&supported.default_anthropic_version);
+    }
+    form.vendor.clone_from(&supported.vendor);
+    form.format.clone_from(&supported.format);
+    form.error = None;
 }
 
 /// the add-new-project form: a group chosen from the daemon's list, a project name and an
@@ -2596,6 +2685,8 @@ pub enum Action {
     ProviderActivate(Daemon, String),
     /// the operator chose a provider profile to delete.
     ProviderDelete(Daemon, String),
+    /// the operator asked to verify a provider profile before saving it.
+    ProviderVerify(Box<ProviderForm>),
     /// keystrokes for the open terminal.
     TermInput(Vec<u8>),
     /// leave the open terminal, stopping its shell.
@@ -3009,6 +3100,28 @@ impl App {
         );
     }
 
+    /// records a completed verification for the open provider form.
+    pub fn provider_verify_done(&mut self, job_id: &str, models: Vec<String>, latency_ms: u64) {
+        if let Some(form) = self.provider_form.as_mut() {
+            if form.verify_job.as_deref() == Some(job_id) {
+                form.verify = VerifyState::Ok { models, latency_ms };
+                form.verify_job = None;
+                self.touch();
+            }
+        }
+    }
+
+    /// records a failed verification for the open provider form.
+    pub fn provider_verify_error(&mut self, job_id: &str, error: impl Into<String>) {
+        if let Some(form) = self.provider_form.as_mut() {
+            if form.verify_job.as_deref() == Some(job_id) {
+                form.verify = VerifyState::Failed(error.into());
+                form.verify_job = None;
+                self.touch();
+            }
+        }
+    }
+
     /// stores the provider list one daemon reported.
     pub fn set_providers(&mut self, daemon: Daemon, list: ProviderList) {
         self.providers.insert(daemon, list);
@@ -3179,8 +3292,7 @@ impl App {
                     // keep the default openai profile when the list has it; otherwise take
                     // the first provider rig supports so the form is always saveable.
                     let preferred = list.supported("openai/openai").unwrap_or(openai);
-                    form.vendor.clone_from(&preferred.vendor);
-                    form.format.clone_from(&preferred.format);
+                    apply_provider_defaults(&mut form, preferred, None);
                 }
                 self.provider_form = Some(form);
                 self.touch();
@@ -3201,15 +3313,14 @@ impl App {
             }
             PickerKind::ProviderSelect => {
                 let daemon = self.pending_daemon.unwrap_or_else(|| self.tab().daemon);
-                let supported = self
-                    .providers
-                    .get(&daemon)
-                    .and_then(|list| list.supported(&id))
-                    .cloned();
+                let list = self.providers.get(&daemon).cloned().unwrap_or_default();
+                let supported = list.supported(&id).cloned();
+                let previous = self
+                    .provider_form
+                    .as_ref()
+                    .and_then(|form| list.supported(&form.selection()).cloned());
                 if let (Some(form), Some(supported)) = (self.provider_form.as_mut(), supported) {
-                    form.vendor.clone_from(&supported.vendor);
-                    form.format.clone_from(&supported.format);
-                    form.error = None;
+                    apply_provider_defaults(form, &supported, previous.as_ref());
                 }
                 self.touch();
                 Action::None
@@ -3567,6 +3678,14 @@ impl App {
                 self.provider_form = None;
                 self.open_provider_picker(daemon);
                 Action::None
+            }
+            KeyCode::Char('v' | 'V') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                form.verify = VerifyState::Running;
+                form.verify_job = None;
+                form.error = None;
+                let submitted = Box::new(form.clone());
+                self.touch();
+                Action::ProviderVerify(submitted)
             }
             KeyCode::Tab | KeyCode::Down => {
                 form.field = form.field.saturating_add(1) % ProviderForm::FIELD_COUNT;

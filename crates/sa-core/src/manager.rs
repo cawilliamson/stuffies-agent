@@ -834,6 +834,53 @@ impl Manager {
             .activate(id)
     }
 
+    /// starts a non-blocking verification of a provider profile, pushing
+    /// `provider.verify.done` or `provider.verify.error` to `conn` when it finishes.
+    ///
+    /// returns the job id at once so the form can keep accepting keys while the endpoint is
+    /// checked. the profile is not saved.
+    pub fn start_verify_provider(
+        self: &Arc<Self>,
+        conn: u64,
+        profile: sa_paths::ProviderProfile,
+    ) -> Result<String, crate::providers::ProviderError> {
+        let registry = self.config.providers.as_ref().ok_or_else(|| {
+            crate::providers::ProviderError::Invalid(
+                "provider management is not enabled".to_owned(),
+            )
+        })?;
+        let profile = registry.prepare_profile(profile)?;
+        let timeout = registry.http_timeout();
+        let job_id = uuid::Uuid::new_v4().to_string();
+        let manager = Arc::clone(self);
+        let job = job_id.clone();
+        tokio::spawn(async move {
+            let started = crate::clock::now();
+            let result = match crate::llm::RigProvider::from_profile(&profile, timeout) {
+                Ok(provider) => provider.verify().await,
+                Err(err) => Err(err),
+            };
+            let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            match result {
+                Ok(models) => manager.notify(
+                    conn,
+                    "provider.verify.done",
+                    &json!({
+                        "job_id": job,
+                        "models": models,
+                        "latency_ms": latency_ms,
+                    }),
+                ),
+                Err(err) => manager.notify(
+                    conn,
+                    "provider.verify.error",
+                    &json!({"job_id": job, "error": err.to_string()}),
+                ),
+            }
+        });
+        Ok(job_id)
+    }
+
     /// the shell `/term` opens on this daemon's host.
     #[must_use]
     pub fn shell(&self) -> &str {

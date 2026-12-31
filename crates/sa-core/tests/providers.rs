@@ -8,6 +8,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+mod common;
+
+use common::{MockLlm, Reply};
 use sa_core::dispatcher::{ConnState, Dispatcher};
 use sa_core::llm::{supported_providers, Provider, RigProvider};
 use sa_core::manager::{Manager, ManagerConfig};
@@ -61,6 +64,17 @@ fn rig_supports_every_provider_family_in_the_chooser() {
         .expect("openai");
     assert!(openai.requires_credential);
     assert_eq!(openai.default_base_url, "https://api.openai.com/v1");
+    let anthropic = supported
+        .iter()
+        .find(|provider| provider.selection == "anthropic/anthropic")
+        .expect("anthropic");
+    assert_eq!(anthropic.default_base_url, "https://api.anthropic.com");
+    assert_ne!(anthropic.default_anthropic_version, "");
+    let azure = supported
+        .iter()
+        .find(|provider| provider.selection == "azure.openai/openai")
+        .expect("azure");
+    assert_ne!(azure.default_api_version, "");
 }
 
 #[test]
@@ -71,6 +85,7 @@ fn a_profile_is_saved_persisted_and_activated() {
     custom.model = "clankers-model".to_owned();
     custom.base_url = "http://127.0.0.1:9/v1".to_owned();
     custom.api_key = "sk-test".to_owned();
+    custom.models = vec!["clankers-fast".to_owned(), "clankers-second".to_owned()];
     custom.route = "chat".to_owned();
 
     let saved = registry.save(custom.clone()).expect("save");
@@ -115,10 +130,22 @@ fn a_profile_is_saved_persisted_and_activated() {
     assert_eq!(activated.active, "clankers");
     assert!(activated.error.is_none(), "{activated:?}");
     let models = registry.models().lock().expect("models").clone();
+    let ids: Vec<&str> = models.iter().map(|model| model.id.as_str()).collect();
     assert_eq!(
-        models.first().map(|model| model.id.as_str()),
-        Some("clankers-model-2")
+        ids,
+        ["clankers-model-2", "clankers-fast", "clankers-second"]
     );
+    assert_eq!(
+        models.first().and_then(|model| model.context_limit),
+        Some(32_768),
+        "an unknown model falls back to the profile's context limit"
+    );
+    let mut verify_form = profile("clankers", "openai", "openai");
+    verify_form.base_url = "http://127.0.0.1:9/v1".to_owned();
+    let prepared = registry
+        .prepare_profile(verify_form)
+        .expect("a blank key takes the stored key");
+    assert_eq!(prepared.api_key, "sk-test");
 
     let refused = registry
         .delete("clankers")
@@ -289,4 +316,58 @@ fn the_provider_wire_manages_profiles() {
         json!({"id": "absent"}),
     );
     assert_eq!(bad["error"]["code"], -32602, "{bad}");
+}
+
+#[tokio::test]
+async fn a_verification_job_checks_a_profile_without_saving_it() {
+    let model = "clankers-model";
+    let mock = MockLlm::start_dynamic(model, |_request, _body| Reply::text("ok").into()).await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("config.json");
+    let mut app = AppConfig::default();
+    app.providers.active = "clankers".to_owned();
+    app.providers.profiles = vec![{
+        let mut profile = profile("clankers", "openai", "openai");
+        profile.base_url = mock.endpoint().to_owned();
+        profile.api_key = "sk-verify".to_owned();
+        profile.model = model.to_owned();
+        profile
+    }];
+    let registry = Arc::new(ProviderRegistry::new(
+        app,
+        path.clone(),
+        Duration::from_secs(5),
+    ));
+    let store = Store::open(&dir.path().join("sa.db")).expect("store");
+    let manager = Arc::new(Manager::new(
+        store,
+        Arc::new(
+            ManagerConfig::new(
+                "test-host".to_owned(),
+                Arc::clone(&registry) as Arc<dyn Provider>,
+            )
+            .with_providers(Arc::clone(&registry)),
+        ),
+    ));
+    let (conn, mut rx) = manager.register_connection().expect("connection");
+    let mut probe = profile("probe", "openai", "openai");
+    probe.base_url = mock.endpoint().to_owned();
+    probe.api_key = "sk-verify".to_owned();
+    probe.models = vec!["manual-model".to_owned()];
+    let job = manager
+        .start_verify_provider(conn, probe)
+        .expect("job started");
+    let frame = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("notification in time")
+        .expect("notification");
+    assert_eq!(frame["method"], "provider.verify.done", "{frame}");
+    assert_eq!(frame["params"]["job_id"], job);
+    assert_eq!(frame["params"]["models"], json!([model]));
+    assert!(frame["params"]["latency_ms"].is_u64());
+    assert!(
+        !path.exists(),
+        "verification never writes the managed config"
+    );
+    assert_eq!(manager.provider_list().expect("list").profiles.len(), 1);
 }

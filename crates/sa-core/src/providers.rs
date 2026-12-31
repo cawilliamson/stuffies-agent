@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
-use sa_paths::{AppConfig, ConfigError, ProviderProfile};
+use sa_paths::{AppConfig, ConfigError, ProviderProfile, DEFAULT_CONTEXT_LIMIT};
 use serde::{Deserialize, Serialize};
 
 use crate::llm::{
@@ -41,10 +41,14 @@ pub struct ProviderSummary {
     pub format: String,
     /// the default model for new sessions.
     pub model: String,
+    /// additional model ids configured manually.
+    pub models: Vec<String>,
     /// the endpoint override, when any.
     pub base_url: String,
     /// whether an api key is configured for this profile.
     pub has_api_key: bool,
+    /// the context window in tokens used when the endpoint or catalog reports none.
+    pub context_limit: u64,
     /// the openai-family completion route override.
     pub route: String,
     /// azure's api-version query parameter.
@@ -131,6 +135,31 @@ impl ProviderRegistry {
         &self.path
     }
 
+    /// how long http verification and discovery may wait.
+    #[must_use]
+    pub const fn http_timeout(&self) -> Duration {
+        self.http_timeout
+    }
+
+    /// resolves a submitted profile for verification: a blank api key takes the stored key
+    /// for the same id, then the profile is validated without saving it.
+    pub fn prepare_profile(
+        &self,
+        mut profile: ProviderProfile,
+    ) -> Result<ProviderProfile, ProviderError> {
+        let config = self
+            .config
+            .lock()
+            .map(|guard| guard.clone())
+            .map_err(|err| ProviderError::Invalid(format!("config lock is poisoned: {err}")))?;
+        if profile.api_key.trim().is_empty() {
+            if let Some(existing) = config.profile(&profile.id) {
+                profile.api_key.clone_from(&existing.api_key);
+            }
+        }
+        validate_profile(profile)
+    }
+
     /// the configured profiles and the providers rig supports.
     #[must_use]
     pub fn view(&self) -> ProviderList {
@@ -156,8 +185,10 @@ impl ProviderRegistry {
                 vendor: profile.vendor.clone(),
                 format: profile.format.clone(),
                 model: profile.model.clone(),
+                models: profile.models.clone(),
                 base_url: profile.base_url.clone(),
                 has_api_key: !profile.api_key.trim().is_empty(),
+                context_limit: profile.context_limit,
                 route: profile.route.clone(),
                 api_version: profile.api_version.clone(),
                 account_id: profile.account_id.clone(),
@@ -272,31 +303,47 @@ impl ProviderRegistry {
             .read()
             .map(|guard| Arc::clone(&*guard))
             .map_err(|err| LlmError::Config(format!("provider lock is poisoned: {err}")))?;
-        let pinned = self
+        let (pinned, manual, fallback) = self
             .config
             .lock()
             .ok()
-            .and_then(|config| config.active_profile().map(|profile| profile.model.clone()))
-            .unwrap_or_default();
-        discover_models(&provider, &pinned, &self.models).await
+            .and_then(|config| {
+                config.active_profile().map(|profile| {
+                    (
+                        profile.model.clone(),
+                        manual_models(profile),
+                        profile.context_limit,
+                    )
+                })
+            })
+            .unwrap_or_else(|| (String::new(), Vec::new(), DEFAULT_CONTEXT_LIMIT));
+        discover_models(&provider, &pinned, &manual, fallback, &self.models).await
     }
 
     /// starts a background discovery when running inside a tokio runtime.
     pub fn spawn_discovery(&self) {
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             let provider = self.current.read().ok().map(|guard| Arc::clone(&*guard));
-            let pinned = self
+            let (pinned, manual, fallback) = self
                 .config
                 .lock()
                 .ok()
-                .and_then(|config| config.active_profile().map(|profile| profile.model.clone()))
-                .unwrap_or_default();
+                .and_then(|config| {
+                    config.active_profile().map(|profile| {
+                        (
+                            profile.model.clone(),
+                            manual_models(profile),
+                            profile.context_limit,
+                        )
+                    })
+                })
+                .unwrap_or_else(|| (String::new(), Vec::new(), DEFAULT_CONTEXT_LIMIT));
             let models = Arc::clone(&self.models);
             handle.spawn(async move {
                 let Some(provider) = provider else {
                     return;
                 };
-                let result = discover_models(&provider, &pinned, &models).await;
+                let result = discover_models(&provider, &pinned, &manual, fallback, &models).await;
                 if let Err(err) = result {
                     tracing::debug!(%err, "provider model discovery failed");
                 }
@@ -377,8 +424,19 @@ fn validate_profile(mut profile: ProviderProfile) -> Result<ProviderProfile, Pro
     profile.vendor = profile.vendor.trim().to_owned();
     profile.format = profile.format.trim().to_ascii_lowercase();
     profile.model = profile.model.trim().to_owned();
+    profile.models = profile
+        .models
+        .into_iter()
+        .map(|model| model.trim().to_owned())
+        .filter(|model| !model.is_empty() && model != &profile.model)
+        .collect();
+    profile.models.sort();
+    profile.models.dedup();
     profile.base_url = profile.base_url.trim().to_owned();
     profile.api_key = profile.api_key.trim().to_owned();
+    if profile.context_limit == 0 {
+        profile.context_limit = DEFAULT_CONTEXT_LIMIT;
+    }
     profile.route = profile.route.trim().to_ascii_lowercase();
     profile.api_version = profile.api_version.trim().to_owned();
     profile.account_id = profile.account_id.trim().to_owned();
@@ -429,12 +487,33 @@ fn validate_profile(mut profile: ProviderProfile) -> Result<ProviderProfile, Pro
     Ok(profile)
 }
 
-/// the model list the daemon starts with: the pinned model alone, when one is set.
-fn seed_models(profile: &ProviderProfile) -> Vec<ModelInfo> {
-    let model = profile.model.trim();
-    if model.is_empty() {
-        return Vec::new();
+/// every model id the profile names manually: the default model first, then the extras.
+fn manual_models(profile: &ProviderProfile) -> Vec<String> {
+    let mut models = Vec::new();
+    let default = profile.model.trim();
+    if !default.is_empty() {
+        models.push(default.to_owned());
     }
+    for model in &profile.models {
+        let model = model.trim();
+        if !model.is_empty() && !models.iter().any(|known| known == model) {
+            models.push(model.to_owned());
+        }
+    }
+    models
+}
+
+/// the model list the daemon starts with: every manual model, with the profile's context
+/// limit when the catalog does not know the model.
+fn seed_models(profile: &ProviderProfile) -> Vec<ModelInfo> {
+    manual_models(profile)
+        .into_iter()
+        .map(|model| model_info(profile, &model, profile.context_limit))
+        .collect()
+}
+
+/// one model row with the fixed effort ladder and the catalog's context window when known.
+fn model_info(profile: &ProviderProfile, model: &str, fallback: u64) -> ModelInfo {
     let id = rig_core::providers::registry::ProviderId::resolve(&profile.selection()).ok();
     let context_limit = id
         .and_then(|id| {
@@ -442,48 +521,71 @@ fn seed_models(profile: &ProviderProfile) -> Vec<ModelInfo> {
                 .get(id, model)
                 .and_then(|resolved| resolved.spec.context_window)
         })
-        .map(u64::from);
-    vec![ModelInfo {
+        .map_or(fallback, u64::from);
+    ModelInfo {
         id: model.to_owned(),
-        context_limit,
+        context_limit: Some(context_limit),
         effort_levels: effort_levels(),
         default_effort: Some(DEFAULT_EFFORT_LEVEL.to_owned()),
-    }]
+    }
 }
 
 /// asks the provider for its models and writes them into the shared catalog.
 async fn discover_models(
     provider: &Arc<dyn Provider>,
     pinned: &str,
+    manual: &[String],
+    fallback: u64,
     models: &Arc<Mutex<Vec<ModelInfo>>>,
 ) -> Result<usize, LlmError> {
     let found = provider.list_models().await?;
-    if found.is_empty() {
+    if found.is_empty() && manual.is_empty() {
         return Ok(0);
     }
-    let ordered = order_models(found, pinned);
+    let ordered = order_models(found, pinned, manual, fallback);
     if let Ok(mut guard) = models.lock() {
         *guard = ordered.clone();
     }
     Ok(ordered.len())
 }
 
-/// puts the pinned model first and normalises the fixed effort ladder onto every row.
-fn order_models(mut found: Vec<ModelInfo>, pinned: &str) -> Vec<ModelInfo> {
+/// puts the pinned model first, adds manual models the endpoint did not list, and normalises
+/// the fixed effort ladder and fallback context window onto every row.
+fn order_models(
+    mut found: Vec<ModelInfo>,
+    pinned: &str,
+    manual: &[String],
+    fallback: u64,
+) -> Vec<ModelInfo> {
+    let levels = effort_levels();
+    let default_effort = Some(DEFAULT_EFFORT_LEVEL.to_owned());
+    for model in &mut found {
+        model.context_limit.get_or_insert(fallback);
+        model.effort_levels.clone_from(&levels);
+        model.default_effort.clone_from(&default_effort);
+    }
+    for id in manual {
+        if !found.iter().any(|model| model.id == *id) {
+            found.push(ModelInfo {
+                id: id.clone(),
+                context_limit: Some(fallback),
+                effort_levels: levels.clone(),
+                default_effort: default_effort.clone(),
+            });
+        }
+    }
     let pinned = pinned.trim();
     if !pinned.is_empty() {
         if let Some(at) = found.iter().position(|model| model.id == pinned) {
             let chosen = found.remove(at);
             found.insert(0, chosen);
         } else {
-            found.insert(0, ModelInfo::new(pinned, None, Vec::new()));
+            found.insert(
+                0,
+                ModelInfo::new(pinned, Some(fallback), levels)
+                    .with_default_effort(DEFAULT_EFFORT_LEVEL),
+            );
         }
-    }
-    let levels = effort_levels();
-    let default_effort = Some(DEFAULT_EFFORT_LEVEL.to_owned());
-    for model in &mut found {
-        model.effort_levels.clone_from(&levels);
-        model.default_effort.clone_from(&default_effort);
     }
     found
 }

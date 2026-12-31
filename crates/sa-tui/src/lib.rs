@@ -893,6 +893,16 @@ fn parse_provider_list(value: &Value) -> app::ProviderList {
                             .and_then(Value::as_str)
                             .unwrap_or_default()
                             .to_owned(),
+                        models: profile
+                            .get("models")
+                            .and_then(Value::as_array)
+                            .map(|models| {
+                                models
+                                    .iter()
+                                    .filter_map(|model| model.as_str().map(str::to_owned))
+                                    .collect()
+                            })
+                            .unwrap_or_default(),
                         base_url: profile
                             .get("base_url")
                             .and_then(Value::as_str)
@@ -902,6 +912,10 @@ fn parse_provider_list(value: &Value) -> app::ProviderList {
                             .get("has_api_key")
                             .and_then(Value::as_bool)
                             .unwrap_or(false),
+                        context_limit: profile
+                            .get("context_limit")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(sa_paths::DEFAULT_CONTEXT_LIMIT),
                         route: profile
                             .get("route")
                             .and_then(Value::as_str)
@@ -961,6 +975,16 @@ fn parse_provider_list(value: &Value) -> app::ProviderList {
                             .and_then(Value::as_str)
                             .unwrap_or_default()
                             .to_owned(),
+                        default_api_version: provider
+                            .get("default_api_version")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned(),
+                        default_anthropic_version: provider
+                            .get("default_anthropic_version")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned(),
                     })
                 })
                 .collect()
@@ -988,6 +1012,13 @@ fn parse_provider_list(value: &Value) -> app::ProviderList {
 
 /// the provider profile json the daemon expects from one form.
 fn provider_profile_json(form: &app::ProviderForm) -> Value {
+    let context_limit = form.context_limit.trim().parse::<u64>().unwrap_or(0);
+    let models: Vec<String> = form
+        .models
+        .split(',')
+        .map(|model| model.trim().to_owned())
+        .filter(|model| !model.is_empty())
+        .collect();
     let betas: Vec<String> = form
         .anthropic_betas
         .split(',')
@@ -999,8 +1030,10 @@ fn provider_profile_json(form: &app::ProviderForm) -> Value {
         "vendor": form.vendor.trim(),
         "format": form.format.trim(),
         "model": form.model.trim(),
+        "models": models,
         "base_url": form.base_url.trim(),
         "api_key": form.api_key.trim(),
+        "context_limit": context_limit,
         "route": form.route.trim(),
         "api_version": form.api_version.trim(),
         "account_id": form.account_id.trim(),
@@ -1020,6 +1053,33 @@ async fn apply_provider_action(
     action: Action,
 ) -> Result<Flow, String> {
     match action {
+        Action::ProviderVerify(form) => {
+            let form = *form;
+            let daemon = form.daemon;
+            let Some(client) = daemons.client(daemon) else {
+                return Ok(Flow::Skip);
+            };
+            let profile = provider_profile_json(&form);
+            match rpc(client, "provider.verify", json!({"profile": profile})).await {
+                Ok(started) => {
+                    let job_id = started
+                        .get("job_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    if let Some(current) = app.provider_form.as_mut() {
+                        current.verify_job = Some(job_id);
+                        current.verify = app::VerifyState::Running;
+                    }
+                }
+                Err(err) => {
+                    if let Some(current) = app.provider_form.as_mut() {
+                        current.verify = app::VerifyState::Failed(err);
+                    }
+                }
+            }
+            app.touch();
+        }
         Action::ProviderSave(form) => {
             let form = *form;
             let daemon = form.daemon;
@@ -1172,7 +1232,10 @@ async fn apply_action(
 ) -> Result<Flow, String> {
     if matches!(
         &action,
-        Action::ProviderSave(_) | Action::ProviderActivate(..) | Action::ProviderDelete(..)
+        Action::ProviderSave(_)
+            | Action::ProviderActivate(..)
+            | Action::ProviderDelete(..)
+            | Action::ProviderVerify(_)
     ) {
         return apply_provider_action(daemons, app, action).await;
     }
@@ -1216,7 +1279,10 @@ async fn apply_action(
         | Action::GroupDelete(..) => {
             unreachable!("project actions are handled above");
         }
-        Action::ProviderSave(_) | Action::ProviderActivate(..) | Action::ProviderDelete(..) => {
+        Action::ProviderSave(_)
+        | Action::ProviderActivate(..)
+        | Action::ProviderDelete(..)
+        | Action::ProviderVerify(_) => {
             unreachable!("provider actions are handled above");
         }
         Action::Cancel
@@ -3647,6 +3713,38 @@ async fn apply_frame(
                     .unwrap_or("update failed"),
             ),
         ),
+        "provider.verify.done" => {
+            let job = frame
+                .pointer("/params/job_id")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let models = frame
+                .pointer("/params/models")
+                .and_then(Value::as_array)
+                .map(|models| {
+                    models
+                        .iter()
+                        .filter_map(|model| model.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let latency_ms = frame
+                .pointer("/params/latency_ms")
+                .and_then(Value::as_u64)
+                .unwrap_or_default();
+            app.provider_verify_done(job, models, latency_ms);
+        }
+        "provider.verify.error" => {
+            let job = frame
+                .pointer("/params/job_id")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let error = frame
+                .pointer("/params/error")
+                .and_then(Value::as_str)
+                .unwrap_or("verification failed");
+            app.provider_verify_error(job, error);
+        }
         "project.clone" => {
             let job = frame
                 .pointer("/params/job_id")

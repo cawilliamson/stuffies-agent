@@ -165,6 +165,7 @@ impl Dispatcher {
             "provider.delete" => self.provider_delete(&params),
             "provider.list" => self.provider_list(),
             "provider.save" => self.provider_save(&params),
+            "provider.verify" => self.provider_verify(conn, &params),
             "session.attach" => self.session_attach(&params),
             "session.create" => self.session_create(conn, &params),
             "session.cwd" => self.session_cwd(&params),
@@ -657,6 +658,23 @@ impl Dispatcher {
             .activate_provider(id)
             .map_err(Self::provider_error)?;
         Ok(json!(list))
+    }
+
+    fn provider_verify(&self, conn: &ConnState, params: &Value) -> Result<Value, RpcError> {
+        let profile: sa_paths::ProviderProfile = serde_json::from_value(
+            params
+                .get("profile")
+                .cloned()
+                .unwrap_or_else(|| params.clone()),
+        )
+        .map_err(|err| {
+            RpcError::new(code::INVALID_PARAMS, format!("bad provider profile: {err}"))
+        })?;
+        let job_id = self
+            .manager
+            .start_verify_provider(conn.conn(), profile)
+            .map_err(Self::provider_error)?;
+        Ok(json!({"job_id": job_id}))
     }
 
     fn project_group_delete(&self, params: &Value) -> Result<Value, RpcError> {

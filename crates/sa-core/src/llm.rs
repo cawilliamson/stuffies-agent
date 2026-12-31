@@ -320,6 +320,10 @@ pub struct SupportedProvider {
     pub requires_credential: bool,
     /// the provider's default base url.
     pub default_base_url: String,
+    /// the provider's default api-version parameter, when one applies.
+    pub default_api_version: String,
+    /// the provider's default anthropic-version header, when one applies.
+    pub default_anthropic_version: String,
 }
 
 /// every provider selection this build registers with rig, sorted by selection.
@@ -327,10 +331,21 @@ pub struct SupportedProvider {
 pub fn supported_providers() -> Vec<SupportedProvider> {
     let mut out: Vec<SupportedProvider> = rig_core::providers::registry::ProviderId::all()
         .map(|id| {
-            let default_base_url = id
-                .config("")
+            let preset = id.config("");
+            let default_base_url = preset
+                .as_ref()
                 .map(|config| config.base_url().to_owned())
                 .unwrap_or_default();
+            let (default_api_version, default_anthropic_version) = match preset.as_ref() {
+                Some(rig_core::providers::registry::ProviderConfig::OpenAi(openai)) => (
+                    openai.api_version.clone().unwrap_or_default(),
+                    String::new(),
+                ),
+                Some(rig_core::providers::registry::ProviderConfig::Anthropic(anthropic)) => {
+                    (String::new(), anthropic.version.clone())
+                }
+                _ => (String::new(), String::new()),
+            };
             SupportedProvider {
                 selection: id.to_string(),
                 vendor: id.vendor().to_owned(),
@@ -340,6 +355,8 @@ pub fn supported_providers() -> Vec<SupportedProvider> {
                     .unwrap_or_default(),
                 requires_credential: id.requires_credential(),
                 default_base_url,
+                default_api_version,
+                default_anthropic_version,
             }
         })
         .collect();
@@ -475,10 +492,25 @@ impl RigProvider {
 
     async fn list_openai_models(&self) -> Result<Vec<ModelInfo>, LlmError> {
         let url = format!("{}/models", self.endpoint.trim_end_matches('/'));
-        let response = self
-            .raw_http
-            .get(&url)
-            .bearer_auth(&self.api_key)
+        let mut request = self.raw_http.get(&url);
+        let auth = match &self.config {
+            rig_core::providers::registry::ProviderConfig::OpenAi(openai) => openai.auth,
+            _ => rig_core::providers::openai::wire::Auth::Bearer,
+        };
+        request = match auth {
+            rig_core::providers::openai::wire::Auth::ApiKeyHeader => {
+                request.header("api-key", &self.api_key)
+            }
+            rig_core::providers::openai::wire::Auth::Bearer
+            | rig_core::providers::openai::wire::Auth::OptionalBearer => {
+                if self.api_key.is_empty() {
+                    request
+                } else {
+                    request.bearer_auth(&self.api_key)
+                }
+            }
+        };
+        let response = request
             .send()
             .await
             .map_err(|err| LlmError::Http(err.to_string()))?;
@@ -512,6 +544,121 @@ impl RigProvider {
             })
             .unwrap_or_default())
     }
+
+    /// checks the endpoint answers and accepts the credential, returning the model ids the
+    /// endpoint listed. used by the non-blocking provider verification job.
+    pub async fn verify(&self) -> Result<Vec<String>, LlmError> {
+        match &self.config {
+            rig_core::providers::registry::ProviderConfig::OpenAi(_) => {
+                let models = self.list_openai_models().await?;
+                Ok(models.into_iter().map(|model| model.id).collect())
+            }
+            rig_core::providers::registry::ProviderConfig::Anthropic(anthropic) => {
+                self.verify_anthropic(anthropic).await
+            }
+            rig_core::providers::registry::ProviderConfig::Gemini(gemini) => {
+                self.verify_gemini(gemini).await
+            }
+        }
+    }
+
+    async fn verify_anthropic(
+        &self,
+        anthropic: &rig_core::providers::anthropic::AnthropicConfig,
+    ) -> Result<Vec<String>, LlmError> {
+        let base = anthropic.base_url.trim_end_matches('/');
+        let url = if base.ends_with("/v1") {
+            format!("{base}/models")
+        } else {
+            format!("{base}/v1/models")
+        };
+        let mut request = self
+            .raw_http
+            .get(&url)
+            .header("anthropic-version", &anthropic.version);
+        if !anthropic.betas.is_empty() {
+            request = request.header("anthropic-beta", anthropic.betas.join(","));
+        }
+        request = match anthropic.dialect.quirks.auth {
+            rig_core::providers::anthropic::wire::Auth::OptionalBearer => {
+                if self.api_key.is_empty() {
+                    request
+                } else {
+                    request.bearer_auth(&self.api_key)
+                }
+            }
+            rig_core::providers::anthropic::wire::Auth::ApiKey => {
+                request.header("x-api-key", &self.api_key)
+            }
+        };
+        let response = request
+            .send()
+            .await
+            .map_err(|err| LlmError::Http(err.to_string()))?;
+        let ids = read_model_ids(response, &["data"]).await?;
+        Ok(ids)
+    }
+
+    async fn verify_gemini(
+        &self,
+        gemini: &rig_core::providers::gemini::GeminiConfig,
+    ) -> Result<Vec<String>, LlmError> {
+        let base = gemini.base_url.trim_end_matches('/');
+        let url = if base.ends_with("/v1beta") {
+            format!("{base}/models")
+        } else {
+            format!("{base}/v1beta/models")
+        };
+        let response = self
+            .raw_http
+            .get(&url)
+            .header("x-goog-api-key", gemini.api_key.expose())
+            .send()
+            .await
+            .map_err(|err| LlmError::Http(err.to_string()))?;
+        let ids = read_model_ids(response, &["models"]).await?;
+        Ok(ids
+            .into_iter()
+            .map(|id| {
+                id.strip_prefix("models/")
+                    .map_or_else(|| id.clone(), str::to_owned)
+            })
+            .collect())
+    }
+}
+
+/// reads model ids from a successful list response under the named collection, reporting a
+/// non-success status with its body.
+async fn read_model_ids(
+    response: wreq::Response,
+    collections: &[&str],
+) -> Result<Vec<String>, LlmError> {
+    let status = response.status();
+    if !status.is_success() {
+        return Err(LlmError::Status {
+            status: status.as_u16(),
+            body: response.text().await.unwrap_or_default(),
+        });
+    }
+    let body: Value = response
+        .json()
+        .await
+        .map_err(|err| LlmError::Http(err.to_string()))?;
+    for collection in collections {
+        let Some(items) = body.get(*collection).and_then(Value::as_array) else {
+            continue;
+        };
+        return Ok(items
+            .iter()
+            .filter_map(|item| {
+                item.get("id")
+                    .or_else(|| item.get("name"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .collect());
+    }
+    Ok(Vec::new())
 }
 
 /// applies a profile's typed provider options to the preset rig built from its selection.

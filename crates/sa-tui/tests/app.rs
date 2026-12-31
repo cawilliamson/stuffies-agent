@@ -11,7 +11,7 @@ use ratatui::backend::TestBackend;
 use ratatui::Terminal;
 use sa_tui::app::{
     transcript_lines, Action, App, CloneProgress, Daemon, PickerItem, PickerKind, ProjectItem,
-    ProviderItem, ProviderList, Role, ServedModel, SupportedItem,
+    ProviderItem, ProviderList, Role, ServedModel, SupportedItem, VerifyState,
 };
 use sa_tui::ui::{picker_text_area, tab_hits};
 use serde_json::json;
@@ -5344,6 +5344,8 @@ fn sample_providers() -> ProviderList {
     default.vendor = "openai".to_owned();
     default.format = "openai".to_owned();
     default.model = "gpt-test".to_owned();
+    default.models = vec!["gpt-small".to_owned()];
+    default.context_limit = 32_768;
 
     let mut openai = SupportedItem::default();
     openai.selection = "openai/openai".to_owned();
@@ -5358,6 +5360,7 @@ fn sample_providers() -> ProviderList {
     anthropic.format = "anthropic".to_owned();
     anthropic.requires_credential = true;
     anthropic.default_base_url = "https://api.anthropic.com".to_owned();
+    anthropic.default_anthropic_version = "2023-06-01".to_owned();
 
     let mut list = ProviderList::default();
     list.active = "default".to_owned();
@@ -5387,6 +5390,11 @@ fn the_provider_picker_lists_profiles_and_offers_management() {
     );
     assert!(
         picker.items[0].label.contains("gpt-test"),
+        "{:?}",
+        picker.items
+    );
+    assert!(
+        picker.items[0].label.contains("+1 models"),
         "{:?}",
         picker.items
     );
@@ -5451,10 +5459,14 @@ fn a_new_provider_chooses_a_rig_provider_and_submits_its_configuration() {
     assert_eq!(form.vendor, "anthropic");
     assert_eq!(form.format, "anthropic");
     assert_eq!(form.api_key, "");
+    assert_eq!(form.base_url, "https://api.anthropic.com");
+    assert_eq!(form.anthropic_version, "2023-06-01");
     assert!(app.picker.is_none());
 
     app.on_key(key(KeyCode::Tab));
     typed(&mut app, "claude-test");
+    app.on_key(key(KeyCode::Tab));
+    typed(&mut app, "claude-haiku, claude-opus");
     app.on_key(key(KeyCode::Tab));
     app.on_key(key(KeyCode::Tab));
     typed(&mut app, "sk-ant-test");
@@ -5465,8 +5477,45 @@ fn a_new_provider_chooses_a_rig_provider_and_submits_its_configuration() {
     assert_eq!(form.id, "clankers");
     assert_eq!(form.vendor, "anthropic");
     assert_eq!(form.model, "claude-test");
+    assert_eq!(form.models, "claude-haiku, claude-opus");
     assert_eq!(form.api_key, "sk-ant-test");
     assert!(app.provider_form.is_none());
+}
+
+#[test]
+fn ctrl_v_verifies_the_provider_form_and_updates_its_status() {
+    let mut app = provider_app();
+    app.on_key(key(KeyCode::Enter));
+    let action = app.on_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL));
+    let Action::ProviderVerify(form) = action else {
+        panic!("expected verify, got {action:?}");
+    };
+    assert_eq!(form.id, "default");
+    assert_eq!(
+        app.provider_form.as_ref().expect("form").verify,
+        VerifyState::Running
+    );
+    app.provider_form.as_mut().expect("form").verify_job = Some("job-1".to_owned());
+    app.provider_verify_done("job-1", vec!["m1".to_owned(), "m2".to_owned()], 42);
+    assert_eq!(
+        app.provider_form.as_ref().expect("form").verify,
+        VerifyState::Ok {
+            models: vec!["m1".to_owned(), "m2".to_owned()],
+            latency_ms: 42,
+        }
+    );
+    // an old job finishing after a new verify was started is ignored.
+    app.provider_verify_error("stale", "ignored");
+    assert!(matches!(
+        app.provider_form.as_ref().expect("form").verify,
+        VerifyState::Ok { .. }
+    ));
+    app.provider_form.as_mut().expect("form").verify_job = Some("job-2".to_owned());
+    app.provider_verify_error("job-2", "401 unauthorized");
+    assert_eq!(
+        app.provider_form.as_ref().expect("form").verify,
+        VerifyState::Failed("401 unauthorized".to_owned())
+    );
 }
 
 #[test]
