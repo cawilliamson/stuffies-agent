@@ -17,8 +17,8 @@ use rig_core::completion::message::{DocumentSourceKind, MimeType as _, ToolResul
 use rig_core::schemars::{self, JsonSchema};
 use rig_core::tool::{args_schema, ExitStatus, IntoToolOutput as _, Tool, ToolContext, ToolOutput};
 use rig_tools::process::Launcher;
-use rig_tools::workspace::Local;
-use rig_tools::{Delete, Edit, List, Live, Move, Read, Search, Seen, Shell, Write};
+use rig_tools::workspace::{Local, Root};
+use rig_tools::{Delete, Edit, List, Live, Read, Search, Seen, Shell, Write};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -61,59 +61,39 @@ struct RigTools {
     search: Search,
     list: List,
     delete: Delete,
-    move_: Move,
     shell: Shell,
 }
 
 impl RigTools {
     /// the rig-tools bound to `workspace`, refusing any path outside it.
-    fn new(workspace: &Path) -> Self {
+    fn new(workspace: &Path, seen: Seen) -> Self {
         let local: Arc<dyn rig_tools::workspace::Workspace> = Arc::new(Local);
-        let base = Some(workspace.to_path_buf());
-        let seen = Seen::default();
+        let root = Root {
+            workspace: Arc::clone(&local),
+            base: Some(workspace.to_path_buf()),
+            confine: true,
+        };
         Self {
             read: Read {
-                workspace: Arc::clone(&local),
-                base: base.clone(),
-                confine: true,
+                root: root.clone(),
                 seen: seen.clone(),
             },
             write: Write {
-                workspace: Arc::clone(&local),
-                base: base.clone(),
-                confine: true,
+                root: root.clone(),
                 seen: seen.clone(),
             },
             edit: Edit {
-                workspace: Arc::clone(&local),
-                base: base.clone(),
-                confine: true,
+                root: root.clone(),
                 seen,
             },
-            search: Search {
-                workspace: Arc::clone(&local),
-                base: base.clone(),
-                confine: true,
-            },
-            list: List {
-                workspace: Arc::clone(&local),
-                base: base.clone(),
-                confine: true,
-            },
-            delete: Delete {
-                workspace: Arc::clone(&local),
-                base: base.clone(),
-                confine: true,
-            },
-            move_: Move {
-                workspace: Arc::clone(&local),
-                base,
-                confine: true,
-            },
+            search: Search { root: root.clone() },
+            list: List { root: root.clone() },
+            delete: Delete { root },
             shell: Shell {
                 workspace: local,
                 launcher: Launcher::default().in_dir(workspace.to_path_buf()),
                 live: None,
+                filter: None,
                 spill: None,
                 cut: None,
                 confine: true,
@@ -141,7 +121,7 @@ impl ToolRegistry {
     /// a registry with no mcp or lsp servers attached.
     #[must_use]
     pub fn new(workspace: PathBuf) -> Self {
-        let rig = RigTools::new(&workspace);
+        let rig = RigTools::new(&workspace, Seen::default());
         let lsp_tool = LspTool {
             hub: None,
             workspace,
@@ -165,7 +145,19 @@ impl ToolRegistry {
         mcp: Arc<crate::mcp::Hub>,
         lsp: Arc<crate::lsp::Hub>,
     ) -> Self {
-        let rig = RigTools::new(&workspace);
+        Self::with_hubs_and_seen(workspace, Seen::default(), mcp, lsp)
+    }
+
+    /// [`Self::with_hubs`] carrying the files one session has already read or written, so a
+    /// later turn can replace a file this session has already seen.
+    #[must_use]
+    pub fn with_hubs_and_seen(
+        workspace: PathBuf,
+        seen: Seen,
+        mcp: Arc<crate::mcp::Hub>,
+        lsp: Arc<crate::lsp::Hub>,
+    ) -> Self {
+        let rig = RigTools::new(&workspace, seen);
         let lsp_tool = LspTool {
             hub: Some(lsp),
             workspace,
@@ -231,7 +223,6 @@ impl ToolRegistry {
             "goal_done" => Self::goal_done(args, Some(sink)),
             "list" => invoke(&self.rig.list, args.clone()).await,
             "lsp" => invoke(&self.lsp_tool, args.clone()).await,
-            "move" => invoke(&self.rig.move_, args.clone()).await,
             "read" => invoke(&self.rig.read, args.clone()).await,
             "search" => invoke(&self.rig.search, args.clone()).await,
             "shell" => invoke(&self.rig.shell, args.clone()).await,
@@ -291,7 +282,6 @@ impl ToolRegistry {
             ),
             spec_of(&self.rig.list),
             spec_of(&self.lsp_tool),
-            spec_of(&self.rig.move_),
             spec_of(&self.rig.read),
             spec_of(&self.rig.search),
             spec_of(&self.rig.shell),
@@ -742,7 +732,7 @@ impl GatedTools {
 /// do not own, so both count as writing unless they say otherwise.
 fn writes(name: &str, arguments: &str) -> bool {
     match name {
-        "delete" | "edit" | "move" | "shell" | "write" => true,
+        "delete" | "edit" | "shell" | "write" => true,
         "lsp" => serde_json::from_str::<Value>(arguments)
             .ok()
             .and_then(|args| {

@@ -25,7 +25,6 @@ pub(crate) fn they_are_the_built_in_set(world: &mut Spec) {
         "goal_done",
         "list",
         "lsp",
-        "move",
         "read",
         "search",
         "shell",
@@ -308,6 +307,7 @@ pub(crate) fn the_error_says_neither(world: &mut Spec) {
 
 pub(crate) async fn write_replaces_a_file(world: &mut Spec) {
     world.write_file("note.txt", "before\n");
+    world.call_tool("read", json!({"path": "note.txt"})).await;
     world
         .call_tool("write", json!({"path": "note.txt", "content": "after\n"}))
         .await;
@@ -399,7 +399,7 @@ pub(crate) fn nothing_under_git(world: &mut Spec) {
     assert!(answered.contains("lib.rs"), "{answered}");
 }
 
-// ---- delete and move -----------------------------------------------------
+// ---- delete --------------------------------------------------------------
 
 pub(crate) async fn a_file_is_deleted(world: &mut Spec) {
     world.write_file("gone.txt", "x\n");
@@ -408,18 +408,6 @@ pub(crate) async fn a_file_is_deleted(world: &mut Spec) {
 
 pub(crate) fn the_file_is_gone(world: &mut Spec) {
     assert!(!world.exists("gone.txt"), "the file was not deleted");
-}
-
-pub(crate) async fn a_file_is_moved(world: &mut Spec) {
-    world.write_file("from.txt", "x\n");
-    world
-        .call_tool("move", json!({"from": "from.txt", "to": "to.txt"}))
-        .await;
-}
-
-pub(crate) fn the_file_has_moved(world: &mut Spec) {
-    assert!(!world.exists("from.txt"), "the source is still there");
-    assert!(world.exists("to.txt"), "the destination is missing");
 }
 
 // ---- todo ----------------------------------------------------------------
@@ -555,7 +543,7 @@ fn alive(pid: i32) -> bool {
 ///
 /// Requirement: Built-in tool set
 /// The daemon SHALL offer exactly these built-in tools: `delete`, `edit`, `goal_done`, `list`,
-/// `lsp`, `move`, `read`, `search`, `shell`, `todo`, `web_fetch`, `web_search` and `write`,
+/// `lsp`, `read`, `search`, `shell`, `todo`, `web_fetch`, `web_search` and `write`,
 /// from rig-tools where rig-tools provides them, plus a connected MCP server's tools under a
 /// `mcp__` prefix.
 #[tokio::test(flavor = "multi_thread")]
@@ -723,14 +711,6 @@ async fn a_file_can_be_deleted() {
     let mut world = crate::world::Spec::default();
     crate::tools::a_file_is_deleted(&mut world).await;
     crate::tools::the_file_is_gone(&mut world);
-}
-
-/// A file can be moved
-#[tokio::test(flavor = "multi_thread")]
-async fn a_file_can_be_moved() {
-    let mut world = crate::world::Spec::default();
-    crate::tools::a_file_is_moved(&mut world).await;
-    crate::tools::the_file_has_moved(&mut world);
 }
 
 /// The plan is not stored

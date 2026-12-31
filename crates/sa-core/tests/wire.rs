@@ -651,7 +651,6 @@ async fn the_advertised_tools_carry_valid_schemas_and_auth_headers_go_out() {
         "goal_done",
         "list",
         "lsp",
-        "move",
         "read",
         "search",
         "shell",
@@ -1523,7 +1522,9 @@ async fn a_second_compaction_carries_the_previous_summary_on_the_wire() {
         MODEL,
         vec![
             Reply::text("FIRST_SUMMARY").with_usage(40, 12),
+            Reply::text("FIRST_PREFIX").with_usage(20, 8),
             Reply::text("SECOND_SUMMARY").with_usage(40, 12),
+            Reply::text("SECOND_PREFIX").with_usage(20, 8),
         ],
     )
     .await;
@@ -1558,14 +1559,27 @@ async fn a_second_compaction_carries_the_previous_summary_on_the_wire() {
     );
 
     let requests = mock.requests();
-    assert_eq!(requests.len(), 2, "two unary summary calls");
+    assert_eq!(
+        requests.len(),
+        4,
+        "two compactions, each with a history summary and a split-turn prefix"
+    );
     let first_prompt = texts_by_role(&requests[0], "user");
     assert!(
         first_prompt[0].contains("<conversation>")
             && !first_prompt[0].contains("<previous-summary>"),
         "the first summary carries only the conversation"
     );
-    let second_prompt = texts_by_role(&requests[1], "user");
+    let second_prompt = requests
+        .iter()
+        .skip(1)
+        .map(|request| texts_by_role(request, "user"))
+        .find(|prompts| {
+            prompts
+                .first()
+                .is_some_and(|prompt| prompt.contains("<previous-summary>"))
+        })
+        .expect("a later summary updates the first");
     assert!(
         second_prompt[0].contains("<previous-summary>")
             && second_prompt[0].contains("FIRST_SUMMARY"),

@@ -21,7 +21,10 @@ use tokio::sync::mpsc;
 use rig_core::catalog::ModelSpec;
 use rig_core::conversation::{Conversation, Entry};
 use rig_core::providers::registry::ProviderId;
-use rig_memory::{summary_author, CompactReason, CompactionPolicy, SummaryState, TrackArgument};
+use rig_memory::{
+    apply_summary, estimate_tokens, merge_split_turn, prepare_compaction, summary_author,
+    summary_request, summary_text, turn_prefix_request, CompactionSettings, SummaryState,
+};
 
 use crate::agent::{Agent, EventSink, ToolExecutor, TurnRequest};
 use crate::llm::{message, Provider};
@@ -30,31 +33,20 @@ use crate::tools::{GatedTools, ToolRegistry};
 use crate::workspace::Gate as WorkspaceGate;
 use std::fmt::Write as _;
 
-/// the arguments of a tool call that a summary keeps tracking across compactions, so the
-/// files a session read and changed survive being summarised away.
-const TRACKED: &[TrackArgument] = &[
-    TrackArgument::new("edit", "path", "modified-files"),
-    TrackArgument::new("read", "path", "read-files"),
-    TrackArgument::new("write", "path", "modified-files"),
-];
-
-/// the compaction policy: rig-memory's defaults (the pi coding agent's), tracking the files
-/// this project's tools touch.
+/// the compaction settings: rig-memory's defaults (the pi coding agent's).
 ///
 /// the default reserve is a fraction of a large window; a small model keeps a quarter of its
 /// own window free instead rather than a reserve bigger than the window itself.
-fn compaction_policy(limit: u64) -> CompactionPolicy {
-    let mut policy = CompactionPolicy {
-        tracked: TRACKED.to_vec(),
-        ..CompactionPolicy::default()
-    };
+fn compaction_settings(limit: u64) -> CompactionSettings {
+    let mut settings = CompactionSettings::default();
     #[expect(
         clippy::integer_division,
         reason = "a quarter of the token limit; the divisor is the constant 4"
     )]
     let quarter = limit / 4;
-    policy.summarizer.limits.reserve = policy.summarizer.limits.reserve.min(quarter);
-    policy
+    settings.reserve_tokens = settings.reserve_tokens.min(quarter);
+    settings.keep_recent_tokens = settings.keep_recent_tokens.min(quarter);
+    settings
 }
 
 /// live queue bound for one client.
@@ -511,6 +503,8 @@ pub struct Manager {
     /// never for a turn, so model round-trips in one repository overlap.
     gate: Arc<WorkspaceGate>,
     inner: Mutex<Inner>,
+    /// files each session has read or written, so a later turn may replace what it saw.
+    seen: Mutex<HashMap<String, rig_tools::Seen>>,
 }
 
 impl Manager {
@@ -523,6 +517,7 @@ impl Manager {
             config,
             gate,
             inner: Mutex::new(Inner::default()),
+            seen: Mutex::new(HashMap::new()),
         }
     }
 
@@ -1552,9 +1547,15 @@ impl Manager {
             session_id: session_id.clone(),
             cancel: Arc::clone(&cancel),
         });
+        let seen = self
+            .seen
+            .lock()
+            .map(|mut seen| seen.entry(session_id.clone()).or_default().clone())
+            .unwrap_or_default();
         let tools: Arc<dyn ToolExecutor> = Arc::new(GatedTools::new(
-            ToolRegistry::with_hubs(
+            ToolRegistry::with_hubs_and_seen(
                 PathBuf::from(&row.cwd),
+                seen,
                 Arc::clone(&self.config.mcp),
                 Arc::clone(&self.config.lsp),
             ),
@@ -2082,19 +2083,30 @@ impl Manager {
             .get("to_seq")
             .and_then(Value::as_u64)
             .unwrap_or(0);
-        let state = event
-            .payload
-            .get("state")
-            .and_then(|value| serde_json::from_value::<SummaryState>(value.clone()).ok())
-            .unwrap_or_else(|| SummaryState {
-                summary: event
-                    .payload
-                    .get("summary")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned(),
-                ..SummaryState::default()
-            });
+        let list = |key: &str| -> Vec<String> {
+            event
+                .payload
+                .get(key)
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let state = SummaryState {
+            summary: event
+                .payload
+                .get("summary")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            read_files: list("read_files"),
+            modified_files: list("modified_files"),
+        };
         Some((to_seq, state))
     }
 
@@ -2143,7 +2155,11 @@ impl Manager {
         let limit = self.context_limit(model)?;
         let window = u32::try_from(limit).unwrap_or(u32::MAX);
         let provider = ProviderId::declare("openai").ok()?;
-        Some(ModelSpec::new(provider, model).with_context_window(window))
+        Some(
+            ModelSpec::new(provider, model)
+                .with_context_window(window)
+                .with_max_output_tokens(32_000),
+        )
     }
 
     /// summarises the older messages when the session approaches the model's input limit, to
@@ -2159,7 +2175,7 @@ impl Manager {
             return Ok(None);
         };
         let limit = self.context_limit(model).unwrap_or(0);
-        let policy = compaction_policy(limit);
+        let settings = compaction_settings(limit);
         let (mut conversation, starts, state, last_seq) = self.model_view(session_id)?;
         let compacted_to = self
             .last_compaction(session_id)
@@ -2170,7 +2186,7 @@ impl Manager {
         // prompt the endpoint will reject.
         let counter = rig_memory::HeuristicTokenCounter::default();
         for message in conversation.messages() {
-            let cost = rig_memory::TokenCounter::count(&counter, message) as u64;
+            let cost = counter.count(message) as u64;
             if cost > limit {
                 return Err(ManagerError::Rpc(RpcError::new(
                     code::CONTEXT_EXHAUSTED,
@@ -2188,30 +2204,23 @@ impl Manager {
         let before = self
             .context_used(session_id)
             .unwrap_or_else(|| self.estimate_tokens(session_id));
-        if !policy.over_threshold(before, &spec) {
+        if !settings.should_compact(before, limit) {
             return Ok(None);
         }
 
-        let reason = CompactReason::Threshold;
-        let plan = match policy.plan_summary(&conversation, &state, &reason, &spec) {
-            Ok(Some(plan)) => plan,
-            Ok(None) => return Ok(None),
-            Err(err) => {
-                tracing::warn!(%err, "compaction request refused by the model spec");
-                return Ok(None);
-            }
+        let Some(prepared) = prepare_compaction(&conversation, settings.keep_recent_tokens, false)
+        else {
+            return Ok(None);
         };
 
-        // where the kept tail starts, in events: the kept message's start seq. `None` means
-        // every message was folded.
-        let to_seq = if let Some(keep_from) = plan.keep_from {
-            let Some(index) = conversation.index_of(keep_from) else {
+        // where the kept tail starts, in events: the kept message's start seq. an empty
+        // replaces tail means every message was folded.
+        let kept = prepared.replaces.len();
+        let to_seq = if kept < conversation.messages().len() {
+            let Some(&start) = starts.get(kept) else {
                 return Ok(None);
             };
-            let Some(&start) = starts.get(index) else {
-                return Ok(None);
-            };
-            if index == 0 || start == 0 {
+            if kept == 0 || start == 0 {
                 // the summary entry itself is the first kept message: nothing new to fold.
                 return Ok(None);
             }
@@ -2225,7 +2234,18 @@ impl Manager {
 
         // the summary is an ordinary model call: the request rig-memory built, a system
         // preamble and one user prompt, answered unary by the rig model.
-        let request = plan.request;
+        let request = match summary_request(
+            &prepared.to_summarize,
+            (prepared.previous.as_ref(), ""),
+            &spec,
+            None,
+        ) {
+            Ok(request) => request,
+            Err(err) => {
+                tracing::warn!(%err, "compaction request refused by the model spec");
+                return Ok(None);
+            }
+        };
         let response = self
             .config
             .provider
@@ -2233,32 +2253,63 @@ impl Manager {
             .call(request)
             .await
             .map_err(|err| ManagerError::Llm(crate::llm::LlmError::Stream(err.to_string())))?;
-        let summary: String = response
-            .choice
-            .iter()
-            .filter_map(|part| match part {
-                rig_core::completion::AssistantContent::Text(text) => Some(text.text.as_str()),
-                _ => None,
-            })
-            .collect();
-        let stop = response.finish_reason();
-        let usage = Usage::new(
+        let summary = match summary_text(&response, "Summarization") {
+            Ok(summary) => summary,
+            Err(err) => {
+                tracing::debug!(%err, "compaction summary discarded");
+                return Ok(None);
+            }
+        };
+        let mut summary = summary;
+        let mut usage = Usage::new(
             response.usage.input_tokens.unwrap_or(0),
             response.usage.output_tokens.unwrap_or(0),
             response.usage.cached_input_tokens.unwrap_or(0),
             None,
         );
-        // a summary cut off at the output limit is not usable; an empty one changes nothing.
-        if matches!(stop, Some(rig_core::completion::FinishReason::Length))
-            || summary.trim().is_empty()
-        {
-            return Ok(None);
+        if !prepared.turn_prefix.is_empty() {
+            let prefix_request = match turn_prefix_request(&prepared.turn_prefix, "", &spec, None) {
+                Ok(request) => request,
+                Err(err) => {
+                    tracing::warn!(%err, "compaction prefix request refused by the model spec");
+                    return Ok(None);
+                }
+            };
+            let prefix_response = self
+                .config
+                .provider
+                .model(model)
+                .call(prefix_request)
+                .await
+                .map_err(|err| ManagerError::Llm(crate::llm::LlmError::Stream(err.to_string())))?;
+            let prefix = match summary_text(&prefix_response, "Turn prefix summarization") {
+                Ok(prefix) => prefix,
+                Err(err) => {
+                    tracing::debug!(%err, "compaction prefix summary discarded");
+                    return Ok(None);
+                }
+            };
+            summary = merge_split_turn(&summary, &prefix);
+            usage = Usage::new(
+                usage
+                    .prompt_tokens
+                    .saturating_add(prefix_response.usage.input_tokens.unwrap_or(0)),
+                usage
+                    .completion_tokens
+                    .saturating_add(prefix_response.usage.output_tokens.unwrap_or(0)),
+                usage
+                    .cached_tokens
+                    .saturating_add(prefix_response.usage.cached_input_tokens.unwrap_or(0)),
+                None,
+            );
         }
 
-        let mut next = plan.state;
+        let mut next = state;
         next.summary = summary.clone();
-        let _ = rig_memory::apply_summary(&mut conversation, plan.keep_from, &next);
-        let after = rig_memory::estimate_tokens(conversation.messages());
+        next.read_files = prepared.files.read_files.clone();
+        next.modified_files = prepared.files.modified_files.clone();
+        let _ = apply_summary(&mut conversation, &prepared.replaces, &next);
+        let after = estimate_tokens(conversation.messages());
 
         self.append(
             session_id,
@@ -2267,7 +2318,8 @@ impl Manager {
                 "from_seq": compacted_to.saturating_add(1),
                 "to_seq": to_seq,
                 "summary": summary,
-                "state": next,
+                "read_files": next.read_files,
+                "modified_files": next.modified_files,
                 "tokens_before": before,
                 "tokens_after": after,
                 "trigger": "auto",

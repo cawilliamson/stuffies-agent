@@ -640,7 +640,13 @@ async fn a_second_compaction_folds_from_where_the_first_reached() {
     let (manager, _scripted) = manager_scripted(
         dir.path(),
         vec![model("small", Some(4_000), &[])],
-        vec![summary_stream(), summary_stream()],
+        vec![
+            summary_stream(),
+            summary_stream(),
+            summary_stream(),
+            summary_stream(),
+            summary_stream(),
+        ],
     );
     let session = manager
         .create_session(dir.path().to_str().expect("utf8"), None, "test")

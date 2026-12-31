@@ -121,17 +121,6 @@ async fn delete_removes_a_file() {
 }
 
 #[tokio::test]
-async fn move_renames_a_file() {
-    let dir = workspace();
-    let reg = registry(dir.path());
-    run(&reg, "move", json!({"from": "main.rs", "to": "other.rs"}))
-        .await
-        .expect("move");
-    assert!(!dir.path().join("main.rs").exists());
-    assert!(dir.path().join("other.rs").exists());
-}
-
-#[tokio::test]
 async fn list_walks_the_workspace() {
     let dir = workspace();
     let reg = registry(dir.path());

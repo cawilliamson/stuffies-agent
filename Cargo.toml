@@ -66,12 +66,12 @@ portable-pty = "0.9"
 ratatui = "0.30"
 ratatui-image = { version = "12.0.0-rc.3", default-features = false, features = ["crossterm"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
-rig-agent = "=0.46.0"
-rig-cassette = { version = "=0.46.0", features = ["http", "jsonl", "agent", "traffic"] }
-rig-core = { version = "=0.46.0", features = ["reqwest", "test-utils"] }
-rig-memory = "=0.46.0"
-rig-rmcp = "=0.46.0"
-rig-tools = "=0.46.0"
+rig-agent = "0.47.2"
+rig-cassette = { version = "0.47.2", features = ["http", "jsonl", "agent", "traffic"] }
+rig-core = { version = "0.47.2", features = ["reqwest", "test-utils"] }
+rig-memory = "0.47.2"
+rig-rmcp = "0.47.2"
+rig-tools = "0.47.2"
 rmcp = { version = "=3.11.0", default-features = false, features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest"] }
 # rmcp speaks reqwest 0.13 while the provider speaks 0.12, so the mcp client names its own.
 rmcp-reqwest = { package = "reqwest", version = "0.13", default-features = false, features = ["rustls"] }

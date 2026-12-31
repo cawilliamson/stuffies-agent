@@ -59,6 +59,8 @@ pub struct Spec {
     pub response: Option<Value>,
     /// a real client over a socketpair, served by this scenario's daemon.
     pub client: Option<sa_client::Client>,
+    /// the plain tool registry, kept across calls so a read then write shares what was seen.
+    tools: Option<sa_core::tools::ToolRegistry>,
 }
 
 impl std::fmt::Debug for Spec {
@@ -183,8 +185,8 @@ impl Spec {
 
     /// calls a built-in tool and keeps what it answered.
     pub async fn call_tool(&mut self, name: &str, args: Value) {
-        self.ensure_dir();
-        let registry = self.registry();
+        let root = self.ensure_dir();
+        let registry = self.tools.get_or_insert_with(|| ToolRegistry::new(root));
         let call = sa_core::llm::ToolCall::new("spec", name, args.to_string());
         self.outcome = Some(registry.execute(call).await.map(|outcome| outcome.output));
     }
