@@ -240,7 +240,7 @@ async fn a_recorded_turn_replays_without_a_provider() {
     )
     .await;
 
-    let provider = RigProvider::new(cassette.base_url(), cassette.api_key("OPENAI_API_TOKEN"))
+    let provider = RigProvider::new(cassette.base_url(), cassette.api_key("OPENAI_API_KEY"))
         .expect("provider");
     let sink = Arc::new(RecordingSink::default());
     let agent = Agent::new(

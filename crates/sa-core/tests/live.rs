@@ -17,7 +17,7 @@ use sa_core::llm::{Provider, RigProvider};
 use serde_json::json;
 
 #[tokio::test]
-#[ignore = "needs OPENAI_API_TOKEN; run with --ignored"]
+#[ignore = "needs a configured provider and model; run with --ignored"]
 async fn the_provider_streams_an_answer() {
     let config = sa_paths::AppConfig::load().expect("config");
     let profile = config.active_profile().expect("provider profile");
@@ -40,7 +40,7 @@ async fn the_provider_streams_an_answer() {
 }
 
 #[tokio::test]
-#[ignore = "needs OPENAI_API_TOKEN; run with --ignored"]
+#[ignore = "needs a configured provider and model; run with --ignored"]
 async fn a_tool_call_and_its_result_round_trip() {
     let config = sa_paths::AppConfig::load().expect("config");
     let profile = config.active_profile().expect("provider profile");
@@ -120,7 +120,7 @@ async fn a_tool_call_and_its_result_round_trip() {
 }
 
 #[tokio::test]
-#[ignore = "needs OPENAI_API_TOKEN; run with --ignored"]
+#[ignore = "needs a configured provider and model; run with --ignored"]
 async fn the_catalog_is_read_from_the_endpoint() {
     let config = sa_paths::AppConfig::load().expect("config");
     let profile = config.active_profile().expect("provider profile");

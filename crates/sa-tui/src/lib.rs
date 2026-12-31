@@ -898,16 +898,10 @@ fn parse_provider_list(value: &Value) -> app::ProviderList {
                             .and_then(Value::as_str)
                             .unwrap_or_default()
                             .to_owned(),
-                        api_key_env: profile
-                            .get("api_key_env")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_owned(),
-                        token_file: profile
-                            .get("token_file")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_owned(),
+                        has_api_key: profile
+                            .get("has_api_key")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
                         route: profile
                             .get("route")
                             .and_then(Value::as_str)
@@ -958,15 +952,6 @@ fn parse_provider_list(value: &Value) -> app::ProviderList {
                             .and_then(Value::as_str)
                             .unwrap_or_default()
                             .to_owned(),
-                        api_key_envs: provider
-                            .get("api_key_envs")
-                            .and_then(Value::as_array)
-                            .map(|envs| {
-                                envs.iter()
-                                    .filter_map(|env| env.as_str().map(str::to_owned))
-                                    .collect()
-                            })
-                            .unwrap_or_default(),
                         requires_credential: provider
                             .get("requires_credential")
                             .and_then(Value::as_bool)
@@ -1015,8 +1000,7 @@ fn provider_profile_json(form: &app::ProviderForm) -> Value {
         "format": form.format.trim(),
         "model": form.model.trim(),
         "base_url": form.base_url.trim(),
-        "api_key_env": form.api_key_env.trim(),
-        "token_file": form.token_file.trim(),
+        "api_key": form.api_key.trim(),
         "route": form.route.trim(),
         "api_version": form.api_version.trim(),
         "account_id": form.account_id.trim(),

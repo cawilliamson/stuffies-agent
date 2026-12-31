@@ -61,25 +61,16 @@ fn rig_supports_every_provider_family_in_the_chooser() {
         .expect("openai");
     assert!(openai.requires_credential);
     assert_eq!(openai.default_base_url, "https://api.openai.com/v1");
-    assert!(
-        openai
-            .api_key_envs
-            .iter()
-            .any(|env| env == "OPENAI_API_KEY"),
-        "rig's openai key env is named: {openai:?}"
-    );
 }
 
 #[test]
 fn a_profile_is_saved_persisted_and_activated() {
     let dir = tempfile::tempdir().expect("tempdir");
     let (registry, path) = registry_at(dir.path());
-    let token = dir.path().join("token");
-    std::fs::write(&token, "CLANKERS_API_KEY=sk-test\n").expect("token");
     let mut custom = profile("clankers", "openai", "openai");
     custom.model = "clankers-model".to_owned();
     custom.base_url = "http://127.0.0.1:9/v1".to_owned();
-    custom.token_file = token.display().to_string();
+    custom.api_key = "sk-test".to_owned();
     custom.route = "chat".to_owned();
 
     let saved = registry.save(custom.clone()).expect("save");
@@ -89,11 +80,36 @@ fn a_profile_is_saved_persisted_and_activated() {
     let on_disk: AppConfig = AppConfig::load_from(&path).expect("load");
     assert_eq!(on_disk.profile("clankers"), Some(&custom));
     assert!(
-        !std::fs::read_to_string(&path)
-            .expect("config")
-            .contains("sk-test"),
-        "an api key is never written into the config"
+        saved.profiles[0].has_api_key,
+        "the view says a key is configured"
     );
+    let wire = serde_json::to_string(&saved).expect("view json");
+    assert!(
+        !wire.contains("sk-test"),
+        "provider.list never sends the api key back: {wire}"
+    );
+    let mode = {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::metadata(&path)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777
+    };
+    assert_eq!(mode, 0o600, "the config file is private");
+
+    let mut edit = custom;
+    edit.model = "clankers-model-2".to_owned();
+    edit.api_key.clear();
+    let edited = registry.save(edit).expect("save without retyping the key");
+    assert!(
+        edited.profiles[0].has_api_key,
+        "a blank api key on an existing profile keeps the stored key"
+    );
+    let on_disk: AppConfig = AppConfig::load_from(&path).expect("load");
+    let kept = on_disk.profile("clankers").expect("clankers");
+    assert_eq!(kept.api_key, "sk-test");
+    assert_eq!(kept.model, "clankers-model-2");
 
     let activated = registry.activate("clankers").expect("activate");
     assert_eq!(activated.active, "clankers");
@@ -101,7 +117,7 @@ fn a_profile_is_saved_persisted_and_activated() {
     let models = registry.models().lock().expect("models").clone();
     assert_eq!(
         models.first().map(|model| model.id.as_str()),
-        Some("clankers-model")
+        Some("clankers-model-2")
     );
 
     let refused = registry
@@ -147,9 +163,7 @@ fn an_invalid_profile_is_refused() {
 #[test]
 fn a_missing_credential_fails_model_calls_without_stopping_the_manager() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let token = dir.path().join("absent");
-    let mut custom = profile("missing", "openai", "openai");
-    custom.token_file = token.display().to_string();
+    let custom = profile("missing", "openai", "openai");
     let mut app = AppConfig::default();
     app.providers.active = "missing".to_owned();
     app.providers.profiles = vec![custom];
@@ -159,20 +173,18 @@ fn a_missing_credential_fails_model_calls_without_stopping_the_manager() {
     assert!(
         view.error
             .as_deref()
-            .is_some_and(|error| error.contains("absent")),
+            .is_some_and(|error| error.contains("no api key")),
         "the manager names the missing credential: {view:?}"
     );
     let err = registry
         .model("m")
         .expect_err("no model without a credential");
-    assert!(err.to_string().contains("absent"), "{err}");
+    assert!(err.to_string().contains("no api key"), "{err}");
 
-    let present = dir.path().join("present");
-    std::fs::write(&present, "OPENAI_API_TOKEN=sk-present\n").expect("token");
     let mut valid = profile("openai", "openai", "openai");
-    valid.token_file = present.display().to_string();
+    valid.api_key = "sk-present".to_owned();
     let provider = RigProvider::from_profile(&valid, Duration::from_secs(5))
-        .expect("a token file builds the provider");
+        .expect("a configured key builds the provider");
     assert!(provider.model("gpt").is_ok(), "the provider yields a model");
 }
 
@@ -234,7 +246,7 @@ fn the_provider_wire_manages_profiles() {
             "vendor": "anthropic",
             "format": "anthropic",
             "model": "claude",
-            "api_key_env": "ANTHROPIC_API_KEY",
+            "api_key": "sk-ant-test",
         }}),
     );
     assert!(saved["error"].is_null(), "{saved}");
@@ -245,6 +257,11 @@ fn the_provider_wire_manages_profiles() {
         .filter_map(|row| row["id"].as_str())
         .collect();
     assert_eq!(ids, ["default", "second"]);
+    assert!(
+        !saved.to_string().contains("sk-ant-test"),
+        "provider.list does not leak the key: {saved}"
+    );
+    assert_eq!(saved["result"]["profiles"][1]["has_api_key"], json!(true));
 
     let activated = call(
         &dispatcher,

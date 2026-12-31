@@ -13,23 +13,10 @@ use std::time::Duration;
 
 const CLIENT: &str = env!("CARGO_BIN_EXE_sa");
 
-/// a client process with a clean environment; tests that speak to a daemon point
-/// `XDG_CONFIG_HOME` at the config root they wrote.
+/// a client process; tests that speak to a daemon point `XDG_CONFIG_HOME` at the config
+/// root they wrote.
 fn client() -> Command {
-    let mut command = Command::new(CLIENT);
-    for var in [
-        "SA_REMOTE",
-        "SA_DAEMON_KEY",
-        "SA_SOCKET",
-        "SA_DIR",
-        "SA_STATE_DIR",
-        "SA_TOKEN_FILE",
-        "OPENAI_API_ENDPOINT",
-        "OPENAI_API_TOKEN",
-    ] {
-        command.env_remove(var);
-    }
-    command
+    Command::new(CLIENT)
 }
 
 /// the daemon is its own binary now, and cargo names it beside the client.
@@ -54,8 +41,6 @@ fn write_config(dir: &Path, value: &serde_json::Value) -> PathBuf {
 fn test_config(socket: &Path, root: &Path) -> serde_json::Value {
     let app = root.join("app");
     let state = root.join("state");
-    let token = root.join("token");
-    std::fs::write(&token, "test-token").expect("write token");
     serde_json::json!({
         "paths": {
             "runtime_dir": root,
@@ -71,7 +56,7 @@ fn test_config(socket: &Path, root: &Path) -> serde_json::Value {
                 "format": "openai",
                 "model": "",
                 "base_url": "http://127.0.0.1:1/v1",
-                "token_file": token,
+                "api_key": "test-token",
             }]
         }
     })
@@ -532,7 +517,6 @@ fn a_missing_token_does_not_prevent_start() {
                     "id": "default",
                     "vendor": "openai",
                     "format": "openai",
-                    "token_file": dir.path().join("absent"),
                 }]
             }
         }),

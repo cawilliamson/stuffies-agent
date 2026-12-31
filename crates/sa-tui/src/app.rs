@@ -2161,10 +2161,8 @@ pub struct ProviderItem {
     pub model: String,
     /// the endpoint override, when any.
     pub base_url: String,
-    /// the environment variable the api key is read from.
-    pub api_key_env: String,
-    /// the token file the api key is read from.
-    pub token_file: String,
+    /// whether an api key is configured for this profile.
+    pub has_api_key: bool,
     /// the openai-family completion route override.
     pub route: String,
     /// azure's api-version query parameter.
@@ -2196,7 +2194,16 @@ impl ProviderItem {
         } else {
             &self.model
         };
-        format!("{} \u{00b7} {} \u{00b7} {model}", self.id, self.selection())
+        let key = if self.has_api_key {
+            "key set"
+        } else {
+            "no key"
+        };
+        format!(
+            "{} \u{00b7} {} \u{00b7} {model} \u{00b7} {key}",
+            self.id,
+            self.selection()
+        )
     }
 }
 
@@ -2210,8 +2217,6 @@ pub struct SupportedItem {
     pub vendor: String,
     /// the protocol family.
     pub format: String,
-    /// the environment variables rig reads the key from.
-    pub api_key_envs: Vec<String>,
     /// whether the provider needs a credential.
     pub requires_credential: bool,
     /// the provider's default base url.
@@ -2268,10 +2273,10 @@ pub struct ProviderForm {
     pub model: String,
     /// the endpoint override.
     pub base_url: String,
-    /// the api key environment variable.
-    pub api_key_env: String,
-    /// the token file path.
-    pub token_file: String,
+    /// the api key; blank keeps an existing key when editing.
+    pub api_key: String,
+    /// whether the profile being edited already has a key.
+    pub has_api_key: bool,
     /// the openai-family completion route.
     pub route: String,
     /// azure's api-version query parameter.
@@ -2290,7 +2295,7 @@ pub struct ProviderForm {
 
 impl ProviderForm {
     /// the number of editable fields.
-    pub const FIELD_COUNT: usize = 11;
+    pub const FIELD_COUNT: usize = 10;
 
     /// a form for a new profile on `daemon`.
     #[must_use]
@@ -2299,7 +2304,6 @@ impl ProviderForm {
             daemon,
             vendor: "openai".to_owned(),
             format: "openai".to_owned(),
-            api_key_env: "OPENAI_API_KEY".to_owned(),
             route: "chat".to_owned(),
             ..Self::default()
         }
@@ -2316,8 +2320,8 @@ impl ProviderForm {
             format: item.format.clone(),
             model: item.model.clone(),
             base_url: item.base_url.clone(),
-            api_key_env: item.api_key_env.clone(),
-            token_file: item.token_file.clone(),
+            api_key: String::new(),
+            has_api_key: item.has_api_key,
             route: item.route.clone(),
             api_version: item.api_version.clone(),
             account_id: item.account_id.clone(),
@@ -2346,13 +2350,12 @@ fn edit_provider_field(form: &mut ProviderForm, character: Option<char>) {
         0 if form.editing.is_empty() => &mut form.id,
         2 => &mut form.model,
         3 => &mut form.base_url,
-        4 => &mut form.api_key_env,
-        5 => &mut form.token_file,
-        6 => &mut form.route,
-        7 => &mut form.api_version,
-        8 => &mut form.account_id,
-        9 => &mut form.anthropic_version,
-        10 => &mut form.anthropic_betas,
+        4 => &mut form.api_key,
+        5 => &mut form.route,
+        6 => &mut form.api_version,
+        7 => &mut form.account_id,
+        8 => &mut form.anthropic_version,
+        9 => &mut form.anthropic_betas,
         _ => return,
     };
     if let Some(character) = character {
@@ -3054,16 +3057,13 @@ impl App {
         let items: Vec<PickerItem> = list
             .supported
             .iter()
-            .map(|provider| {
-                let key = if provider.api_key_envs.is_empty() {
-                    "no key".to_owned()
+            .map(|provider| PickerItem {
+                id: provider.selection.clone(),
+                label: if provider.requires_credential {
+                    format!("{} (key required)", provider.selection)
                 } else {
-                    provider.api_key_envs.join(", ")
-                };
-                PickerItem {
-                    id: provider.selection.clone(),
-                    label: format!("{} (key: {key})", provider.selection),
-                }
+                    provider.selection.clone()
+                },
             })
             .collect();
         self.pending_daemon = Some(daemon);
@@ -3181,9 +3181,6 @@ impl App {
                     let preferred = list.supported("openai/openai").unwrap_or(openai);
                     form.vendor.clone_from(&preferred.vendor);
                     form.format.clone_from(&preferred.format);
-                    if let Some(env) = preferred.api_key_envs.first() {
-                        form.api_key_env.clone_from(env);
-                    }
                 }
                 self.provider_form = Some(form);
                 self.touch();
@@ -3212,7 +3209,6 @@ impl App {
                 if let (Some(form), Some(supported)) = (self.provider_form.as_mut(), supported) {
                     form.vendor.clone_from(&supported.vendor);
                     form.format.clone_from(&supported.format);
-                    form.api_key_env = supported.api_key_envs.first().cloned().unwrap_or_default();
                     form.error = None;
                 }
                 self.touch();

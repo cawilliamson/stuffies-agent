@@ -316,8 +316,6 @@ pub struct SupportedProvider {
     pub vendor: String,
     /// the protocol family: `openai`, `anthropic` or `gemini`.
     pub format: String,
-    /// the environment variables rig reads the key from, in order.
-    pub api_key_envs: Vec<String>,
     /// whether the provider requires a credential.
     pub requires_credential: bool,
     /// the provider's default base url.
@@ -340,7 +338,6 @@ pub fn supported_providers() -> Vec<SupportedProvider> {
                     .format()
                     .map(|format| format.as_str().to_owned())
                     .unwrap_or_default(),
-                api_key_envs: id.api_key_envs().into_iter().map(str::to_owned).collect(),
                 requires_credential: id.requires_credential(),
                 default_base_url,
             }
@@ -350,46 +347,19 @@ pub fn supported_providers() -> Vec<SupportedProvider> {
     out
 }
 
-/// the api key for a profile: from the file `token_file` names when set, otherwise from the
-/// profile's `api_key_env`, otherwise from the provider's own environment variables.
+/// the api key for a profile, read from the managed configuration. empty when the provider
+/// does not require a credential; an error when it does and none is configured.
 pub fn credential_from_profile(profile: &sa_paths::ProviderProfile) -> Result<String, LlmError> {
     let selection = profile.selection();
     let id = rig_core::providers::registry::ProviderId::resolve(&selection)
         .map_err(|err| LlmError::Config(format!("{selection}: {err}")))?;
-    let token_file = profile.token_file.trim();
-    if !token_file.is_empty() {
-        let raw = std::fs::read_to_string(token_file)
-            .map_err(|err| LlmError::NoCredentials(format!("{token_file}: {err}")))?;
-        return token_from_file(&raw)
-            .ok_or_else(|| LlmError::NoCredentials(format!("{token_file}: not a token file")));
-    }
-    let mut tried: Vec<String> = Vec::new();
-    if profile.api_key_env.trim().is_empty() {
-        tried.extend(id.api_key_envs().into_iter().map(str::to_owned));
-        if id.vendor() == "openai" {
-            // the api key variable the daemon accepted before providers became managed.
-            if !tried.iter().any(|name| name == "OPENAI_API_TOKEN") {
-                tried.push("OPENAI_API_TOKEN".to_owned());
-            }
-        }
-    } else {
-        tried.push(profile.api_key_env.trim().to_owned());
-    }
-    for name in &tried {
-        if let Ok(token) = std::env::var(name) {
-            let token = token.trim().to_owned();
-            if !token.is_empty() {
-                return Ok(token);
-            }
-        }
-    }
-    if id.requires_credential() {
+    let key = profile.api_key.trim().to_owned();
+    if key.is_empty() && id.requires_credential() {
         return Err(LlmError::NoCredentials(format!(
-            "{selection}: set {} or configure a token file",
-            tried.join(" or ")
+            "{selection}: no api key configured"
         )));
     }
-    Ok(String::new())
+    Ok(key)
 }
 
 /// a provider backed by rig's own provider registry: every openai-, anthropic- and
@@ -612,70 +582,6 @@ fn rig_call_id(raw: &str) -> Result<rig_core::completion::message::CallId, LlmEr
 fn tool_name(raw: &str) -> Result<rig_core::completion::message::ToolName, LlmError> {
     rig_core::completion::message::ToolName::new(raw)
         .map_err(|err| LlmError::Stream(format!("invalid tool name {raw:?}: {err}")))
-}
-
-/// whether an environment-file key names a credential rather than unrelated config.
-fn credential_key(key: &str) -> bool {
-    key == "OPENAI_API_TOKEN" || key.ends_with("_API_KEY") || key.ends_with("_API_TOKEN")
-}
-
-/// a token file is either the token itself or an environment file that holds one.
-///
-/// a secret manager writes `KEY=value` lines, which is why the value is taken out of the
-/// line here rather than by a shell: the daemon is the only thing that has to know the
-/// format.
-#[must_use]
-pub fn token_from_file(raw: &str) -> Option<String> {
-    let mut bare = None;
-    for line in raw.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        match line.split_once('=') {
-            Some((key, value)) if credential_key(key.trim()) => {
-                let value = value.trim().trim_matches(['"', '\'']).trim();
-                if !value.is_empty() {
-                    return Some(value.to_owned());
-                }
-            }
-            Some(_) => {}
-            None => {
-                if bare.is_none() {
-                    bare = Some(line.to_owned());
-                }
-            }
-        }
-    }
-    bare
-}
-
-#[cfg(test)]
-mod token_tests {
-    use super::token_from_file;
-
-    #[test]
-    fn an_environment_file_yields_the_value() {
-        let raw = "OTHER=1\nCLANKERS_API_KEY=sk-abc123\n";
-        assert_eq!(token_from_file(raw).as_deref(), Some("sk-abc123"));
-    }
-
-    #[test]
-    fn a_bare_token_is_the_token() {
-        assert_eq!(token_from_file("sk-bare\n").as_deref(), Some("sk-bare"));
-    }
-
-    #[test]
-    fn quotes_comments_and_blanks_are_not_part_of_it() {
-        let raw = "# a comment\n\nOPENAI_API_TOKEN=\"sk-quoted\"\n";
-        assert_eq!(token_from_file(raw).as_deref(), Some("sk-quoted"));
-    }
-
-    #[test]
-    fn a_file_with_no_token_is_none() {
-        assert_eq!(token_from_file("SOMETHING=else\n"), None);
-        assert_eq!(token_from_file(""), None);
-    }
 }
 
 #[cfg(test)]

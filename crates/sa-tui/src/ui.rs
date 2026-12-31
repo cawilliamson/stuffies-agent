@@ -1196,18 +1196,26 @@ pub fn provider_form_panel(frame: &mut Frame<'_>, app: &App) {
     } else {
         selection
     };
+    let api_key = if form.api_key.is_empty() {
+        if form.has_api_key {
+            "(set; leave blank to keep)".to_owned()
+        } else {
+            "(not set)".to_owned()
+        }
+    } else {
+        "\u{2022}".repeat(form.api_key.chars().count())
+    };
     let mut lines = vec![
         field(0, "name", id),
         field(1, "provider", &selection),
         field(2, "model", &form.model),
         field(3, "base url", &form.base_url),
-        field(4, "api key env", &form.api_key_env),
-        field(5, "token file", &form.token_file),
-        field(6, "route (chat/responses)", &form.route),
-        field(7, "api version", &form.api_version),
-        field(8, "account id", &form.account_id),
-        field(9, "anthropic version", &form.anthropic_version),
-        field(10, "anthropic betas", &form.anthropic_betas),
+        field(4, "api key", &api_key),
+        field(5, "route (chat/responses)", &form.route),
+        field(6, "api version", &form.api_version),
+        field(7, "account id", &form.account_id),
+        field(8, "anthropic version", &form.anthropic_version),
+        field(9, "anthropic betas", &form.anthropic_betas),
     ];
     if let Some(error) = &form.error {
         lines.push(Line::from(Span::styled(

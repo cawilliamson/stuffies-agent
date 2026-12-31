@@ -1,8 +1,8 @@
 //! the managed configuration every client and daemon reads from
 //! `$XDG_CONFIG_HOME/stuffies-agent/config.json`.
 //!
-//! environment variables carry only api keys; endpoints, models, credentials' file paths,
-//! listeners, timeouts, directories and provider profiles all live here.
+//! endpoints, models, api keys, listeners, timeouts, directories and provider profiles all
+//! live here. the file is written with mode 0600 because it can hold provider api keys.
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -65,7 +65,7 @@ impl AppConfig {
         self.save_to(&super::config_path())
     }
 
-    /// writes the configuration to `path` atomically, creating its parent.
+    /// writes the configuration to `path` atomically with mode 0600, creating its parent.
     pub fn save_to(&self, path: &Path) -> Result<(), ConfigError> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -74,6 +74,11 @@ impl AppConfig {
             .map_err(|err| ConfigError::Parse(err.to_string()))?;
         let temp = path.with_extension("json.tmp");
         std::fs::write(&temp, format!("{body}\n"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600))?;
+        }
         std::fs::rename(&temp, path)?;
         Ok(())
     }
@@ -265,10 +270,7 @@ impl Default for ProvidersConfig {
     }
 }
 
-/// one configured provider: a rig provider selection and the settings around it.
-///
-/// the api key itself is never stored here. it comes from the environment variable named by
-/// `api_key_env` (or the provider's own default), or from the file `token_file` names.
+/// one configured provider: a rig provider selection, its settings and its api key.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 #[non_exhaustive]
@@ -283,10 +285,8 @@ pub struct ProviderProfile {
     pub model: String,
     /// the endpoint override; empty uses the provider's own base url.
     pub base_url: String,
-    /// the environment variable the api key is read from; empty uses the provider's default.
-    pub api_key_env: String,
-    /// a file holding the api key or an environment file containing it; empty uses the env var.
-    pub token_file: String,
+    /// the api key, stored in the managed config file. never sent back by provider.list.
+    pub api_key: String,
     /// the openai-family completion route: `chat`, `responses`, or empty for the default.
     pub route: String,
     /// azure's api-version query parameter, when the provider needs one.
@@ -307,8 +307,7 @@ impl Default for ProviderProfile {
             format: "openai".to_owned(),
             model: String::new(),
             base_url: String::new(),
-            api_key_env: String::new(),
-            token_file: String::new(),
+            api_key: String::new(),
             route: "chat".to_owned(),
             api_version: String::new(),
             account_id: String::new(),
@@ -364,7 +363,7 @@ mod tests {
             id: "clankers".to_owned(),
             base_url: "https://clankers.example/v1".to_owned(),
             model: "deepseek".to_owned(),
-            api_key_env: "CLANKERS_API_KEY".to_owned(),
+            api_key: "sk-clankers".to_owned(),
             route: "responses".to_owned(),
             anthropic_betas: vec!["beta-a".to_owned()],
             ..ProviderProfile::default()
@@ -374,6 +373,16 @@ mod tests {
 
         config.save_to(&path).expect("save");
         let loaded = AppConfig::load_from(&path).expect("load");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&path)
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "a config that holds api keys is private");
+        }
         assert_eq!(loaded.projects_dir(), dir.path().join("data/projects"));
         assert_eq!(loaded.context_dir(), dir.path().join("data/context"));
         assert_eq!(loaded.state_dir(), dir.path().join("state"));
@@ -388,7 +397,7 @@ mod tests {
         assert_eq!(loaded.web.search_endpoint, "https://search.example/");
         let profile = loaded.active_profile().expect("active");
         assert_eq!(profile.id, "clankers");
-        assert_eq!(profile.api_key_env, "CLANKERS_API_KEY");
+        assert_eq!(profile.api_key, "sk-clankers");
         assert_eq!(profile.route, "responses");
         assert_eq!(profile.anthropic_betas, ["beta-a"]);
     }

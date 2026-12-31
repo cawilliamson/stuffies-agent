@@ -12,8 +12,8 @@ refuses a public item without a doc comment.
 Build with `cargo build`, test with `cargo test`, and run the full gate with `./ci/gate.sh`.
 
 Configuration is daemon-local under `$XDG_CONFIG_HOME/stuffies-agent`; nothing is written into a
-workspace. Everything is managed in `$XDG_CONFIG_HOME/stuffies-agent/config.json`; environment
-variables carry only provider api keys. The file holds:
+workspace. Everything is managed in `$XDG_CONFIG_HOME/stuffies-agent/config.json` (mode 0600);
+no configuration is read from environment variables. The file holds:
 
 - `paths`: optional `data_dir`, `state_dir`, `runtime_dir` and `socket_path` overrides. Defaults
   are `$XDG_DATA_HOME/stuffies-agent`, `$XDG_STATE_HOME/stuffies-agent` and
@@ -28,17 +28,17 @@ variables carry only provider api keys. The file holds:
 
 Provider profiles cover every provider selection `rig-core` registers (`openai`, `anthropic`,
 `gemini` and each vendor dialect) and their settings: `id`, `vendor`, `format`, `model`,
-`base_url`, `api_key_env`, `token_file`, `route` (`chat` or `responses`), `api_version`,
-`account_id`, `anthropic_version` and `anthropic_betas`. An api key is never written into the
-config file: it is read from `api_key_env` (empty uses rig's own environment variable names) or
-from the file `token_file` names, which may hold the token alone or an environment file line
-naming a key (`*_API_KEY` / `*_API_TOKEN`, including `OPENAI_API_TOKEN`).
+`base_url`, `api_key`, `route` (`chat` or `responses`), `api_version`, `account_id`,
+`anthropic_version` and `anthropic_betas`. The api key lives in the profile in this config file
+(written mode 0600); no api key environment variables are read. `provider.list` reports only
+whether a key is set and never returns the key.
 
 `/providers` opens the provider manager for the active tab's daemon. `enter` edits the selected
 profile, `a` activates it, `n` adds a new one and `d` deletes a non-active profile. The add/edit
 form edits the profile fields above; on the provider field, `enter` opens a picker over every
-provider rig supports. Saving or activating writes the config file and swaps the live provider
-and model catalog without restarting. The daemon starts even when the active profile has no
+provider rig supports. On an existing profile the api key field is blank: leaving it blank keeps
+the stored key, typing a value replaces it. Saving or activating writes the config file and
+swaps the live provider and model catalog without restarting. The daemon starts even when the active profile has no
 credential, so the manager remains reachable and a turn reports the missing key.
 
 Projects and their context live under the data directory, which defaults to

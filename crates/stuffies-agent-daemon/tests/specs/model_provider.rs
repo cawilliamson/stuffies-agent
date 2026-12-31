@@ -4,11 +4,15 @@ use serde_json::json;
 
 use crate::world::{model_with, says, Spec};
 
-/// the token the daemon would use for the file this scenario wrote, read the way the daemon
-/// reads it: from the environment it was pointed at.
+/// the api key the daemon would use for a profile, read the way the daemon reads it: from
+/// the managed configuration's profile.
 fn token_from(world: &Spec) -> String {
-    let raw = std::fs::read_to_string(world.root().join("token")).expect("token file");
-    sa_core::llm::token_from_file(&raw).unwrap_or_else(|| "no token".to_owned())
+    let mut profile = sa_paths::ProviderProfile::default();
+    profile.api_key = std::fs::read_to_string(world.root().join("token"))
+        .expect("token file")
+        .trim()
+        .to_owned();
+    sa_core::llm::credential_from_profile(&profile).unwrap_or_else(|_| "no token".to_owned())
 }
 
 pub(crate) async fn a_turn_runs(world: &mut Spec) {
@@ -35,22 +39,27 @@ pub(crate) fn the_scripted_deltas_arrive(world: &mut Spec) {
     assert_eq!(event["text"], json!("scripted"));
 }
 
-pub(crate) fn a_token_file(world: &mut Spec) {
-    world.write_file("token", "sk-from-file\n");
+pub(crate) fn a_configured_key(world: &mut Spec) {
+    world.write_file("token", "sk-from-config\n");
     world.rendered = Some(token_from(world));
 }
 
-pub(crate) fn the_token_is_read_in_rust(world: &mut Spec) {
-    assert_eq!(world.rendered.as_deref(), Some("sk-from-file"));
+pub(crate) fn the_key_is_read_from_config(world: &mut Spec) {
+    assert_eq!(world.rendered.as_deref(), Some("sk-from-config"));
 }
 
-pub(crate) fn a_quoted_token(world: &mut Spec) {
-    world.write_file("token", "OPENAI_API_TOKEN=\"sk-quoted\"\n");
-    world.rendered = Some(token_from(world));
+pub(crate) fn an_unconfigured_key(world: &mut Spec) {
+    let profile = sa_paths::ProviderProfile::default();
+    world.rendered = Some(
+        sa_core::llm::credential_from_profile(&profile)
+            .err()
+            .map_or_else(|| "accepted".to_owned(), |error| error.to_string()),
+    );
 }
 
-pub(crate) fn the_token_is_unquoted(world: &mut Spec) {
-    assert_eq!(world.rendered.as_deref(), Some("sk-quoted"));
+pub(crate) fn the_missing_key_is_named(world: &mut Spec) {
+    let rendered = world.rendered.clone().unwrap_or_default();
+    assert!(rendered.contains("no api key"), "{rendered}");
 }
 
 pub(crate) fn no_window_advertised(world: &mut Spec) {
@@ -275,32 +284,28 @@ async fn tests_drive_the_loop_with_no_network() {
     crate::model_provider::the_scripted_deltas_arrive(&mut world);
 }
 
-/// A token file is read by the daemon
+/// A configured key is read by the daemon
 ///
 /// Requirement: Credentials belong to the daemon
-/// The daemon SHALL read the endpoint and model from the active managed provider profile, and
-/// the token from its `api_key_env` or from the file named by its `token_file`. That file MAY
-/// hold the token alone or an environment file with an `OPENAI_API_TOKEN` or `*_API_KEY` line, quoted or bare.
-/// Clients SHALL never see a key.
+/// The daemon SHALL read the endpoint, model and api key from the active managed provider
+/// profile. Clients SHALL never see a key: provider.list SHALL report only whether one is set.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_token_file_is_read_by_the_daemon() {
+async fn a_configured_key_is_read_by_the_daemon() {
     let mut world = crate::world::Spec::default();
-    crate::model_provider::a_token_file(&mut world);
-    crate::model_provider::the_token_is_read_in_rust(&mut world);
+    crate::model_provider::a_configured_key(&mut world);
+    crate::model_provider::the_key_is_read_from_config(&mut world);
 }
 
-/// A quoted value is unquoted
+/// A missing key is named
 ///
 /// Requirement: Credentials belong to the daemon
-/// The daemon SHALL read the endpoint and model from the active managed provider profile, and
-/// the token from its `api_key_env` or from the file named by its `token_file`. That file MAY
-/// hold the token alone or an environment file with an `OPENAI_API_TOKEN` or `*_API_KEY` line, quoted or bare.
-/// Clients SHALL never see a key.
+/// The daemon SHALL read the endpoint, model and api key from the active managed provider
+/// profile. Clients SHALL never see a key: provider.list SHALL report only whether one is set.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_quoted_value_is_unquoted() {
+async fn a_missing_key_is_named() {
     let mut world = crate::world::Spec::default();
-    crate::model_provider::a_quoted_token(&mut world);
-    crate::model_provider::the_token_is_unquoted(&mut world);
+    crate::model_provider::an_unconfigured_key(&mut world);
+    crate::model_provider::the_missing_key_is_named(&mut world);
 }
 
 /// An unadvertised window is absent

@@ -5344,13 +5344,11 @@ fn sample_providers() -> ProviderList {
     default.vendor = "openai".to_owned();
     default.format = "openai".to_owned();
     default.model = "gpt-test".to_owned();
-    default.api_key_env = "OPENAI_API_KEY".to_owned();
 
     let mut openai = SupportedItem::default();
     openai.selection = "openai/openai".to_owned();
     openai.vendor = "openai".to_owned();
     openai.format = "openai".to_owned();
-    openai.api_key_envs = vec!["OPENAI_API_KEY".to_owned()];
     openai.requires_credential = true;
     openai.default_base_url = "https://api.openai.com/v1".to_owned();
 
@@ -5358,7 +5356,6 @@ fn sample_providers() -> ProviderList {
     anthropic.selection = "anthropic/anthropic".to_owned();
     anthropic.vendor = "anthropic".to_owned();
     anthropic.format = "anthropic".to_owned();
-    anthropic.api_key_envs = vec!["ANTHROPIC_API_KEY".to_owned()];
     anthropic.requires_credential = true;
     anthropic.default_base_url = "https://api.anthropic.com".to_owned();
 
@@ -5430,7 +5427,7 @@ fn a_new_provider_chooses_a_rig_provider_and_submits_its_configuration() {
     let form = app.provider_form.as_ref().expect("new form");
     assert_eq!(form.editing, "");
     assert_eq!(form.vendor, "openai");
-    assert_eq!(form.api_key_env, "OPENAI_API_KEY");
+    assert_eq!(form.api_key, "");
 
     typed(&mut app, "clankers");
     assert_eq!(app.provider_form.as_ref().expect("form").id, "clankers");
@@ -5453,11 +5450,14 @@ fn a_new_provider_chooses_a_rig_provider_and_submits_its_configuration() {
     let form = app.provider_form.as_ref().expect("form");
     assert_eq!(form.vendor, "anthropic");
     assert_eq!(form.format, "anthropic");
-    assert_eq!(form.api_key_env, "ANTHROPIC_API_KEY");
+    assert_eq!(form.api_key, "");
     assert!(app.picker.is_none());
 
     app.on_key(key(KeyCode::Tab));
     typed(&mut app, "claude-test");
+    app.on_key(key(KeyCode::Tab));
+    app.on_key(key(KeyCode::Tab));
+    typed(&mut app, "sk-ant-test");
     let action = app.on_key(key(KeyCode::Enter));
     let Action::ProviderSave(form) = action else {
         panic!("expected a provider save, got {action:?}");
@@ -5465,7 +5465,7 @@ fn a_new_provider_chooses_a_rig_provider_and_submits_its_configuration() {
     assert_eq!(form.id, "clankers");
     assert_eq!(form.vendor, "anthropic");
     assert_eq!(form.model, "claude-test");
-    assert_eq!(form.api_key_env, "ANTHROPIC_API_KEY");
+    assert_eq!(form.api_key, "sk-ant-test");
     assert!(app.provider_form.is_none());
 }
 

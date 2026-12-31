@@ -28,14 +28,43 @@ pub enum ProviderError {
     Config(#[from] ConfigError),
 }
 
+/// one provider profile as the tui sees it: everything except the api key, with whether a
+/// key is configured.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct ProviderSummary {
+    /// the profile's unique name.
+    pub id: String,
+    /// the rig provider vendor.
+    pub vendor: String,
+    /// the protocol family.
+    pub format: String,
+    /// the default model for new sessions.
+    pub model: String,
+    /// the endpoint override, when any.
+    pub base_url: String,
+    /// whether an api key is configured for this profile.
+    pub has_api_key: bool,
+    /// the openai-family completion route override.
+    pub route: String,
+    /// azure's api-version query parameter.
+    pub api_version: String,
+    /// the account id a gateway requires beside the key.
+    pub account_id: String,
+    /// the anthropic-version header override.
+    pub anthropic_version: String,
+    /// anthropic beta flags.
+    pub anthropic_betas: Vec<String>,
+}
+
 /// the provider manager's view, as the tui reads it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct ProviderList {
     /// the active profile's id.
     pub active: String,
-    /// the configured profiles, sorted by id.
-    pub profiles: Vec<ProviderProfile>,
+    /// the configured profiles, sorted by id, without their api keys.
+    pub profiles: Vec<ProviderSummary>,
     /// every provider selection rig knows, sorted by selection.
     pub supported: Vec<SupportedProvider>,
     /// the managed configuration file's path.
@@ -118,7 +147,24 @@ impl ProviderRegistry {
                 .map(|profile| profile.id.clone())
                 .unwrap_or_default()
         };
-        let profiles = config.providers.profiles;
+        let profiles = config
+            .providers
+            .profiles
+            .iter()
+            .map(|profile| ProviderSummary {
+                id: profile.id.clone(),
+                vendor: profile.vendor.clone(),
+                format: profile.format.clone(),
+                model: profile.model.clone(),
+                base_url: profile.base_url.clone(),
+                has_api_key: !profile.api_key.trim().is_empty(),
+                route: profile.route.clone(),
+                api_version: profile.api_version.clone(),
+                account_id: profile.account_id.clone(),
+                anthropic_version: profile.anthropic_version.clone(),
+                anthropic_betas: profile.anthropic_betas.clone(),
+            })
+            .collect();
         ProviderList {
             active,
             profiles,
@@ -134,13 +180,18 @@ impl ProviderRegistry {
 
     /// replaces or adds a profile, persists the config and rebuilds the active provider when
     /// the profile is the active one.
-    pub fn save(&self, profile: ProviderProfile) -> Result<ProviderList, ProviderError> {
-        let profile = validate_profile(profile)?;
+    pub fn save(&self, mut profile: ProviderProfile) -> Result<ProviderList, ProviderError> {
         let mut next = self
             .config
             .lock()
             .map(|guard| guard.clone())
             .map_err(|err| ProviderError::Invalid(format!("config lock is poisoned: {err}")))?;
+        if profile.api_key.trim().is_empty() {
+            if let Some(existing) = next.profile(&profile.id) {
+                profile.api_key.clone_from(&existing.api_key);
+            }
+        }
+        let profile = validate_profile(profile)?;
         if let Some(existing) = next
             .providers
             .profiles
@@ -327,8 +378,7 @@ fn validate_profile(mut profile: ProviderProfile) -> Result<ProviderProfile, Pro
     profile.format = profile.format.trim().to_ascii_lowercase();
     profile.model = profile.model.trim().to_owned();
     profile.base_url = profile.base_url.trim().to_owned();
-    profile.api_key_env = profile.api_key_env.trim().to_owned();
-    profile.token_file = profile.token_file.trim().to_owned();
+    profile.api_key = profile.api_key.trim().to_owned();
     profile.route = profile.route.trim().to_ascii_lowercase();
     profile.api_version = profile.api_version.trim().to_owned();
     profile.account_id = profile.account_id.trim().to_owned();
