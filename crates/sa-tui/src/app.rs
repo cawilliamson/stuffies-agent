@@ -352,6 +352,8 @@ model
 
 workspace
   /checkpoints — list this project's checkpoints, newest first
+  /handback [group/name] — sync the remote project back to local and unlock local
+  /handover [group/name] — sync the local project to remote and lock local
   /project [group/name] — switch project; bare opens the project picker
   /projects — list the projects on this daemon
   /rewind <id> — restore the project to a checkpoint
@@ -2100,6 +2102,10 @@ pub struct ProjectItem {
     pub files: u64,
     /// how many directories the project holds, excluding `.git`.
     pub folders: u64,
+    /// whether the project is locked by handover on this daemon.
+    pub locked: bool,
+    /// why the project is locked, when it is.
+    pub lock_reason: String,
 }
 
 impl ProjectItem {
@@ -2118,6 +2124,8 @@ impl ProjectItem {
             path: path.into(),
             files,
             folders,
+            locked: false,
+            lock_reason: String::new(),
         }
     }
 
@@ -2130,8 +2138,17 @@ impl ProjectItem {
     /// the row the picker and `/projects` show, with its counts.
     #[must_use]
     pub fn summary(&self) -> String {
+        let lock = if self.locked {
+            if self.lock_reason.is_empty() {
+                " \u{00b7} locked".to_owned()
+            } else {
+                format!(" \u{00b7} locked ({})", self.lock_reason)
+            }
+        } else {
+            String::new()
+        };
         format!(
-            "{} ({} folder{}, {} file{})",
+            "{} ({} folder{}, {} file{}){lock}",
             self.name,
             self.folders,
             if self.folders == 1 { "" } else { "s" },
@@ -2655,6 +2672,57 @@ impl CloneProgress {
     }
 }
 
+/// progress of a local/remote project handover.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct HandoverProgress {
+    /// the daemon job id this progress belongs to.
+    pub job_id: String,
+    /// the group of the project.
+    pub group: String,
+    /// the project name.
+    pub name: String,
+    /// `over` (local to remote) or `back` (remote to local).
+    pub direction: String,
+    /// the current phase reported by the daemon.
+    pub phase: String,
+    /// bytes transferred so far.
+    pub bytes_done: u64,
+    /// total bytes to transfer.
+    pub bytes_total: u64,
+    /// entries processed so far.
+    pub files_done: u64,
+    /// total entries.
+    pub files_total: u64,
+    /// when the transfer started, for elapsed time.
+    pub started: std::time::Instant,
+}
+
+impl HandoverProgress {
+    /// progress for one handover job.
+    #[must_use]
+    pub fn new(
+        job_id: impl Into<String>,
+        group: impl Into<String>,
+        name: impl Into<String>,
+        direction: impl Into<String>,
+        started: std::time::Instant,
+    ) -> Self {
+        Self {
+            job_id: job_id.into(),
+            group: group.into(),
+            name: name.into(),
+            direction: direction.into(),
+            phase: "starting".to_owned(),
+            bytes_done: 0,
+            bytes_total: 0,
+            files_done: 0,
+            files_total: 0,
+            started,
+        }
+    }
+}
+
 /// a background git update started when checking into a project.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
@@ -2862,6 +2930,8 @@ pub struct App {
     pub key_form: Option<KeyForm>,
     /// a clone running on a daemon, shown as a progress screen.
     pub clone: Option<CloneProgress>,
+    /// a project handover running on the local daemon.
+    pub handover: Option<HandoverProgress>,
     /// background git updates by daemon job id, so their result finds the right tab.
     pub git_jobs: std::collections::HashMap<String, GitJob>,
     /// the group whose project list the picker is showing.
@@ -2927,6 +2997,7 @@ impl App {
             keys: Vec::new(),
             key_form: None,
             clone: None,
+            handover: None,
             git_jobs: std::collections::HashMap::new(),
             delete_confirm: None,
             pending_group: None,
@@ -4352,7 +4423,7 @@ impl App {
 
     /// routes one key press to the open overlay, the composer or the tab keys.
     pub fn on_key(&mut self, key: KeyEvent) -> Action {
-        if self.clone.is_some() {
+        if self.clone.is_some() || self.handover.is_some() {
             let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
             if ctrl && matches!(key.code, KeyCode::Char('c' | 'C')) {
                 return Action::Quit;

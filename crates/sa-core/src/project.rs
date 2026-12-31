@@ -63,6 +63,11 @@ impl Project {
 }
 
 /// whether `part` is a plain directory name with no traversal.
+/// temporary staging/backup names used while a project is transferred; never listed.
+fn transfer_temp(name: &str) -> bool {
+    name.starts_with(".sa-transfer-") || name.starts_with(".sa-backup-")
+}
+
 fn valid_component(part: &str) -> bool {
     !part.is_empty()
         && part != "."
@@ -103,7 +108,7 @@ pub fn groups(root: &Path) -> Vec<String> {
         .flatten()
         .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
         .map(|entry| entry.file_name().to_string_lossy().into_owned())
-        .filter(|group| valid_component(group))
+        .filter(|group| valid_component(group) && !transfer_temp(group))
         .collect();
     out.sort();
     out
@@ -121,7 +126,7 @@ pub fn list(root: &Path) -> Vec<Project> {
             continue;
         }
         let group = group_entry.file_name().to_string_lossy().into_owned();
-        if !valid_component(&group) {
+        if !valid_component(&group) || transfer_temp(&group) {
             continue;
         }
         let Ok(entries) = std::fs::read_dir(group_entry.path()) else {
@@ -132,7 +137,7 @@ pub fn list(root: &Path) -> Vec<Project> {
                 continue;
             }
             let name = entry.file_name().to_string_lossy().into_owned();
-            if !valid_component(&name) {
+            if !valid_component(&name) || transfer_temp(&name) {
                 continue;
             }
             out.push(Project {

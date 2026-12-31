@@ -10,8 +10,9 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, ModifierKe
 use ratatui::backend::TestBackend;
 use ratatui::Terminal;
 use sa_tui::app::{
-    transcript_lines, Action, App, CloneProgress, Daemon, KeyItem, PickerItem, PickerKind,
-    ProjectItem, ProviderItem, ProviderList, Role, ServedModel, SupportedItem, VerifyState,
+    transcript_lines, Action, App, CloneProgress, Daemon, HandoverProgress, KeyItem, PickerItem,
+    PickerKind, ProjectItem, ProviderItem, ProviderList, Role, ServedModel, SupportedItem,
+    VerifyState,
 };
 use sa_tui::ui::{picker_text_area, tab_hits};
 use serde_json::json;
@@ -5627,4 +5628,30 @@ fn editing_an_existing_key_leaves_the_key_file_blank() {
     app.on_key(key(KeyCode::Enter));
     assert!(app.key_form.is_none());
     assert!(sa_tui::app::HELP_COMMANDS.contains("/keys"));
+}
+
+#[test]
+fn handover_shows_a_progress_bar_and_blocks_typing() {
+    let mut app = App::new("s", "m");
+    let mut progress = HandoverProgress::new("job-1", "work", "demo", "over", sa_tui::clock::now());
+    progress.phase = "syncing".to_owned();
+    progress.bytes_done = 512;
+    progress.bytes_total = 1024;
+    app.handover = Some(progress);
+    assert_eq!(app.on_key(key(KeyCode::Char('x'))), Action::None);
+    assert_eq!(app.on_key(ctrl('c')), Action::Quit);
+    let screen = rows(&mut app, 80, 24).join("\n");
+    assert!(screen.contains("handing over"), "{screen}");
+    assert!(screen.contains("local -> remote"), "{screen}");
+    assert!(screen.contains("work/demo"), "{screen}");
+    assert!(screen.contains("50%"), "{screen}");
+    assert!(screen.contains("512 / 1024 bytes"), "{screen}");
+}
+
+#[test]
+fn a_locked_project_says_so_in_its_summary() {
+    let mut project = ProjectItem::new("work", "demo", "/tmp/demo", 1, 1);
+    project.locked = true;
+    project.lock_reason = "handed over to remote".to_owned();
+    assert!(project.summary().contains("locked (handed over to remote)"));
 }

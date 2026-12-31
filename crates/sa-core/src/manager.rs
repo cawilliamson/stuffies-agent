@@ -5,6 +5,8 @@
 //! can expire early.
 
 use std::collections::{HashMap, HashSet};
+use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+use std::path::Path;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -101,6 +103,9 @@ pub enum ManagerError {
     /// the model endpoint failed.
     #[error("llm: {0}")]
     Llm(#[from] crate::llm::LlmError),
+    /// the filesystem refused an operation.
+    #[error("io: {0}")]
+    Io(#[from] std::io::Error),
 }
 
 impl ManagerError {
@@ -111,12 +116,65 @@ impl ManagerError {
             Self::Rpc(err) => err,
             Self::Store(err) => RpcError::new(code::INTERNAL_ERROR, err.to_string()),
             Self::Llm(err) => RpcError::new(code::INTERNAL_ERROR, err.to_string()),
+            Self::Io(err) => RpcError::new(code::INTERNAL_ERROR, err.to_string()),
         }
     }
 }
 
 fn not_found(id: &str) -> RpcError {
     RpcError::new(code::SESSION_NOT_FOUND, format!("session not found: {id}"))
+}
+
+/// the remote daemon a local daemon may hand projects to over the sa protocol.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct RemoteEndpoint {
+    /// host:port of the remote daemon's encrypted listener.
+    pub addr: String,
+    /// the remote daemon's pinned public key as hex.
+    pub key: String,
+}
+
+impl RemoteEndpoint {
+    /// a remote endpoint from its address and pinned hex key.
+    #[must_use]
+    pub fn new(addr: impl Into<String>, key: impl Into<String>) -> Self {
+        Self {
+            addr: addr.into(),
+            key: key.into(),
+        }
+    }
+}
+
+/// where a project transfer runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum HandoverDirection {
+    /// local to remote.
+    Over,
+    /// remote to local.
+    Back,
+}
+
+impl HandoverDirection {
+    /// the wire name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Over => "over",
+            Self::Back => "back",
+        }
+    }
+}
+
+/// what an export started by a daemon offers to a puller.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[non_exhaustive]
+pub struct ExportInfo {
+    /// the transfer id.
+    pub transfer_id: String,
+    /// archive file size in bytes.
+    pub bytes: u64,
 }
 
 /// the manager's dependencies and limits.
@@ -169,6 +227,14 @@ pub struct ManagerConfig {
     /// a model to run this project's gate in one of them is an instruction it cannot follow.
     /// absent means there is nothing to prove, and a goal the agent closed stays closed.
     pub gate: Option<Gate>,
+    /// where per-project handover locks live.
+    pub handover_dir: PathBuf,
+    /// where temporary transfer archives live.
+    pub transfer_dir: PathBuf,
+    /// this daemon's device identity key, used to reach the remote daemon.
+    pub identity_path: PathBuf,
+    /// the remote daemon a local daemon may hand projects to.
+    pub remote: Option<RemoteEndpoint>,
 }
 
 impl ManagerConfig {
@@ -197,6 +263,10 @@ impl ManagerConfig {
             mcp: Arc::new(crate::mcp::Hub::empty()),
             lsp: Arc::new(crate::lsp::Hub::new()),
             gate: None,
+            handover_dir: PathBuf::new(),
+            transfer_dir: PathBuf::new(),
+            identity_path: PathBuf::new(),
+            remote: None,
         }
     }
 
@@ -211,6 +281,34 @@ impl ManagerConfig {
     #[must_use]
     pub fn with_keys(mut self, keys: Arc<KeyStore>) -> Self {
         self.keys = keys;
+        self
+    }
+
+    /// the handover lock directory.
+    #[must_use]
+    pub fn with_handover_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.handover_dir = dir.into();
+        self
+    }
+
+    /// the temporary transfer directory.
+    #[must_use]
+    pub fn with_transfer_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.transfer_dir = dir.into();
+        self
+    }
+
+    /// this daemon's device identity path.
+    #[must_use]
+    pub fn with_identity_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.identity_path = path.into();
+        self
+    }
+
+    /// the remote daemon endpoint for project handover.
+    #[must_use]
+    pub fn with_remote(mut self, remote: Option<RemoteEndpoint>) -> Self {
+        self.remote = remote;
         self
     }
 
@@ -554,6 +652,23 @@ pub struct Manager {
     inner: Mutex<Inner>,
     /// files each session has read or written, so a later turn may replace what it saw.
     seen: Mutex<HashMap<String, rig_tools::Seen>>,
+    /// transfers currently staged on this daemon.
+    transfers: Mutex<HashMap<String, TransferJob>>,
+}
+
+#[derive(Debug, Clone)]
+struct TransferJob {
+    kind: TransferKind,
+    archive: PathBuf,
+    group: String,
+    name: String,
+    previous_lock: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TransferKind {
+    Import,
+    Export,
 }
 
 impl Manager {
@@ -567,6 +682,7 @@ impl Manager {
             gate,
             inner: Mutex::new(Inner::default()),
             seen: Mutex::new(HashMap::new()),
+            transfers: Mutex::new(HashMap::new()),
         }
     }
 
@@ -934,6 +1050,715 @@ impl Manager {
         }
     }
 
+    /// the reason a project is locked for handover, when it is.
+    #[must_use]
+    pub fn project_lock_reason(&self, group: &str, name: &str) -> Option<String> {
+        let path = self.lock_file(group, name)?;
+        let body = std::fs::read_to_string(path).ok()?;
+        serde_json::from_str::<Value>(&body)
+            .ok()
+            .and_then(|value| {
+                value
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .or_else(|| Some("locked".to_owned()))
+    }
+
+    /// whether `cwd` belongs to a locked project, with its key and reason.
+    #[must_use]
+    pub fn project_lock_for_cwd(&self, cwd: &str) -> Option<(String, String)> {
+        let project = crate::project::containing(&self.config.projects_dir, Path::new(cwd))?;
+        let reason = self.project_lock_reason(&project.group, &project.name)?;
+        Some((project.key(), reason))
+    }
+
+    fn lock_file(&self, group: &str, name: &str) -> Option<PathBuf> {
+        if self.config.handover_dir.as_os_str().is_empty() {
+            return None;
+        }
+        Some(
+            self.config
+                .handover_dir
+                .join(group)
+                .join(format!("{name}.lock")),
+        )
+    }
+
+    fn set_lock_reason(
+        &self,
+        group: &str,
+        name: &str,
+        reason: Option<&str>,
+    ) -> Result<(), ManagerError> {
+        let Some(path) = self.lock_file(group, name) else {
+            return match reason {
+                Some(_) => Err(ManagerError::Rpc(RpcError::new(
+                    code::INTERNAL_ERROR,
+                    "handover directory is not configured".to_owned(),
+                ))),
+                None => Ok(()),
+            };
+        };
+        match reason {
+            Some(reason) => {
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                let body = json!({"reason": reason}).to_string();
+                std::fs::write(&path, body)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+                }
+            }
+            None => {
+                if let Err(err) = std::fs::remove_file(&path) {
+                    if err.kind() != std::io::ErrorKind::NotFound {
+                        return Err(ManagerError::Io(err));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// how many sessions in the project currently have a turn in flight.
+    fn project_busy(&self, group: &str, name: &str) -> Result<usize, ManagerError> {
+        let key = format!("{group}/{name}");
+        let sessions = self.store.list_sessions()?;
+        let affected: Vec<String> = sessions
+            .into_iter()
+            .filter(|session| {
+                crate::project::containing(&self.config.projects_dir, Path::new(&session.cwd))
+                    .is_some_and(|project| project.key() == key)
+            })
+            .map(|session| session.id)
+            .collect();
+        let inner = self.lock()?;
+        Ok(affected
+            .iter()
+            .filter(|id| inner.turns.contains_key(id.as_str()))
+            .count())
+    }
+
+    fn transfer_archive(&self) -> Result<PathBuf, ManagerError> {
+        let dir = &self.config.transfer_dir;
+        if dir.as_os_str().is_empty() {
+            return Err(ManagerError::Rpc(RpcError::new(
+                code::INTERNAL_ERROR,
+                "transfer directory is not configured".to_owned(),
+            )));
+        }
+        std::fs::create_dir_all(dir)?;
+        Ok(dir.join(format!("transfer-{}.archive", uuid::Uuid::new_v4())))
+    }
+
+    fn invalid(message: impl Into<String>) -> ManagerError {
+        ManagerError::Rpc(RpcError::new(code::INVALID_PARAMS, message.into()))
+    }
+
+    /// starts an asynchronous local-to-remote handover, pushing `project.handover.*`
+    /// notifications to `conn`. returns the job id at once.
+    pub fn start_handover(
+        self: &Arc<Self>,
+        conn: u64,
+        group: &str,
+        name: &str,
+    ) -> Result<String, ManagerError> {
+        crate::project::parse_key(&format!("{group}/{name}"))
+            .map_err(|err| Self::invalid(err.to_string()))?;
+        let path = crate::project::project_path(&self.config.projects_dir, group, name);
+        if !path.is_dir() {
+            return Err(Self::invalid(format!("no such project: {group}/{name}")));
+        }
+        if let Some(reason) = self.project_lock_reason(group, name) {
+            return Err(Self::invalid(format!(
+                "project {group}/{name} is locked: {reason}"
+            )));
+        }
+        if self.project_busy(group, name)? > 0 {
+            return Err(Self::invalid(format!(
+                "project {group}/{name} has a turn in flight; finish it before handing over"
+            )));
+        }
+        let remote =
+            self.config.remote.clone().ok_or_else(|| {
+                Self::invalid("no remote daemon configured for handover".to_owned())
+            })?;
+        self.set_lock_reason(group, name, Some("handing over to remote"))?;
+        let job_id = uuid::Uuid::new_v4().to_string();
+        let manager = Arc::clone(self);
+        let job = job_id.clone();
+        let group = group.to_owned();
+        let name = name.to_owned();
+        tokio::spawn(async move {
+            let result = manager
+                .run_handover(conn, &job, &group, &name, &remote)
+                .await;
+            match result {
+                Ok(()) => {
+                    drop(manager.set_lock_reason(&group, &name, Some("handed over to remote")));
+                    manager.notify(
+                        conn,
+                        "project.handover.done",
+                        &json!({"job_id": job, "group": group, "name": name, "direction": "over"}),
+                    );
+                }
+                Err(err) => {
+                    if let Ok(mut client) = manager.connect_remote(&remote).await {
+                        drop(
+                            client
+                                .call(
+                                    "project.transfer.abort",
+                                    json!({"group": group, "name": name}),
+                                )
+                                .await,
+                        );
+                    }
+                    drop(manager.set_lock_reason(&group, &name, None));
+                    manager.notify(
+                        conn,
+                        "project.handover.error",
+                        &json!({"job_id": job, "error": err}),
+                    );
+                }
+            }
+        });
+        Ok(job_id)
+    }
+
+    async fn run_handover(
+        self: &Arc<Self>,
+        conn: u64,
+        job: &str,
+        group: &str,
+        name: &str,
+        remote: &RemoteEndpoint,
+    ) -> Result<(), String> {
+        self.notify_progress(conn, job, group, name, "over", "connecting", 0, 0, 0, 0);
+        let remote_client = self.connect_remote(remote).await?;
+        let mut remote_client = remote_client;
+        let started = remote_client
+            .call(
+                "project.transfer.import.begin",
+                json!({"group": group, "name": name}),
+            )
+            .await
+            .map_err(|err| format!("remote import begin failed: {err}"))?;
+        let transfer_id = started
+            .get("transfer_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let archive = self.transfer_archive().map_err(|err| err.to_string())?;
+        let build = {
+            let manager = Arc::clone(self);
+            let archive = archive.clone();
+            let source = crate::project::project_path(&self.config.projects_dir, group, name);
+            let job = job.to_owned();
+            let group = group.to_owned();
+            let name = name.to_owned();
+            tokio::task::spawn_blocking(move || {
+                crate::transfer::build_archive(&source, &archive, |progress| {
+                    manager.notify_progress(
+                        conn,
+                        &job,
+                        &group,
+                        &name,
+                        "over",
+                        "archiving",
+                        progress.bytes_done,
+                        progress.bytes_total,
+                        progress.entries_done,
+                        progress.entries_total,
+                    );
+                })
+            })
+            .await
+            .map_err(|err| format!("archive task failed: {err}"))
+        }
+        .and_then(|result| result.map_err(|err| err.to_string()))?;
+        let archive_bytes = std::fs::metadata(&archive)
+            .map_err(|err| err.to_string())?
+            .len();
+        let mut file = std::fs::File::open(&archive).map_err(|err| err.to_string())?;
+        let mut sent = 0_u64;
+        let mut buffer = vec![0_u8; crate::transfer::CHUNK_BYTES];
+        loop {
+            let read = file.read(&mut buffer).map_err(|err| err.to_string())?;
+            if read == 0 {
+                break;
+            }
+            let chunk = buffer.get(..read).unwrap_or_default();
+            let data = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, chunk);
+            remote_client
+                .call(
+                    "project.transfer.import.write",
+                    json!({"transfer_id": transfer_id, "data": data}),
+                )
+                .await
+                .map_err(|err| format!("remote import write failed: {err}"))?;
+            sent = sent.saturating_add(read as u64);
+            self.notify_progress(
+                conn,
+                job,
+                group,
+                name,
+                "over",
+                "syncing",
+                sent,
+                archive_bytes,
+                build.entries_done,
+                build.entries_total,
+            );
+        }
+        remote_client
+            .call(
+                "project.transfer.import.finish",
+                json!({"transfer_id": transfer_id}),
+            )
+            .await
+            .map_err(|err| format!("remote import finish failed: {err}"))?;
+        drop(file);
+        drop(std::fs::remove_file(&archive));
+        Ok(())
+    }
+
+    /// starts an asynchronous remote-to-local handback, pushing `project.handover.*`
+    /// notifications to `conn`. returns the job id at once.
+    pub fn start_handback(
+        self: &Arc<Self>,
+        conn: u64,
+        group: &str,
+        name: &str,
+    ) -> Result<String, ManagerError> {
+        crate::project::parse_key(&format!("{group}/{name}"))
+            .map_err(|err| Self::invalid(err.to_string()))?;
+        let Some(previous) = self.project_lock_reason(group, name) else {
+            return Err(Self::invalid(format!(
+                "project {group}/{name} is not handed over"
+            )));
+        };
+        let remote =
+            self.config.remote.clone().ok_or_else(|| {
+                Self::invalid("no remote daemon configured for handover".to_owned())
+            })?;
+        self.set_lock_reason(group, name, Some("handing back to local"))?;
+        let job_id = uuid::Uuid::new_v4().to_string();
+        let manager = Arc::clone(self);
+        let job = job_id.clone();
+        let group = group.to_owned();
+        let name = name.to_owned();
+        tokio::spawn(async move {
+            let result = manager
+                .run_handback(conn, &job, &group, &name, &remote)
+                .await;
+            match result {
+                Ok(()) => {
+                    drop(manager.set_lock_reason(&group, &name, None));
+                    manager.notify(
+                        conn,
+                        "project.handover.done",
+                        &json!({"job_id": job, "group": group, "name": name, "direction": "back"}),
+                    );
+                }
+                Err(err) => {
+                    if let Ok(mut client) = manager.connect_remote(&remote).await {
+                        drop(
+                            client
+                                .call(
+                                    "project.transfer.abort",
+                                    json!({"group": group, "name": name}),
+                                )
+                                .await,
+                        );
+                    }
+                    drop(manager.set_lock_reason(&group, &name, Some(&previous)));
+                    manager.notify(
+                        conn,
+                        "project.handover.error",
+                        &json!({"job_id": job, "error": err}),
+                    );
+                }
+            }
+        });
+        Ok(job_id)
+    }
+
+    async fn run_handback(
+        &self,
+        conn: u64,
+        job: &str,
+        group: &str,
+        name: &str,
+        remote: &RemoteEndpoint,
+    ) -> Result<(), String> {
+        self.notify_progress(conn, job, group, name, "back", "connecting", 0, 0, 0, 0);
+        let remote_client = self.connect_remote(remote).await?;
+        let mut remote_client = remote_client;
+        let started = remote_client
+            .call(
+                "project.transfer.export.begin",
+                json!({"group": group, "name": name}),
+            )
+            .await
+            .map_err(|err| format!("remote export begin failed: {err}"))?;
+        let transfer_id = started
+            .get("transfer_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let total = started.get("bytes").and_then(Value::as_u64).unwrap_or(0);
+        let archive = self.transfer_archive().map_err(|err| err.to_string())?;
+        {
+            let mut file = std::fs::File::create(&archive).map_err(|err| err.to_string())?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                drop(file.set_permissions(std::fs::Permissions::from_mode(0o600)));
+            }
+            let mut offset = 0_u64;
+            while offset < total {
+                let part = remote_client
+                    .call(
+                        "project.transfer.export.read",
+                        json!({"transfer_id": transfer_id, "offset": offset}),
+                    )
+                    .await
+                    .map_err(|err| format!("remote export read failed: {err}"))?;
+                let data = part.get("data").and_then(Value::as_str).unwrap_or_default();
+                let bytes =
+                    base64::Engine::decode(&base64::engine::general_purpose::STANDARD, data)
+                        .map_err(|err| format!("bad transfer chunk: {err}"))?;
+                if bytes.is_empty() {
+                    return Err("remote export ended early".to_owned());
+                }
+                file.write_all(&bytes).map_err(|err| err.to_string())?;
+                offset = offset.saturating_add(bytes.len() as u64);
+                self.notify_progress(
+                    conn, job, group, name, "back", "syncing", offset, total, 0, 0,
+                );
+            }
+            file.flush().map_err(|err| err.to_string())?;
+        }
+        self.notify_progress(conn, job, group, name, "back", "applying", 0, total, 0, 0);
+        {
+            let archive = archive.clone();
+            let projects_dir = self.config.projects_dir.clone();
+            let group = group.to_owned();
+            let name = name.to_owned();
+            tokio::task::spawn_blocking(move || {
+                crate::transfer::apply_archive(
+                    &archive,
+                    &projects_dir,
+                    &group,
+                    &name,
+                    &crate::transfer::Progress::default(),
+                    |_| {},
+                )
+            })
+            .await
+            .map_err(|err| format!("apply task failed: {err}"))?
+            .map_err(|err| err.to_string())?;
+        }
+        remote_client
+            .call(
+                "project.transfer.export.finish",
+                json!({"transfer_id": transfer_id}),
+            )
+            .await
+            .map_err(|err| format!("remote export finish failed: {err}"))?;
+        drop(std::fs::remove_file(&archive));
+        Ok(())
+    }
+
+    async fn connect_remote(&self, remote: &RemoteEndpoint) -> Result<sa_client::Client, String> {
+        let identity = sa_transport::Identity::load_or_create(&self.config.identity_path)
+            .map_err(|err| format!("device identity: {err}"))?;
+        let pinned = sa_transport::from_hex(&remote.key)
+            .ok_or_else(|| "remote daemon key is not hex".to_owned())?;
+        let mut client = sa_client::Client::connect_tcp(&remote.addr, &identity, &pinned)
+            .await
+            .map_err(|err| format!("connect to remote daemon: {err}"))?;
+        client
+            .handshake("sa-daemon")
+            .await
+            .map_err(|err| format!("remote handshake: {err}"))?;
+        Ok(client)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the progress payload's fields travel together"
+    )]
+    fn notify_progress(
+        &self,
+        conn: u64,
+        job: &str,
+        group: &str,
+        name: &str,
+        direction: &str,
+        phase: &str,
+        bytes_done: u64,
+        bytes_total: u64,
+        files_done: u64,
+        files_total: u64,
+    ) {
+        self.notify(
+            conn,
+            "project.handover",
+            &json!({
+                "job_id": job,
+                "group": group,
+                "name": name,
+                "direction": direction,
+                "phase": phase,
+                "bytes_done": bytes_done,
+                "bytes_total": bytes_total,
+                "files_done": files_done,
+                "files_total": files_total,
+            }),
+        );
+    }
+
+    /// begins an import from another daemon: locks the target and opens a staging archive.
+    pub fn transfer_import_begin(&self, group: &str, name: &str) -> Result<String, ManagerError> {
+        crate::project::parse_key(&format!("{group}/{name}"))
+            .map_err(|err| Self::invalid(err.to_string()))?;
+        if self.project_busy(group, name)? > 0 {
+            return Err(Self::invalid(format!(
+                "project {group}/{name} has a turn in flight"
+            )));
+        }
+        let previous_lock = self.project_lock_reason(group, name);
+        self.set_lock_reason(group, name, Some("receiving handover"))?;
+        let archive = self.transfer_archive()?;
+        let file = std::fs::File::create(&archive)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        let transfer_id = uuid::Uuid::new_v4().to_string();
+        self.transfers
+            .lock()
+            .map_err(|err| Self::invalid(format!("transfer lock: {err}")))?
+            .insert(
+                transfer_id.clone(),
+                TransferJob {
+                    kind: TransferKind::Import,
+                    archive,
+                    group: group.to_owned(),
+                    name: name.to_owned(),
+                    previous_lock,
+                },
+            );
+        Ok(transfer_id)
+    }
+
+    /// appends one base64 chunk to an import archive.
+    pub fn transfer_import_write(
+        &self,
+        transfer_id: &str,
+        data: &str,
+    ) -> Result<u64, ManagerError> {
+        let archive = {
+            let jobs = self
+                .transfers
+                .lock()
+                .map_err(|err| Self::invalid(format!("transfer lock: {err}")))?;
+            let job = jobs
+                .get(transfer_id)
+                .ok_or_else(|| Self::invalid("unknown transfer"))?;
+            if job.kind != TransferKind::Import {
+                return Err(Self::invalid("not an import transfer"));
+            }
+            job.archive.clone()
+        };
+        let bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, data)
+            .map_err(|err| Self::invalid(format!("bad transfer data: {err}")))?;
+        let mut file = std::fs::OpenOptions::new().append(true).open(&archive)?;
+        file.write_all(&bytes)?;
+        Ok(std::fs::metadata(&archive)?.len())
+    }
+
+    /// finishes an import: applies the archive atomically and unlocks the project.
+    pub fn transfer_import_finish(&self, transfer_id: &str) -> Result<(), ManagerError> {
+        let job = self
+            .transfers
+            .lock()
+            .map_err(|err| Self::invalid(format!("transfer lock: {err}")))?
+            .remove(transfer_id)
+            .ok_or_else(|| Self::invalid("unknown transfer"))?;
+        if job.kind != TransferKind::Import {
+            return Err(Self::invalid("not an import transfer"));
+        }
+        let applied = crate::transfer::apply_archive(
+            &job.archive,
+            &self.config.projects_dir,
+            &job.group,
+            &job.name,
+            &crate::transfer::Progress::default(),
+            |_| {},
+        );
+        drop(std::fs::remove_file(&job.archive));
+        match applied {
+            Ok(_) => {
+                self.set_lock_reason(&job.group, &job.name, None)?;
+                Ok(())
+            }
+            Err(err) => {
+                drop(self.set_lock_reason(&job.group, &job.name, job.previous_lock.as_deref()));
+                Err(Self::invalid(err.to_string()))
+            }
+        }
+    }
+
+    /// aborts an import, restoring the prior lock and removing the archive.
+    pub fn transfer_import_abort(&self, transfer_id: &str) -> Result<(), ManagerError> {
+        let job = self
+            .transfers
+            .lock()
+            .map_err(|err| Self::invalid(format!("transfer lock: {err}")))?
+            .remove(transfer_id)
+            .ok_or_else(|| Self::invalid("unknown transfer"))?;
+        drop(std::fs::remove_file(&job.archive));
+        self.set_lock_reason(&job.group, &job.name, job.previous_lock.as_deref())
+    }
+
+    /// begins an export: locks the source, archives it and returns the transfer id and size.
+    pub fn transfer_export_begin(
+        &self,
+        group: &str,
+        name: &str,
+    ) -> Result<ExportInfo, ManagerError> {
+        crate::project::parse_key(&format!("{group}/{name}"))
+            .map_err(|err| Self::invalid(err.to_string()))?;
+        let source = crate::project::project_path(&self.config.projects_dir, group, name);
+        if !source.is_dir() {
+            return Err(Self::invalid(format!("no such project: {group}/{name}")));
+        }
+        if let Some(reason) = self.project_lock_reason(group, name) {
+            return Err(Self::invalid(format!(
+                "project {group}/{name} is locked: {reason}"
+            )));
+        }
+        if self.project_busy(group, name)? > 0 {
+            return Err(Self::invalid(format!(
+                "project {group}/{name} has a turn in flight"
+            )));
+        }
+        self.set_lock_reason(group, name, Some("exporting handover"))?;
+        let archive = self.transfer_archive()?;
+        let built = crate::transfer::build_archive(&source, &archive, |_| {});
+        let built = match built {
+            Ok(built) => built,
+            Err(err) => {
+                drop(self.set_lock_reason(group, name, None));
+                drop(std::fs::remove_file(&archive));
+                return Err(Self::invalid(err.to_string()));
+            }
+        };
+        let bytes = std::fs::metadata(&archive)?.len();
+        let _ = built;
+        let transfer_id = uuid::Uuid::new_v4().to_string();
+        self.transfers
+            .lock()
+            .map_err(|err| Self::invalid(format!("transfer lock: {err}")))?
+            .insert(
+                transfer_id.clone(),
+                TransferJob {
+                    kind: TransferKind::Export,
+                    archive,
+                    group: group.to_owned(),
+                    name: name.to_owned(),
+                    previous_lock: None,
+                },
+            );
+        Ok(ExportInfo { transfer_id, bytes })
+    }
+
+    /// reads one base64 chunk from an export archive at `offset`.
+    pub fn transfer_export_read(
+        &self,
+        transfer_id: &str,
+        offset: u64,
+    ) -> Result<String, ManagerError> {
+        let archive = {
+            let jobs = self
+                .transfers
+                .lock()
+                .map_err(|err| Self::invalid(format!("transfer lock: {err}")))?;
+            let job = jobs
+                .get(transfer_id)
+                .ok_or_else(|| Self::invalid("unknown transfer"))?;
+            if job.kind != TransferKind::Export {
+                return Err(Self::invalid("not an export transfer"));
+            }
+            job.archive.clone()
+        };
+        let mut file = std::fs::File::open(&archive)?;
+        file.seek(SeekFrom::Start(offset))?;
+        let mut buf = vec![0_u8; crate::transfer::CHUNK_BYTES];
+        let read = file.read(&mut buf)?;
+        Ok(base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            buf.get(..read).unwrap_or_default(),
+        ))
+    }
+
+    /// finishes an export: the remote remains locked as handed back to local.
+    pub fn transfer_export_finish(&self, transfer_id: &str) -> Result<(), ManagerError> {
+        let job = self
+            .transfers
+            .lock()
+            .map_err(|err| Self::invalid(format!("transfer lock: {err}")))?
+            .remove(transfer_id)
+            .ok_or_else(|| Self::invalid("unknown transfer"))?;
+        drop(std::fs::remove_file(&job.archive));
+        self.set_lock_reason(&job.group, &job.name, Some("handed back to local"))
+    }
+
+    /// aborts an export, restoring the source lock to its previous state.
+    pub fn transfer_export_abort(&self, transfer_id: &str) -> Result<(), ManagerError> {
+        let job = self
+            .transfers
+            .lock()
+            .map_err(|err| Self::invalid(format!("transfer lock: {err}")))?
+            .remove(transfer_id)
+            .ok_or_else(|| Self::invalid("unknown transfer"))?;
+        drop(std::fs::remove_file(&job.archive));
+        self.set_lock_reason(&job.group, &job.name, job.previous_lock.as_deref())
+    }
+
+    /// aborts every staged transfer for a project, restoring the lock state before it began.
+    pub fn transfer_abort_project(&self, group: &str, name: &str) -> Result<(), ManagerError> {
+        let jobs: Vec<(String, TransferJob)> = {
+            let mut map = self
+                .transfers
+                .lock()
+                .map_err(|err| Self::invalid(format!("transfer lock: {err}")))?;
+            let mut removed = Vec::new();
+            map.retain(|id, job| {
+                if job.group == group && job.name == name {
+                    removed.push((id.clone(), job.clone()));
+                    false
+                } else {
+                    true
+                }
+            });
+            removed
+        };
+        for (_, job) in jobs {
+            drop(std::fs::remove_file(&job.archive));
+            self.set_lock_reason(&job.group, &job.name, job.previous_lock.as_deref())?;
+        }
+        Ok(())
+    }
+
     /// the shell `/term` opens on this daemon's host.
     #[must_use]
     pub fn shell(&self) -> &str {
@@ -1068,13 +1893,20 @@ impl Manager {
                 format!("not a directory: {cwd}"),
             )));
         }
-        if crate::project::containing(&self.config.projects_dir, &canonical).is_none() {
+        let Some(project) = crate::project::containing(&self.config.projects_dir, &canonical)
+        else {
             return Err(ManagerError::Rpc(RpcError::new(
                 code::INVALID_PARAMS,
                 format!(
                     "{cwd} is not a project: projects live under {}",
                     self.config.projects_dir.display()
                 ),
+            )));
+        };
+        if let Some(reason) = self.project_lock_reason(&project.group, &project.name) {
+            return Err(ManagerError::Rpc(RpcError::new(
+                code::INVALID_PARAMS,
+                format!("project {} is locked: {reason}", project.key()),
             )));
         }
         Ok(canonical)
@@ -1177,6 +2009,11 @@ impl Manager {
         if !path.is_dir() {
             return Err(crate::project::ProjectError::NotFound(format!(
                 "{group}/{name}"
+            )));
+        }
+        if let Some(reason) = self.project_lock_reason(group, name) {
+            return Err(crate::project::ProjectError::Sync(format!(
+                "project {group}/{name} is locked: {reason}"
             )));
         }
         let job_id = uuid::Uuid::new_v4().to_string();
@@ -1587,6 +2424,13 @@ impl Manager {
                     "session {session_id} is {} and cannot take a turn",
                     row.state.as_str()
                 ),
+            )));
+        }
+
+        if let Some((key, reason)) = self.project_lock_for_cwd(&row.cwd) {
+            return Err(ManagerError::Rpc(RpcError::new(
+                code::INVALID_PARAMS,
+                format!("project {key} is locked: {reason}"),
             )));
         }
 

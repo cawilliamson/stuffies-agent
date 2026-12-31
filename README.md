@@ -36,6 +36,28 @@ profile in this config file (written mode 0600); no api key environment variable
 prefill the provider's rig defaults where they exist: base url, azure api version, anthropic
 version, route `chat` and a 32768-token context limit.
 
+## project handover
+
+Local is the preferred worker. A project is either local-owned or handed over to the remote
+daemon, never both at once. `/handover [group/name]` runs a local-to-remote handover for the
+active project (or the named one); `/handback [group/name]` pulls it back to local. The
+transfer is built into the daemon protocol: the local daemon connects to the remote daemon's
+encrypted listener using the client connection settings and the device identity, stages an
+exact archive and atomically swaps it into place. No SSH or other external transport is
+involved.
+
+The archive preserves file modes (including executable and read-only bits), symlinks, empty
+directories, hidden files, `.git` and ignored files; the destination is mirrored exactly, so
+stale files are removed. Both directions stream chunks and show a progress overlay with the
+current phase, percentage, bytes and entry counts.
+
+While a project is handed over, local editing through sa is locked: turns, new sessions,
+moving sessions into it, `/term` and git updates are refused with the lock reason, and the
+project picker shows the lock. The remote side is unlocked only after the handover succeeds.
+After a handback the remote copy is locked as `handed back to local` and local is unlocked, so
+neither side can drift outside an explicit transfer. Temporary transfer locks are rolled back
+when a transfer fails.
+
 ## managed keys
 
 `/keys` opens the managed key store. Keys are `ssh` (an unencrypted OpenSSH private key) or

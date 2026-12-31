@@ -1045,6 +1045,86 @@ pub fn picker(frame: &mut Frame<'_>, app: &App) {
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
+/// draws the handover progress overlay with a progress bar.
+pub fn handover_panel(frame: &mut Frame<'_>, app: &App) {
+    let Some(handover) = &app.handover else {
+        return;
+    };
+    let screen = frame.area();
+    let width = screen
+        .width
+        .saturating_sub(8)
+        .clamp(42, 72)
+        .min(screen.width);
+    let height = 9.min(screen.height);
+    let rect = Rect {
+        x: centred(screen.x, screen.width, width),
+        y: centred(screen.y, screen.height, height),
+        width,
+        height,
+    };
+    frame.render_widget(Clear, rect);
+    let title = if handover.direction == "back" {
+        " handing back \u{00b7} remote -> local "
+    } else {
+        " handing over \u{00b7} local -> remote "
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(app::ACCENT))
+        .title(Line::from(title).style(Style::default().fg(app::ACCENT)))
+        .title_bottom(
+            Line::from(" ctrl+c quit ")
+                .style(Style::default().fg(app::FAINT))
+                .right_aligned(),
+        );
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+    let elapsed = handover.started.elapsed().as_secs();
+    let total = handover.bytes_total;
+    let done = handover.bytes_done.min(total.max(1));
+    let ratio = if total == 0 {
+        0_u16
+    } else {
+        u16::try_from(done.saturating_mul(100).checked_div(total).unwrap_or(100))
+            .unwrap_or(100)
+            .min(100)
+    };
+    let bar_width = usize::from(inner.width).saturating_sub(18).max(8);
+    let filled = bar_width
+        .saturating_mul(usize::from(ratio))
+        .checked_div(100)
+        .unwrap_or(0);
+    let bar = format!(
+        "{}{} {ratio}%",
+        "\u{2588}".repeat(filled),
+        "\u{2591}".repeat(bar_width.saturating_sub(filled))
+    );
+    let detail = if handover.files_total > 0 {
+        format!("{} / {} entries", handover.files_done, handover.files_total)
+    } else {
+        format!("{} / {} bytes", handover.bytes_done, handover.bytes_total)
+    };
+    let lines = vec![
+        Line::from(format!("  {}/{}", handover.group, handover.name))
+            .style(Style::default().fg(app::INK)),
+        Line::from(format!(
+            " {} {}… {elapsed}s",
+            busy_frame(app.spinner),
+            handover.phase
+        ))
+        .style(Style::default().fg(app::ACCENT)),
+        Line::from(format!(" {bar}")).style(Style::default().fg(app::ACCENT)),
+        Line::from(format!(" {detail}")).style(Style::default().fg(app::DIM)),
+        Line::from(Span::styled(
+            "exact sync: permissions, symlinks and all files are mirrored",
+            Style::default().fg(app::FAINT),
+        )),
+    ];
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
 /// draws the yes/no question over the interface.
 pub fn confirm_prompt(frame: &mut Frame<'_>, app: &App) {
     let Some(question) = &app.confirm else {

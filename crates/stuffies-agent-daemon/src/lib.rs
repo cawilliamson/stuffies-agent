@@ -68,6 +68,12 @@ pub struct Config {
     pub keys_path: PathBuf,
     /// where private keys are materialised for git commands.
     pub key_dir: PathBuf,
+    /// where per-project handover locks live.
+    pub handover_dir: PathBuf,
+    /// where temporary project transfer archives live.
+    pub transfer_dir: PathBuf,
+    /// the remote daemon a local daemon may hand projects to.
+    pub remote: Option<sa_core::manager::RemoteEndpoint>,
 }
 
 impl Config {
@@ -79,6 +85,21 @@ impl Config {
         let key_dir = runtime_dir.join("keys");
         let state_dir = config.state_dir();
         let daemon = &config.daemon;
+        let remote = config
+            .client
+            .remote
+            .as_deref()
+            .filter(|addr| !addr.trim().is_empty())
+            .zip(
+                config
+                    .client
+                    .daemon_key
+                    .as_deref()
+                    .filter(|key| !key.trim().is_empty()),
+            )
+            .map(|(addr, key)| sa_core::manager::RemoteEndpoint::new(addr.trim(), key.trim()));
+        let handover_dir = state_dir.join("handover");
+        let transfer_dir = state_dir.join("transfers");
         let gate = (!daemon.gate_command.trim().is_empty()).then(|| {
             sa_core::manager::Gate::new(daemon.gate_command.trim(), daemon.gate_ok.trim())
         });
@@ -108,6 +129,9 @@ impl Config {
             http_timeout_secs: daemon.http_timeout_secs.max(1),
             key_dir,
             keys_path: sa_paths::keys_path(),
+            handover_dir,
+            transfer_dir,
+            remote,
             provider_config: Some((config, path)),
         }
     }
@@ -142,6 +166,9 @@ impl Config {
             provider_config: None,
             keys_path: root.join("config").join("keys.json"),
             key_dir: root.join("run").join("keys"),
+            handover_dir: root.join("state").join("handover"),
+            transfer_dir: root.join("state").join("transfers"),
+            remote: None,
         }
     }
 }
@@ -427,6 +454,10 @@ async fn host(
         )
         .with_shell(cfg.shell.clone())
         .with_keys(keys)
+        .with_handover_dir(cfg.handover_dir.clone())
+        .with_transfer_dir(cfg.transfer_dir.clone())
+        .with_identity_path(cfg.identity_path.clone())
+        .with_remote(cfg.remote.clone())
         .with_gate(cfg.gate.clone());
     if let Some(registry) = providers {
         manager_config = manager_config.with_providers(registry);

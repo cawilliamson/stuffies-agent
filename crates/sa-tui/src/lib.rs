@@ -221,6 +221,7 @@ pub fn draw<B: ratatui::backend::Backend>(
             ui::project_form_panel(frame, app);
             ui::group_form_panel(frame, app);
             ui::clone_panel(frame, app);
+            ui::handover_panel(frame, app);
             ui::delete_confirm_panel(frame, app);
             ui::confirm_prompt(frame, app);
         })
@@ -574,8 +575,13 @@ where
                 force_draw = true;
             }
             Incoming::Frame(from, frame) => {
+                let handover_done =
+                    frame.get("method").and_then(Value::as_str) == Some("project.handover.done");
                 if let Some(client) = daemons.client(from) {
                     apply_frame(client, &mut app, from, &frame, &fallback_model).await?;
+                }
+                if handover_done {
+                    refresh_all_projects(daemons, &mut app).await;
                 }
             }
         }
@@ -882,6 +888,143 @@ async fn apply_project_action(
         _ => {}
     }
     Ok(Flow::Continue)
+}
+
+/// starts a `/handover` or `/handback` command on the local daemon.
+#[expect(
+    clippy::future_not_send,
+    reason = "the tui editor holds an rc clipboard, so this future runs on the main task and is never spawned"
+)]
+async fn start_handover_command(daemons: &mut Daemons, app: &mut App, name: &str, arg: &str) {
+    let key = if arg.is_empty() {
+        app::project_label(&app.tab().cwd)
+    } else {
+        arg.to_owned()
+    };
+    let Some((group, project_name)) = key.split_once('/') else {
+        app.tab_mut().push(
+            app::Role::Error,
+            format!("{name}: no active project or invalid project key"),
+        );
+        return;
+    };
+    if name == "/handover" && app.tab().daemon != Daemon::Local {
+        app.tab_mut().push(
+            app::Role::Error,
+            "handover starts from the local project tab".to_owned(),
+        );
+        return;
+    }
+    let result = {
+        let Some(local) = daemons.client(Daemon::Local) else {
+            app.tab_mut().push(
+                app::Role::Error,
+                "the local daemon is not attached".to_owned(),
+            );
+            return;
+        };
+        rpc(
+            local,
+            if name == "/handover" {
+                "project.handover"
+            } else {
+                "project.handback"
+            },
+            json!({"group": group, "name": project_name}),
+        )
+        .await
+    };
+    match result {
+        Ok(started) => {
+            let job_id = started
+                .get("job_id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            app.handover = Some(app::HandoverProgress::new(
+                job_id,
+                group,
+                project_name,
+                if name == "/handover" { "over" } else { "back" },
+                crate::clock::now(),
+            ));
+            app.touch();
+        }
+        Err(err) => app.tab_mut().push(app::Role::Error, err),
+    }
+}
+
+/// handles handover progress notifications, returning whether the frame was one.
+fn handover_frame(app: &mut App, method: &str, frame: &Value) -> bool {
+    let job = frame
+        .pointer("/params/job_id")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    match method {
+        "project.handover" => {
+            if let Some(handover) = app.handover.as_mut().filter(|h| h.job_id == job) {
+                let fields = [
+                    ("/params/phase", &mut handover.phase as &mut String),
+                    ("/params/direction", &mut handover.direction),
+                    ("/params/group", &mut handover.group),
+                    ("/params/name", &mut handover.name),
+                ];
+                for (path, target) in fields {
+                    if let Some(value) = frame.pointer(path).and_then(Value::as_str) {
+                        target.clone_from(&value.to_owned());
+                    }
+                }
+                if let Some(value) = frame.pointer("/params/bytes_done").and_then(Value::as_u64) {
+                    handover.bytes_done = value;
+                }
+                if let Some(value) = frame.pointer("/params/bytes_total").and_then(Value::as_u64) {
+                    handover.bytes_total = value;
+                }
+                if let Some(value) = frame.pointer("/params/files_done").and_then(Value::as_u64) {
+                    handover.files_done = value;
+                }
+                if let Some(value) = frame.pointer("/params/files_total").and_then(Value::as_u64) {
+                    handover.files_total = value;
+                }
+                app.touch();
+            }
+        }
+        "project.handover.done" => {
+            if let Some(finished) = app
+                .handover
+                .take()
+                .filter(|handover| handover.job_id == job)
+            {
+                let action = if finished.direction == "back" {
+                    "handed back to local"
+                } else {
+                    "handed over to remote"
+                };
+                app.tab_mut().push(
+                    app::Role::System,
+                    format!("project {action}: {}/{}", finished.group, finished.name),
+                );
+                app.touch();
+            }
+        }
+        "project.handover.error" => {
+            if app
+                .handover
+                .take()
+                .is_some_and(|handover| handover.job_id == job)
+            {
+                let error = frame
+                    .pointer("/params/error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("handover failed");
+                app.tab_mut()
+                    .push(app::Role::Error, format!("handover failed: {error}"));
+                app.touch();
+            }
+        }
+        _ => return false,
+    }
+    true
 }
 
 /// reads a key list response into the app's shape.
@@ -1547,7 +1690,15 @@ async fn apply_action(
             }
         }
         Action::Command(command) => {
-            if command.trim() == "/project" {
+            let trimmed = command.trim();
+            let (name, arg) = trimmed
+                .split_once(' ')
+                .map_or((trimmed, ""), |(head, tail)| (head, tail.trim()));
+            if matches!(name, "/handover" | "/handback") {
+                start_handover_command(daemons, app, name, arg).await;
+                return Ok(Flow::Continue);
+            }
+            if trimmed == "/project" {
                 refresh_all_projects(daemons, app).await;
                 app.open_group_picker();
                 return Ok(Flow::Continue);
@@ -1665,6 +1816,15 @@ async fn list_projects(
                         path: project.get("path").and_then(Value::as_str)?.to_owned(),
                         files: project.get("files").and_then(Value::as_u64).unwrap_or(0),
                         folders: project.get("folders").and_then(Value::as_u64).unwrap_or(0),
+                        locked: project
+                            .get("locked")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                        lock_reason: project
+                            .get("lock_reason")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned(),
                     })
                 })
                 .collect()
@@ -3862,6 +4022,9 @@ async fn apply_frame(
         .get("method")
         .and_then(Value::as_str)
         .unwrap_or_default();
+    if handover_frame(app, method, frame) {
+        return Ok(());
+    }
     match method {
         "event" => {
             let sid = frame

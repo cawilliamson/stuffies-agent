@@ -164,7 +164,18 @@ impl Dispatcher {
             "project.delete" => self.project_delete(&params),
             "project.group.add" => self.project_group_add(&params),
             "project.group.delete" => self.project_group_delete(&params),
+            "project.handback" => self.project_handback(conn, &params),
+            "project.handover" => self.project_handover(conn, &params),
             "project.list" => self.project_list(),
+            "project.transfer.abort" => self.project_transfer_abort(&params),
+            "project.transfer.export.abort" => self.project_transfer_export_abort(&params),
+            "project.transfer.export.begin" => self.project_transfer_export_begin(&params),
+            "project.transfer.export.finish" => self.project_transfer_export_finish(&params),
+            "project.transfer.export.read" => self.project_transfer_export_read(&params),
+            "project.transfer.import.abort" => self.project_transfer_import_abort(&params),
+            "project.transfer.import.begin" => self.project_transfer_import_begin(&params),
+            "project.transfer.import.finish" => self.project_transfer_import_finish(&params),
+            "project.transfer.import.write" => self.project_transfer_import_write(&params),
             "project.update" => self.project_update(conn, &params),
             "provider.activate" => self.provider_activate(&params),
             "provider.delete" => self.provider_delete(&params),
@@ -408,6 +419,14 @@ impl Dispatcher {
     fn term_open(&self, conn: &ConnState, params: &Value) -> Result<Value, RpcError> {
         let (cols, rows) = term::size(params);
         let cwd = params.get("cwd").and_then(Value::as_str);
+        if let Some(cwd) = cwd {
+            if let Some((key, reason)) = self.manager.project_lock_for_cwd(cwd) {
+                return Err(RpcError::new(
+                    code::INVALID_PARAMS,
+                    format!("project {key} is locked: {reason}"),
+                ));
+            }
+        }
         let id = self
             .terms
             .open(conn.conn(), cwd, cols, rows)
@@ -582,6 +601,9 @@ impl Dispatcher {
             .into_iter()
             .map(|project| {
                 let (files, folders) = crate::project::count_entries(&project.path);
+                let lock_reason = self
+                    .manager
+                    .project_lock_reason(&project.group, &project.name);
                 json!({
                     "group": project.group,
                     "name": project.name,
@@ -589,6 +611,8 @@ impl Dispatcher {
                     "key": project.key(),
                     "files": files,
                     "folders": folders,
+                    "locked": lock_reason.is_some(),
+                    "lock_reason": lock_reason,
                 })
             })
             .collect();
@@ -732,6 +756,107 @@ impl Dispatcher {
             .start_verify_provider(conn.conn(), profile)
             .map_err(Self::provider_error)?;
         Ok(json!({"job_id": job_id}))
+    }
+
+    fn project_handover(&self, conn: &ConnState, params: &Value) -> Result<Value, RpcError> {
+        let group = string_field(params, "group")?;
+        let name = string_field(params, "name")?;
+        let job_id = self
+            .manager
+            .start_handover(conn.conn(), &group, &name)
+            .map_err(crate::manager::ManagerError::into_rpc)?;
+        Ok(json!({"job_id": job_id}))
+    }
+
+    fn project_handback(&self, conn: &ConnState, params: &Value) -> Result<Value, RpcError> {
+        let group = string_field(params, "group")?;
+        let name = string_field(params, "name")?;
+        let job_id = self
+            .manager
+            .start_handback(conn.conn(), &group, &name)
+            .map_err(crate::manager::ManagerError::into_rpc)?;
+        Ok(json!({"job_id": job_id}))
+    }
+
+    fn project_transfer_import_begin(&self, params: &Value) -> Result<Value, RpcError> {
+        let group = string_field(params, "group")?;
+        let name = string_field(params, "name")?;
+        let transfer_id = self
+            .manager
+            .transfer_import_begin(&group, &name)
+            .map_err(crate::manager::ManagerError::into_rpc)?;
+        Ok(json!({"transfer_id": transfer_id}))
+    }
+
+    fn project_transfer_import_write(&self, params: &Value) -> Result<Value, RpcError> {
+        let transfer_id = string_field(params, "transfer_id")?;
+        let data = string_field(params, "data")?;
+        let received = self
+            .manager
+            .transfer_import_write(&transfer_id, &data)
+            .map_err(crate::manager::ManagerError::into_rpc)?;
+        Ok(json!({"received": received}))
+    }
+
+    fn project_transfer_import_finish(&self, params: &Value) -> Result<Value, RpcError> {
+        let transfer_id = string_field(params, "transfer_id")?;
+        self.manager
+            .transfer_import_finish(&transfer_id)
+            .map_err(crate::manager::ManagerError::into_rpc)?;
+        Ok(json!({}))
+    }
+
+    fn project_transfer_import_abort(&self, params: &Value) -> Result<Value, RpcError> {
+        let transfer_id = string_field(params, "transfer_id")?;
+        self.manager
+            .transfer_import_abort(&transfer_id)
+            .map_err(crate::manager::ManagerError::into_rpc)?;
+        Ok(json!({}))
+    }
+
+    fn project_transfer_abort(&self, params: &Value) -> Result<Value, RpcError> {
+        let group = string_field(params, "group")?;
+        let name = string_field(params, "name")?;
+        self.manager
+            .transfer_abort_project(&group, &name)
+            .map_err(crate::manager::ManagerError::into_rpc)?;
+        Ok(json!({}))
+    }
+
+    fn project_transfer_export_begin(&self, params: &Value) -> Result<Value, RpcError> {
+        let group = string_field(params, "group")?;
+        let name = string_field(params, "name")?;
+        let info = self
+            .manager
+            .transfer_export_begin(&group, &name)
+            .map_err(crate::manager::ManagerError::into_rpc)?;
+        Ok(json!(info))
+    }
+
+    fn project_transfer_export_read(&self, params: &Value) -> Result<Value, RpcError> {
+        let transfer_id = string_field(params, "transfer_id")?;
+        let offset = params.get("offset").and_then(Value::as_u64).unwrap_or(0);
+        let data = self
+            .manager
+            .transfer_export_read(&transfer_id, offset)
+            .map_err(crate::manager::ManagerError::into_rpc)?;
+        Ok(json!({"data": data}))
+    }
+
+    fn project_transfer_export_finish(&self, params: &Value) -> Result<Value, RpcError> {
+        let transfer_id = string_field(params, "transfer_id")?;
+        self.manager
+            .transfer_export_finish(&transfer_id)
+            .map_err(crate::manager::ManagerError::into_rpc)?;
+        Ok(json!({}))
+    }
+
+    fn project_transfer_export_abort(&self, params: &Value) -> Result<Value, RpcError> {
+        let transfer_id = string_field(params, "transfer_id")?;
+        self.manager
+            .transfer_export_abort(&transfer_id)
+            .map_err(crate::manager::ManagerError::into_rpc)?;
+        Ok(json!({}))
     }
 
     fn project_group_delete(&self, params: &Value) -> Result<Value, RpcError> {
