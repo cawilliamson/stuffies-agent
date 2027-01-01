@@ -998,19 +998,22 @@ pub fn picker(frame: &mut Frame<'_>, app: &App) {
         .title_bottom(
             Line::from(match picker.kind {
                 app::PickerKind::Project => {
-                    " enter select \u{00b7} d delete \u{00b7} c create group \u{00b7} esc back "
+                    " enter select \u{00b7} k keys \u{00b7} d delete \u{00b7} c create group \u{00b7} esc back "
                 }
                 app::PickerKind::Group => {
-                    " enter select \u{00b7} d delete \u{00b7} c create group \u{00b7} esc close "
+                    " enter select \u{00b7} k keys \u{00b7} d delete \u{00b7} c create group \u{00b7} esc close "
                 }
                 app::PickerKind::Provider => {
                     " enter edit \u{00b7} a activate \u{00b7} n new \u{00b7} d delete \u{00b7} esc close "
                 }
-                app::PickerKind::ProviderSelect => {
+                app::PickerKind::ProviderSelect | app::PickerKind::KeyKind => {
                     " enter choose \u{00b7} esc back "
                 }
                 app::PickerKind::Key => {
                     " enter edit \u{00b7} n new \u{00b7} d delete \u{00b7} esc close "
+                }
+                app::PickerKind::KeySelect => {
+                    " enter toggle \u{00b7} esc back "
                 }
                 _ => " enter select \u{00b7} esc close ",
             })
@@ -1278,7 +1281,24 @@ pub fn key_form_panel(frame: &mut Frame<'_>, app: &App) {
         .saturating_sub(8)
         .clamp(40, 88)
         .min(screen.width);
-    let height = 11.min(screen.height);
+    let key_lines: Vec<String> = if form.key.is_empty() {
+        if form.editing.is_empty() {
+            vec![String::new()]
+        } else {
+            vec!["(leave blank to keep)".to_owned()]
+        }
+    } else {
+        form.key.lines().map(str::to_owned).collect()
+    };
+    let shown = key_lines.len().clamp(1, 8);
+    let hidden = key_lines.len().saturating_sub(shown);
+    let body_rows = 2_usize
+        .saturating_add(shown)
+        .saturating_add(usize::from(hidden > 0))
+        .saturating_add(2);
+    let height = u16::try_from(body_rows.saturating_add(2))
+        .unwrap_or(u16::MAX)
+        .min(screen.height);
     let rect = Rect {
         x: centred(screen.x, screen.width, width),
         y: centred(screen.y, screen.height, height),
@@ -1313,17 +1333,28 @@ pub fn key_form_panel(frame: &mut Frame<'_>, app: &App) {
     } else {
         form.editing.as_str()
     };
-    let path = if form.path.is_empty() && !form.editing.is_empty() {
-        "(leave blank to keep)".to_owned()
+    let key_focused = form.field == 2;
+    let key_style = if key_focused {
+        Style::default().fg(app::ACCENT)
     } else {
-        form.path.clone()
+        Style::default().fg(app::INK)
     };
     let mut lines = vec![
         field(0, "name", name),
-        field(1, "kind (ssh/gpg)", &form.kind),
-        field(2, "scope (global/group:x/project:x/y)", &form.scope),
-        field(3, "key file", &path),
+        field(1, "kind \u{25be}", &form.kind),
     ];
+    let first = key_lines.first().map_or("", String::as_str);
+    let mark = if key_focused { "\u{25b8} " } else { "  " };
+    lines.push(Line::from(format!("{mark}key: {first}")).style(key_style));
+    for line in key_lines.iter().skip(1).take(shown.saturating_sub(1)) {
+        lines.push(Line::from(format!("   {line}")).style(key_style));
+    }
+    if hidden > 0 {
+        lines.push(
+            Line::from(format!("   \u{2026} {hidden} more line(s)"))
+                .style(Style::default().fg(app::FAINT)),
+        );
+    }
     if let Some(error) = &form.error {
         lines.push(Line::from(Span::styled(
             error.clone(),
@@ -1333,7 +1364,7 @@ pub fn key_form_panel(frame: &mut Frame<'_>, app: &App) {
         lines.push(Line::from(""));
     }
     lines.push(Line::from(Span::styled(
-        "tab next \u{00b7} enter save \u{00b7} esc back",
+        "tab next \u{00b7} shift+enter newline \u{00b7} enter save \u{00b7} esc back",
         Style::default().fg(app::FAINT),
     )));
     frame.render_widget(Paragraph::new(lines), inner);

@@ -1,7 +1,7 @@
-//! managed signing and push keys, scoped to the global config, a project group or one
-//! project, and materialised on demand for git commands on a daemon host.
+//! managed signing and push keys. keys live in one global store and are selected for a
+//! project group or one project, then materialised on demand for git commands on a daemon.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
@@ -65,8 +65,6 @@ pub struct KeyEntry {
     pub name: String,
     /// ssh or gpg.
     pub kind: KeyKind,
-    /// `global`, `group:<group>` or `project:<group>/<name>`.
-    pub scope: String,
     /// the private key text as imported.
     pub private_key: String,
     /// the fingerprint computed when the key was validated.
@@ -78,7 +76,6 @@ impl Default for KeyEntry {
         Self {
             name: String::new(),
             kind: KeyKind::Ssh,
-            scope: "global".to_owned(),
             private_key: String::new(),
             fingerprint: String::new(),
         }
@@ -93,30 +90,21 @@ pub struct KeySummary {
     pub name: String,
     /// ssh or gpg.
     pub kind: KeyKind,
-    /// `global`, `group:<group>` or `project:<group>/<name>`.
-    pub scope: String,
     /// the fingerprint computed when the key was validated.
     pub fingerprint: String,
+    /// the group and project scopes this key is selected for, sorted.
+    pub scopes: Vec<String>,
 }
 
-impl From<&KeyEntry> for KeySummary {
-    fn from(entry: &KeyEntry) -> Self {
-        Self {
-            name: entry.name.clone(),
-            kind: entry.kind,
-            scope: entry.scope.clone(),
-            fingerprint: entry.fingerprint.clone(),
-        }
-    }
-}
-
-/// the key store file shape.
+/// the key store file shape, also the snapshot synced between daemons.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 #[non_exhaustive]
 pub struct KeysConfig {
     /// every configured key, sorted by name.
     pub keys: Vec<KeyEntry>,
+    /// key names selected per scope, keyed by `group:<group>` or `project:<group>/<name>`.
+    pub scopes: BTreeMap<String, Vec<String>>,
 }
 
 impl KeysConfig {
@@ -146,6 +134,23 @@ impl KeysConfig {
         }
         std::fs::rename(&temp, path)?;
         Ok(())
+    }
+
+    fn summaries(&self) -> Vec<KeySummary> {
+        self.keys
+            .iter()
+            .map(|entry| KeySummary {
+                name: entry.name.clone(),
+                kind: entry.kind,
+                fingerprint: entry.fingerprint.clone(),
+                scopes: self
+                    .scopes
+                    .iter()
+                    .filter(|(_, names)| names.iter().any(|name| name == &entry.name))
+                    .map(|(scope, _)| scope.clone())
+                    .collect(),
+            })
+            .collect()
     }
 }
 
@@ -192,23 +197,22 @@ impl KeyStore {
             .config
             .lock()
             .map_err(|err| KeyError::Invalid(format!("key store lock: {err}")))?;
-        Ok(config.keys.iter().map(KeySummary::from).collect())
+        Ok(config.summaries())
     }
 
-    /// exports the full entries for syncing to another daemon.
-    pub fn export(&self) -> Result<Vec<KeyEntry>, KeyError> {
+    /// exports the full snapshot for syncing to another daemon.
+    pub fn export(&self) -> Result<KeysConfig, KeyError> {
         let config = self
             .config
             .lock()
             .map_err(|err| KeyError::Invalid(format!("key store lock: {err}")))?;
-        Ok(config.keys.clone())
+        Ok(config.clone())
     }
 
     /// adds or replaces a key. an existing key's material is kept when `private_key` is
-    /// empty and the kind is unchanged, so an edit can change scope without re-importing.
+    /// empty and the kind is unchanged, so an edit can change name or kind without re-importing.
     pub fn add(&self, mut entry: KeyEntry) -> Result<Vec<KeySummary>, KeyError> {
         entry.name = validate_name(&entry.name)?;
-        entry.scope = canonical_scope(&entry.scope)?;
         let mut config = self
             .config
             .lock()
@@ -247,10 +251,10 @@ impl KeyStore {
             .keys
             .sort_by(|left, right| left.name.cmp(&right.name));
         self.save_file(&config)?;
-        Ok(config.keys.iter().map(KeySummary::from).collect())
+        Ok(config.summaries())
     }
 
-    /// removes the key named `name`.
+    /// removes the key named `name` and its selection everywhere.
     pub fn delete(&self, name: &str) -> Result<Vec<KeySummary>, KeyError> {
         let name = name.trim();
         let mut config = self
@@ -262,16 +266,48 @@ impl KeyStore {
         if config.keys.len() == before {
             return Err(KeyError::Invalid(format!("no such key: {name}")));
         }
+        for names in config.scopes.values_mut() {
+            names.retain(|selected| selected != name);
+        }
+        config.scopes.retain(|_, names| !names.is_empty());
         self.save_file(&config)?;
-        Ok(config.keys.iter().map(KeySummary::from).collect())
+        Ok(config.summaries())
+    }
+
+    /// replaces the selection for one group or project scope.
+    pub fn select(&self, scope: &str, names: Vec<String>) -> Result<Vec<KeySummary>, KeyError> {
+        let scope = canonical_scope(scope)?;
+        let mut names: Vec<String> = names
+            .into_iter()
+            .map(|name| name.trim().to_owned())
+            .filter(|name| !name.is_empty())
+            .collect();
+        names.sort();
+        names.dedup();
+        let mut config = self
+            .config
+            .lock()
+            .map_err(|err| KeyError::Invalid(format!("key store lock: {err}")))?;
+        for name in &names {
+            if !config.keys.iter().any(|key| &key.name == name) {
+                return Err(KeyError::Invalid(format!("no such key: {name}")));
+            }
+        }
+        if names.is_empty() {
+            config.scopes.remove(&scope);
+        } else {
+            config.scopes.insert(scope, names);
+        }
+        self.save_file(&config)?;
+        Ok(config.summaries())
     }
 
     /// replaces the store with a validated snapshot, as when one daemon syncs keys to
     /// another.
-    pub fn sync(&self, entries: Vec<KeyEntry>) -> Result<Vec<KeySummary>, KeyError> {
-        let mut keys = Vec::with_capacity(entries.len());
+    pub fn sync(&self, snapshot: KeysConfig) -> Result<Vec<KeySummary>, KeyError> {
+        let mut keys = Vec::with_capacity(snapshot.keys.len());
         let mut seen = HashSet::new();
-        for mut entry in entries {
+        for mut entry in snapshot.keys {
             entry.name = validate_name(&entry.name)?;
             if !seen.insert(entry.name.clone()) {
                 return Err(KeyError::Invalid(format!(
@@ -279,19 +315,34 @@ impl KeyStore {
                     entry.name
                 )));
             }
-            entry.scope = canonical_scope(&entry.scope)?;
             entry.fingerprint = validate_material(entry.kind, &entry.private_key)?;
             keys.push(entry);
         }
         keys.sort_by(|left, right| left.name.cmp(&right.name));
-        let config = KeysConfig { keys };
+        let mut scopes = BTreeMap::new();
+        for (raw_scope, mut names) in snapshot.scopes {
+            let scope = canonical_scope(&raw_scope)?;
+            names.sort();
+            names.dedup();
+            for name in &names {
+                if !seen.contains(name) {
+                    return Err(KeyError::Invalid(format!(
+                        "scope {scope} names unknown key: {name}"
+                    )));
+                }
+            }
+            if !names.is_empty() {
+                scopes.insert(scope, names);
+            }
+        }
+        let config = KeysConfig { keys, scopes };
         let mut guard = self
             .config
             .lock()
             .map_err(|err| KeyError::Invalid(format!("key store lock: {err}")))?;
         self.save_file(&config)?;
         *guard = config.clone();
-        Ok(config.keys.iter().map(KeySummary::from).collect())
+        Ok(config.summaries())
     }
 
     fn save_file(&self, config: &KeysConfig) -> Result<(), KeyError> {
@@ -301,8 +352,8 @@ impl KeyStore {
         Ok(())
     }
 
-    /// the git environment for a project, materialising each applicable key under the
-    /// runtime key directory. project keys win over group keys, which win over global keys.
+    /// the git environment for a project, materialising each selected key under the
+    /// runtime key directory. project selections win over group selections.
     pub fn git_env(
         &self,
         workspace: &Path,
@@ -313,17 +364,36 @@ impl KeyStore {
             .lock()
             .map_err(|err| KeyError::Invalid(format!("key store lock: {err}")))?
             .clone();
-        if config.keys.is_empty() {
+        if config.keys.is_empty() || config.scopes.is_empty() {
             return Ok(Vec::new());
         }
         let project = crate::project::containing(projects_dir, workspace);
-        let mut applicable: Vec<(u8, &KeyEntry)> = config
-            .keys
-            .iter()
-            .filter_map(|entry| {
-                scope_rank(&entry.scope, project.as_ref()).map(|rank| (rank, entry))
-            })
-            .collect();
+        let mut applicable: Vec<(u8, &KeyEntry)> = Vec::new();
+        let Some(project) = project.as_ref() else {
+            return Ok(Vec::new());
+        };
+        for entry in &config.keys {
+            let project_scope = format!("project:{}", project.key());
+            let group_scope = format!("group:{}", project.group);
+            let rank = if config
+                .scopes
+                .get(&project_scope)
+                .is_some_and(|names| names.iter().any(|name| name == &entry.name))
+            {
+                Some(1_u8)
+            } else if config
+                .scopes
+                .get(&group_scope)
+                .is_some_and(|names| names.iter().any(|name| name == &entry.name))
+            {
+                Some(2_u8)
+            } else {
+                None
+            };
+            if let Some(rank) = rank {
+                applicable.push((rank, entry));
+            }
+        }
         applicable.sort_by(|left, right| {
             left.0
                 .cmp(&right.0)
@@ -440,16 +510,13 @@ fn validate_name(raw: &str) -> Result<String, KeyError> {
 
 fn canonical_scope(raw: &str) -> Result<String, KeyError> {
     let raw = raw.trim();
-    if raw == "global" {
-        return Ok("global".to_owned());
-    }
     if let Some(group) = raw.strip_prefix("group:") {
         let group = group.trim();
         if valid_component(group) {
             return Ok(format!("group:{group}"));
         }
         return Err(KeyError::Invalid(format!(
-            "invalid group scope {raw:?}: expected group:<name>"
+            "invalid group scope {raw:?}: expected group:<group>"
         )));
     }
     if let Some(key) = raw.strip_prefix("project:") {
@@ -461,7 +528,7 @@ fn canonical_scope(raw: &str) -> Result<String, KeyError> {
         return Ok(format!("project:{group}/{name}"));
     }
     Err(KeyError::Invalid(format!(
-        "invalid key scope {raw:?}: expected global, group:<name> or project:<group>/<name>"
+        "invalid key scope {raw:?}: expected group:<group> or project:<group>/<name>"
     )))
 }
 
@@ -472,23 +539,6 @@ fn valid_component(part: &str) -> bool {
         && !part
             .chars()
             .any(|ch| matches!(ch, '/' | '\\' | '\0') || ch.is_control())
-}
-
-fn scope_rank(scope: &str, project: Option<&crate::project::Project>) -> Option<u8> {
-    match scope {
-        "global" => Some(3),
-        _ if scope.starts_with("group:") => {
-            let group = scope.strip_prefix("group:")?;
-            let project = project?;
-            (project.group == group).then_some(2)
-        }
-        _ if scope.starts_with("project:") => {
-            let key = scope.strip_prefix("project:")?;
-            let project = project?;
-            (project.key() == key).then_some(1)
-        }
-        _ => None,
-    }
 }
 
 fn validate_material(kind: KeyKind, private_key: &str) -> Result<String, KeyError> {

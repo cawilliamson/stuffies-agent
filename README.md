@@ -76,13 +76,19 @@ a project by handover and loses it again on handback.
 
 ## managed keys
 
-`/keys` opens the managed key store. Keys are `ssh` (an unencrypted OpenSSH private key) or
-`gpg` (an ASCII-armoured private key), and are scoped as `global`, `group:<group>` or
-`project:<group>/<name>`. Precedence is project, then group, then global. The key form takes a
-path to the private key file on the client host; the daemon reads and validates the material
-(`ssh-keygen`/`gpg`), rejects passphrase-protected keys, stores the fingerprint, and keeps the
-key in `$XDG_CONFIG_HOME/stuffies-agent/keys.json` with mode 0600. Private material is never
-returned by `key.list`; `key.export` is only used for node sync.
+`/keys` opens the global managed key store. Keys are `ssh` (an unencrypted OpenSSH private key)
+or `gpg` (an ASCII-armoured private key), and are selected for a group or project rather than
+being owned by it: the form has a dropdown for the kind and a multiline key box that takes
+either pasted key material or a path to the private key file on the client host. The daemon
+reads and validates the material (`ssh-keygen`/`gpg`), rejects
+passphrase-protected keys, stores the fingerprint, and keeps the key in
+`$XDG_CONFIG_HOME/stuffies-agent/keys.json` with mode 0600. Private material is never returned
+by `key.list`; `key.export` is only used for node sync.
+
+In the group or project picker, `k` opens a selection list for that scope and `enter` toggles
+the highlighted key on or off. Project selections take precedence over group selections; the
+selected keys are unioned and materialised in project-then-group order, with a key selected at
+both levels materialised once. Selections sync with the key snapshot to every attached daemon.
 
 Applicable keys are materialised under the daemon's runtime key directory (mode 0700, private
 files 0600) when a shell or terminal starts and are passed to git through the environment,
@@ -180,8 +186,14 @@ when the tab already has a conversation. Checking into a project starts a backgr
 and fast-forward in a timed `git` tool call; the project opens immediately while pending local
 changes, a diverged branch or an unavailable remote leave the worktree untouched and the
 result appears under the tool call when it finishes. Working on another node is explicit
-handover: `/handover` copies the local project there and locks the local copy, and `/handback`
-brings it back; `ctrl+h` toggles between handover and handback for the active tab.
+handover: `/handover` copies the local project there and locks the local copy, then opens the
+remote tab for that project so `/goal` can keep it working there; `/handback` brings the remote
+copy back in the morning, removes the remote copy and returns the view to a local tab; `ctrl+h`
+toggles between handover and handback for the active tab.
+
+`/goal <text>` sets the goal for the active tab's session and starts the first turn;
+`/goal status` reports the goal loop and `/goal stop` closes it. The daemon owns the loop, so
+closing the window or handing over leaves it running on the host that has the project.
 
 `/project` opens the local group list, with a `+ create group` row even when the list is empty
 (pressing `c` does the same). Picking a group shows that group's projects with an `+ add new

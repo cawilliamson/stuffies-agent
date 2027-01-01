@@ -12,7 +12,7 @@ use std::process::Command;
 use std::sync::Arc;
 
 use sa_core::dispatcher::{ConnState, Dispatcher};
-use sa_core::keys::{KeyEntry, KeyKind, KeyStore};
+use sa_core::keys::{KeyEntry, KeyKind, KeyStore, KeysConfig};
 use sa_core::llm::Provider;
 use sa_core::manager::{Manager, ManagerConfig};
 use sa_core::store::Store;
@@ -69,11 +69,10 @@ fn gpg_key(dir: &Path) -> String {
     String::from_utf8(exported.stdout).expect("armored key")
 }
 
-fn entry(name: &str, kind: KeyKind, scope: &str, private_key: &str) -> KeyEntry {
+fn entry(name: &str, kind: KeyKind, private_key: &str) -> KeyEntry {
     let mut entry = KeyEntry::default();
     entry.name = name.to_owned();
     entry.kind = kind;
-    entry.scope = scope.to_owned();
     entry.private_key = private_key.to_owned();
     entry
 }
@@ -83,17 +82,18 @@ fn env_map(env: &[(String, String)]) -> HashMap<String, String> {
 }
 
 #[test]
-fn keys_are_validated_stored_and_scoped() {
+fn keys_are_validated_stored_and_selected_by_scope() {
     let dir = tempfile::tempdir().expect("tempdir");
     let store =
         KeyStore::open(dir.path().join("keys.json"), dir.path().join("run/keys")).expect("open");
     let private = ssh_key(dir.path());
     let added = store
-        .add(entry("global-ssh", KeyKind::Ssh, "global", &private))
+        .add(entry("global-ssh", KeyKind::Ssh, &private))
         .expect("add");
     assert_eq!(added.len(), 1);
     assert_eq!(added[0].name, "global-ssh");
     assert!(added[0].fingerprint.starts_with("SHA256:"), "{added:?}");
+    assert_eq!(added[0].scopes, Vec::<String>::new());
     let json = serde_json::to_string(&added).expect("json");
     assert!(!json.contains("PRIVATE KEY"), "{json}");
 
@@ -105,39 +105,40 @@ fn keys_are_validated_stored_and_scoped() {
     assert_eq!(mode, 0o600, "the key store is private");
 
     let exported = store.export().expect("export");
-    assert_eq!(exported.len(), 1);
-    assert_eq!(exported[0].private_key, private);
+    assert_eq!(exported.keys.len(), 1);
+    assert_eq!(exported.keys[0].private_key, private);
 
-    // changing scope without retyping the key keeps the stored material and fingerprint.
-    let updated = store
-        .add(entry("global-ssh", KeyKind::Ssh, "group:work", ""))
-        .expect("update");
-    assert_eq!(updated[0].scope, "group:work");
-    assert_eq!(updated[0].fingerprint, added[0].fingerprint);
+    // a key is selected at group or project level; changing scope needs no new material.
+    let selected = store
+        .select("group:work", vec!["global-ssh".to_owned()])
+        .expect("select");
+    assert_eq!(selected[0].scopes, vec!["group:work".to_owned()]);
+    assert_eq!(selected[0].fingerprint, added[0].fingerprint);
 
     let bad_scope = store
-        .add(entry("bad", KeyKind::Ssh, "team:work", &private))
+        .select("team:work", vec!["global-ssh".to_owned()])
         .expect_err("bad scope refused");
     assert!(bad_scope.to_string().contains("scope"), "{bad_scope}");
     let bad_key = store
-        .add(entry(
-            "bad-key",
-            KeyKind::Ssh,
-            "global",
-            "not a private key",
-        ))
+        .select("group:work", vec!["missing".to_owned()])
+        .expect_err("unknown key refused");
+    assert!(bad_key.to_string().contains("missing"), "{bad_key}");
+    let bad_material = store
+        .add(entry("bad-key", KeyKind::Ssh, "not a private key"))
         .expect_err("bad key refused");
     assert!(
-        bad_key.to_string().contains("ssh key rejected"),
-        "{bad_key}"
+        bad_material.to_string().contains("ssh key rejected"),
+        "{bad_material}"
     );
 
-    let synced = store
-        .sync(vec![
-            entry("one", KeyKind::Ssh, "global", &private),
-            entry("two", KeyKind::Ssh, "project:work/demo", &private),
-        ])
-        .expect("sync");
+    let mut snapshot = KeysConfig::default();
+    snapshot.keys = vec![
+        entry("one", KeyKind::Ssh, &private),
+        entry("two", KeyKind::Ssh, &private),
+    ];
+    snapshot.scopes =
+        std::iter::once(("project:work/demo".to_owned(), vec!["two".to_owned()])).collect();
+    let synced = store.sync(snapshot).expect("sync");
     assert_eq!(
         synced
             .iter()
@@ -145,13 +146,15 @@ fn keys_are_validated_stored_and_scoped() {
             .collect::<Vec<_>>(),
         ["one", "two"]
     );
-    let deleted = store.delete("one").expect("delete");
+    assert_eq!(synced[1].scopes, vec!["project:work/demo".to_owned()]);
+    let deleted = store.delete("two").expect("delete");
     assert_eq!(deleted.len(), 1);
-    assert_eq!(store.list().expect("list").len(), 1);
+    assert_eq!(store.list().expect("list")[0].scopes, Vec::<String>::new());
+    assert_eq!(store.export().expect("export").scopes.len(), 0);
 }
 
 #[test]
-fn keys_flow_from_project_to_group_to_global_for_git() {
+fn keys_selected_for_project_and_group_flow_to_git() {
     let dir = tempfile::tempdir().expect("tempdir");
     let projects = dir.path().join("projects");
     let project = projects.join("work/demo");
@@ -160,29 +163,33 @@ fn keys_flow_from_project_to_group_to_global_for_git() {
     std::fs::create_dir_all(&other).expect("other dirs");
     let store =
         KeyStore::open(dir.path().join("keys.json"), dir.path().join("run/keys")).expect("open");
-    let global = ssh_key(dir.path());
+    let unused = ssh_key(dir.path());
     let group = ssh_key(dir.path());
     let project_key = ssh_key(dir.path());
     store
-        .add(entry("global", KeyKind::Ssh, "global", &global))
-        .expect("global");
+        .add(entry("unused", KeyKind::Ssh, &unused))
+        .expect("unused");
     store
-        .add(entry("group", KeyKind::Ssh, "group:work", &group))
+        .add(entry("group", KeyKind::Ssh, &group))
         .expect("group");
     store
-        .add(entry(
-            "project",
-            KeyKind::Ssh,
-            "project:work/demo",
-            &project_key,
-        ))
+        .add(entry("project", KeyKind::Ssh, &project_key))
         .expect("project");
+    store
+        .select("group:work", vec!["group".to_owned()])
+        .expect("select group");
+    store
+        .select("project:work/demo", vec!["project".to_owned()])
+        .expect("select project");
 
     let env = env_map(&store.git_env(&project, &projects).expect("git env"));
     let command = env.get("GIT_SSH_COMMAND").expect("ssh command");
     assert!(command.contains("IdentitiesOnly=yes"), "{command}");
     assert!(command.contains("IdentityAgent=none"), "{command}");
-    assert!(command.matches("-i ").count() == 3, "{command}");
+    assert!(command.matches("-i ").count() == 2, "{command}");
+    assert!(command.contains("ssh-project"), "{command}");
+    assert!(command.contains("ssh-group"), "{command}");
+    assert!(!command.contains("ssh-unused"), "{command}");
     assert_eq!(env.get("GIT_CONFIG_COUNT"), Some(&"4".to_owned()));
     assert_eq!(
         env.get("GIT_CONFIG_KEY_0").map(String::as_str),
@@ -223,10 +230,17 @@ fn keys_flow_from_project_to_group_to_global_for_git() {
     );
     let other_env = env_map(&store.git_env(&other, &projects).expect("other env"));
     let other_command = other_env.get("GIT_SSH_COMMAND").expect("ssh command");
-    assert!(other_command.matches("-i ").count() == 2, "{other_command}");
-    assert!(other_command.contains("ssh-global"), "{other_command}");
+    assert!(other_command.matches("-i ").count() == 1, "{other_command}");
     assert!(other_command.contains("ssh-group"), "{other_command}");
     assert!(!other_command.contains("ssh-project"), "{other_command}");
+
+    // the same key selected for a project and its group is materialised once.
+    store
+        .select("project:work/other", vec!["group".to_owned()])
+        .expect("select both");
+    let both_env = env_map(&store.git_env(&other, &projects).expect("both env"));
+    let both_command = both_env.get("GIT_SSH_COMMAND").expect("ssh command");
+    assert_eq!(both_command.matches("-i ").count(), 1, "{both_command}");
 }
 
 #[test]
@@ -239,8 +253,11 @@ fn managed_gpg_key_signs_a_commit_without_a_prompt() {
         KeyStore::open(dir.path().join("keys.json"), dir.path().join("run/keys")).expect("open");
     let key = gpg_key(dir.path());
     let added = store
-        .add(entry("work-gpg", KeyKind::Gpg, "group:work", &key))
+        .add(entry("work-gpg", KeyKind::Gpg, &key))
         .expect("gpg add");
+    store
+        .select("group:work", vec!["work-gpg".to_owned()])
+        .expect("select gpg");
     assert_eq!(added[0].fingerprint.len(), 40);
 
     Command::new("git")
@@ -288,8 +305,11 @@ fn managed_ssh_key_signs_and_authorises_commits() {
         KeyStore::open(dir.path().join("keys.json"), dir.path().join("run/keys")).expect("open");
     let key = ssh_key(dir.path());
     store
-        .add(entry("work-ssh", KeyKind::Ssh, "project:work/demo", &key))
+        .add(entry("work-ssh", KeyKind::Ssh, &key))
         .expect("ssh add");
+    store
+        .select("project:work/demo", vec!["work-ssh".to_owned()])
+        .expect("select ssh");
     Command::new("git")
         .args(["init", "-q"])
         .current_dir(&project)
@@ -380,7 +400,6 @@ fn the_key_wire_manages_and_exports_keys() {
         json!({
             "name": "global-ssh",
             "kind": "ssh",
-            "scope": "global",
             "private_key": private,
         }),
     );
@@ -390,24 +409,42 @@ fn the_key_wire_manages_and_exports_keys() {
         !added.to_string().contains("PRIVATE KEY"),
         "key.list/summary never leaks private material: {added}"
     );
-    let exported = call(&dispatcher, &mut conn, 4, "key.export", json!({}));
+    let selected = call(
+        &dispatcher,
+        &mut conn,
+        4,
+        "key.select",
+        json!({"scope": "project:work/demo", "keys": ["global-ssh"]}),
+    );
+    assert!(selected["error"].is_null(), "{selected}");
+    assert_eq!(
+        selected["result"]["keys"][0]["scopes"],
+        json!(["project:work/demo"])
+    );
+    let exported = call(&dispatcher, &mut conn, 5, "key.export", json!({}));
     assert!(exported["result"]["keys"][0]["private_key"]
         .as_str()
         .is_some_and(|key| key.contains("PRIVATE KEY")));
+    assert_eq!(
+        exported["result"]["scopes"]["project:work/demo"],
+        json!(["global-ssh"])
+    );
     let synced = call(
         &dispatcher,
         &mut conn,
-        5,
+        6,
         "key.sync",
-        json!({"keys": exported["result"]["keys"].clone()}),
+        exported["result"].clone(),
     );
     assert!(synced["error"].is_null(), "{synced}");
     let deleted = call(
         &dispatcher,
         &mut conn,
-        6,
+        7,
         "key.delete",
         json!({"name": "global-ssh"}),
     );
     assert_eq!(deleted["result"]["keys"], json!([]));
+    let emptied = call(&dispatcher, &mut conn, 8, "key.export", json!({}));
+    assert_eq!(emptied["result"]["scopes"], json!({}));
 }

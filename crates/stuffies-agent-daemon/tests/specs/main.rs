@@ -40,6 +40,7 @@ mod compaction;
 mod daemon_lifecycle;
 mod engineering_constraints;
 mod goal_mode;
+mod handover_route;
 mod lsp;
 mod mcp;
 mod model_provider;

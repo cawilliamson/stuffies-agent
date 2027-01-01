@@ -29,7 +29,7 @@ use rig_memory::{
 };
 
 use crate::agent::{Agent, EventSink, ToolExecutor, TurnRequest};
-use crate::keys::{KeyEntry, KeyError, KeyStore, KeySummary};
+use crate::keys::{KeyEntry, KeyError, KeyStore, KeySummary, KeysConfig};
 use crate::llm::{message, Provider};
 use crate::store::{NewSession, SessionRow, Store, StoreError};
 use crate::tools::{GatedTools, ToolRegistry};
@@ -1026,8 +1026,9 @@ impl Manager {
         self.config.keys.list()
     }
 
-    /// every managed key with private material, for syncing to another node.
-    pub fn key_export(&self) -> Result<Vec<KeyEntry>, KeyError> {
+    /// every managed key with private material and the scope selections, for syncing to
+    /// another node.
+    pub fn key_export(&self) -> Result<KeysConfig, KeyError> {
         self.config.keys.export()
     }
 
@@ -1041,9 +1042,14 @@ impl Manager {
         self.config.keys.delete(name)
     }
 
+    /// replaces the selection for one group or project scope.
+    pub fn key_select(&self, scope: &str, names: Vec<String>) -> Result<Vec<KeySummary>, KeyError> {
+        self.config.keys.select(scope, names)
+    }
+
     /// replaces the key store with a snapshot from another node.
-    pub fn key_sync(&self, entries: Vec<KeyEntry>) -> Result<Vec<KeySummary>, KeyError> {
-        self.config.keys.sync(entries)
+    pub fn key_sync(&self, snapshot: KeysConfig) -> Result<Vec<KeySummary>, KeyError> {
+        self.config.keys.sync(snapshot)
     }
 
     /// the git environment for a workspace, from the managed keys. a key error is logged

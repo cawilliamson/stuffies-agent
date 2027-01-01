@@ -345,6 +345,11 @@ session
   /new — open a tab
   /resume — reopen a session that was closed
 
+goal
+  /goal <text> — keep working toward a goal until goal_done
+  /goal status — show the goal loop
+  /goal stop — stop the goal loop
+
 model
   /effort [level] — show or set the reasoning effort; tab completes the levels
   /model <name> — switch the model for this tab; tab completes the served models
@@ -935,6 +940,14 @@ impl Tab {
         let job = format!("failed:{key}:{}", self.transcript.len());
         self.start_git_tool(job.clone(), key, now);
         self.finish_git_tool(&job, output, now);
+    }
+
+    /// appends pasted text to the composer at the end.
+    pub fn insert_input(&mut self, text: &str) {
+        if !text.is_empty() {
+            let joined = format!("{}{text}", self.input_text());
+            self.set_input(&joined);
+        }
     }
 
     /// puts `text` in the composer with the cursor at the end.
@@ -2351,32 +2364,60 @@ pub struct KeyItem {
     pub name: String,
     /// ssh or gpg.
     pub kind: String,
-    /// `global`, `group:<group>` or `project:<group>/<name>`.
-    pub scope: String,
     /// the fingerprint computed by the daemon.
     pub fingerprint: String,
+    /// the group and project scopes this key is selected for.
+    pub scopes: Vec<String>,
 }
 
 impl KeyItem {
+    /// the short fingerprint the pickers show.
+    #[must_use]
+    pub fn short_fingerprint(&self) -> String {
+        self.fingerprint.chars().take(18).collect()
+    }
+
     /// the row the key picker shows.
     #[must_use]
     pub fn summary(&self) -> String {
-        let short = self.fingerprint.chars().take(18).collect::<String>();
+        let short = self.short_fingerprint();
+        let applied = if self.scopes.is_empty() {
+            "not selected".to_owned()
+        } else {
+            self.scopes.join(", ")
+        };
         if short.is_empty() {
-            format!(
-                "{} \u{00b7} {} \u{00b7} {}",
-                self.name, self.kind, self.scope
-            )
+            format!("{} \u{00b7} {} \u{00b7} {applied}", self.name, self.kind)
         } else {
             format!(
-                "{} \u{00b7} {} \u{00b7} {} \u{00b7} {short}",
-                self.name, self.kind, self.scope
+                "{} \u{00b7} {} \u{00b7} {short} \u{00b7} {applied}",
+                self.name, self.kind
+            )
+        }
+    }
+
+    /// the row shown when selecting keys for `scope`.
+    #[must_use]
+    pub fn selection_summary(&self, scope: &str) -> String {
+        let mark = if self.scopes.iter().any(|selected| selected == scope) {
+            "\u{2713}"
+        } else {
+            "\u{25cb}"
+        };
+        let short = self.short_fingerprint();
+        if short.is_empty() {
+            format!("{mark} {} \u{00b7} {}", self.name, self.kind)
+        } else {
+            format!(
+                "{mark} {} \u{00b7} {} \u{00b7} {short}",
+                self.name, self.kind
             )
         }
     }
 }
 
-/// the add/edit-key form.
+/// the add/edit-key form. the key store is global; selections happen at group or project
+/// level rather than on the key itself.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct KeyForm {
@@ -2386,10 +2427,9 @@ pub struct KeyForm {
     pub name: String,
     /// ssh or gpg.
     pub kind: String,
-    /// `global`, `group:<group>` or `project:<group>/<name>`.
-    pub scope: String,
-    /// path to the private key file on the client host; blank keeps an existing key.
-    pub path: String,
+    /// private key material, or a path to the private key file on the client host; blank
+    /// keeps an existing key. multiline so an ssh or armoured gpg key can be pasted whole.
+    pub key: String,
     /// which field the keys edit.
     pub field: usize,
     /// why the last enter did not submit.
@@ -2398,14 +2438,13 @@ pub struct KeyForm {
 
 impl KeyForm {
     /// the number of editable fields.
-    pub const FIELD_COUNT: usize = 4;
+    pub const FIELD_COUNT: usize = 3;
 
     /// a form for a new key.
     #[must_use]
     pub fn new() -> Self {
         Self {
             kind: "ssh".to_owned(),
-            scope: "global".to_owned(),
             ..Self::default()
         }
     }
@@ -2417,8 +2456,7 @@ impl KeyForm {
             editing: item.name.clone(),
             name: item.name.clone(),
             kind: item.kind.clone(),
-            scope: item.scope.clone(),
-            path: String::new(),
+            key: String::new(),
             field: 0,
             error: None,
         }
@@ -2426,13 +2464,11 @@ impl KeyForm {
 }
 
 /// edits the focused key field. the name of an existing key is its identity, so it does not
-/// take typed characters.
+/// take typed characters, and the kind is a dropdown rather than typed text.
 fn edit_key_field(form: &mut KeyForm, character: Option<char>) {
     let target = match form.field {
         0 if form.editing.is_empty() => &mut form.name,
-        1 => &mut form.kind,
-        2 => &mut form.scope,
-        3 => &mut form.path,
+        2 => &mut form.key,
         _ => return,
     };
     if let Some(character) = character {
@@ -2805,6 +2841,10 @@ pub enum PickerKind {
     ProviderSelect,
     /// a managed signing/push key.
     Key,
+    /// ssh or gpg, chosen from a dropdown on the key form.
+    KeyKind,
+    /// managed keys toggled on or off for one group or project scope.
+    KeySelect,
 }
 
 /// a list the operator chooses from, drawn over the interface.
@@ -2892,6 +2932,8 @@ pub enum Action {
     KeySave(Box<KeyForm>),
     /// the operator chose a key to delete.
     KeyDelete(String),
+    /// the operator changed which keys apply at one group or project scope.
+    KeySelect(String, Vec<String>),
     /// keystrokes for the open terminal.
     TermInput(Vec<u8>),
     /// leave the open terminal, stopping its shell.
@@ -2931,6 +2973,8 @@ pub struct App {
     pub keys: Vec<KeyItem>,
     /// the add/edit-key form, when it is up.
     pub key_form: Option<KeyForm>,
+    /// the group or project scope the key selection picker is editing.
+    pub pending_key_scope: Option<String>,
     /// a clone running on a daemon, shown as a progress screen.
     pub clone: Option<CloneProgress>,
     /// a project handover running on the local daemon.
@@ -2999,6 +3043,7 @@ impl App {
             providers: std::collections::HashMap::new(),
             keys: Vec::new(),
             key_form: None,
+            pending_key_scope: None,
             clone: None,
             handover: None,
             git_jobs: std::collections::HashMap::new(),
@@ -3429,7 +3474,72 @@ impl App {
             id: "__add__".to_owned(),
             label: "+ add key".to_owned(),
         });
+        self.pending_key_scope = None;
         self.open_picker(PickerKind::Key, "managed keys", items);
+    }
+
+    /// opens the ssh/gpg dropdown over the key form.
+    pub fn open_key_kind_picker(&mut self) {
+        let current = self
+            .key_form
+            .as_ref()
+            .map(|form| form.kind.clone())
+            .unwrap_or_default();
+        let items = ["ssh", "gpg"]
+            .into_iter()
+            .map(|kind| PickerItem {
+                id: kind.to_owned(),
+                label: if kind == current {
+                    format!("\u{25cf} {kind}")
+                } else {
+                    format!("\u{25cb} {kind}")
+                },
+            })
+            .collect();
+        self.open_picker(PickerKind::KeyKind, "key kind", items);
+    }
+
+    /// opens the key selection picker for one group or project scope. keeping the current
+    /// selection index lets a key be toggled without the cursor jumping back to the top.
+    pub fn open_key_select_picker(&mut self, scope: &str) {
+        let previous_selected = self
+            .picker
+            .as_ref()
+            .filter(|picker| {
+                picker.kind == PickerKind::KeySelect
+                    && self.pending_key_scope.as_deref() == Some(scope)
+            })
+            .map_or(0, |picker| picker.selected);
+        let items: Vec<PickerItem> = self
+            .keys
+            .iter()
+            .map(|key| PickerItem {
+                id: key.name.clone(),
+                label: key.selection_summary(scope),
+            })
+            .collect();
+        self.pending_key_scope = Some(scope.to_owned());
+        self.open_picker(
+            PickerKind::KeySelect,
+            format!("keys \u{00b7} {scope}"),
+            items,
+        );
+        if let Some(picker) = self.picker.as_mut() {
+            picker.selected = previous_selected.min(picker.items.len().saturating_sub(1));
+        }
+    }
+
+    /// the keys currently selected for one scope, in name order.
+    #[must_use]
+    pub fn selected_keys_for(&self, scope: &str) -> Vec<String> {
+        let mut selected: Vec<String> = self
+            .keys
+            .iter()
+            .filter(|key| key.scopes.iter().any(|chosen| chosen == scope))
+            .map(|key| key.name.clone())
+            .collect();
+        selected.sort();
+        selected
     }
 
     /// stores the provider list one daemon reported.
@@ -3645,6 +3755,15 @@ impl App {
                 self.touch();
                 Action::None
             }
+            PickerKind::KeyKind => {
+                if let Some(form) = self.key_form.as_mut() {
+                    form.kind = id;
+                    form.error = None;
+                    self.touch();
+                }
+                Action::None
+            }
+            PickerKind::KeySelect => Action::None,
             PickerKind::Key if id == "__add__" => {
                 self.key_form = Some(KeyForm::new());
                 self.touch();
@@ -3838,6 +3957,25 @@ impl App {
                 Action::None
             }
             KeyCode::Enter => {
+                let key_select = self.picker.as_ref().and_then(|picker| {
+                    if picker.kind != PickerKind::KeySelect {
+                        return None;
+                    }
+                    let scope = self.pending_key_scope.clone()?;
+                    let item = picker.items.get(picker.selected)?;
+                    (!item.id.is_empty()).then(|| (scope, item.id.clone()))
+                });
+                if let Some((scope, name)) = key_select {
+                    let mut names = self.selected_keys_for(&scope);
+                    if let Some(index) = names.iter().position(|selected| selected == &name) {
+                        names.remove(index);
+                    } else {
+                        names.push(name);
+                        names.sort();
+                    }
+                    self.touch();
+                    return Action::KeySelect(scope, names);
+                }
                 let heading = self.picker.as_ref().is_some_and(|picker| {
                     picker
                         .items
@@ -3931,6 +4069,29 @@ impl App {
                 }
                 Action::None
             }
+            KeyCode::Char('k')
+                if key.modifiers == KeyModifiers::NONE
+                    && self.picker.as_ref().is_some_and(|picker| {
+                        matches!(picker.kind, PickerKind::Group | PickerKind::Project)
+                    }) =>
+            {
+                let target = self.picker.as_ref().and_then(|picker| {
+                    let item = picker.items.get(picker.selected)?;
+                    if item.id.is_empty() || item.id == "__add__" {
+                        return None;
+                    }
+                    if picker.kind == PickerKind::Group {
+                        let (_, group) = parse_host_id(&item.id)?;
+                        (group != "__new__").then(|| format!("group:{group}"))
+                    } else {
+                        Some(format!("project:{}", item.id))
+                    }
+                });
+                if let Some(scope) = target {
+                    self.open_key_select_picker(&scope);
+                }
+                Action::None
+            }
             KeyCode::Char('c')
                 if key.modifiers == KeyModifiers::NONE
                     && self.picker.as_ref().is_some_and(|picker| {
@@ -4009,6 +4170,28 @@ impl App {
                 if self
                     .picker
                     .as_ref()
+                    .is_some_and(|picker| picker.kind == PickerKind::KeyKind)
+                {
+                    self.picker = None;
+                    self.touch();
+                    return Action::None;
+                }
+                if self
+                    .picker
+                    .as_ref()
+                    .is_some_and(|picker| picker.kind == PickerKind::KeySelect)
+                {
+                    self.pending_key_scope = None;
+                    if let Some(group) = self.pending_group.clone() {
+                        self.open_project_picker(Daemon::Local, &group);
+                    } else {
+                        self.open_group_picker();
+                    }
+                    return Action::None;
+                }
+                if self
+                    .picker
+                    .as_ref()
                     .is_some_and(|picker| picker.kind == PickerKind::ProviderSelect)
                 {
                     self.picker = None;
@@ -4038,7 +4221,8 @@ impl App {
 
     /// keys while the add/edit-key form is open.
     fn on_key_form_key(&mut self, key: KeyEvent) -> Action {
-        let Some(form) = self.key_form.as_mut() else {
+        let field = self.key_form.as_ref().map(|form| form.field);
+        let Some(field) = field else {
             return Action::None;
         };
         match key.code {
@@ -4048,33 +4232,62 @@ impl App {
                 Action::None
             }
             KeyCode::Tab | KeyCode::Down => {
-                form.field = form.field.saturating_add(1) % KeyForm::FIELD_COUNT;
-                form.error = None;
+                if let Some(form) = self.key_form.as_mut() {
+                    form.field = form.field.saturating_add(1) % KeyForm::FIELD_COUNT;
+                    form.error = None;
+                }
                 self.touch();
                 Action::None
             }
             KeyCode::Up | KeyCode::BackTab => {
-                form.field = form
-                    .field
-                    .checked_sub(1)
-                    .unwrap_or(KeyForm::FIELD_COUNT - 1);
-                form.error = None;
+                if let Some(form) = self.key_form.as_mut() {
+                    form.field = form
+                        .field
+                        .checked_sub(1)
+                        .unwrap_or(KeyForm::FIELD_COUNT - 1);
+                    form.error = None;
+                }
+                self.touch();
+                Action::None
+            }
+            KeyCode::Enter | KeyCode::Char(' ') if field == 1 => {
+                self.open_key_kind_picker();
+                Action::None
+            }
+            KeyCode::Enter
+                if field == 2
+                    && (key.modifiers.contains(KeyModifiers::SHIFT) || self.shift_held) =>
+            {
+                if let Some(form) = self.key_form.as_mut() {
+                    form.key.push('\n');
+                    form.error = None;
+                }
                 self.touch();
                 Action::None
             }
             KeyCode::Backspace => {
-                edit_key_field(form, None);
-                form.error = None;
+                if let Some(form) = self.key_form.as_mut() {
+                    edit_key_field(form, None);
+                    form.error = None;
+                }
                 self.touch();
                 Action::None
             }
             KeyCode::Char(c) => {
-                edit_key_field(form, Some(c));
-                form.error = None;
+                if field == 1 {
+                    return Action::None;
+                }
+                if let Some(form) = self.key_form.as_mut() {
+                    edit_key_field(form, Some(c));
+                    form.error = None;
+                }
                 self.touch();
                 Action::None
             }
             KeyCode::Enter => {
+                let Some(form) = self.key_form.as_mut() else {
+                    return Action::None;
+                };
                 let name = form.name.trim().to_owned();
                 if name.is_empty()
                     || !name
@@ -4091,13 +4304,8 @@ impl App {
                     self.touch();
                     return Action::None;
                 }
-                if form.scope.trim().is_empty() {
-                    form.error = Some("scope is required".to_owned());
-                    self.touch();
-                    return Action::None;
-                }
-                if form.editing.is_empty() && form.path.trim().is_empty() {
-                    form.error = Some("key file is required".to_owned());
+                if form.editing.is_empty() && form.key.trim().is_empty() {
+                    form.error = Some("key material or key file is required".to_owned());
                     self.touch();
                     return Action::None;
                 }
@@ -4418,6 +4626,35 @@ impl App {
             return Action::TermClose;
         }
         crate::term::encode_key(&key).map_or(Action::None, Action::TermInput)
+    }
+
+    /// routes pasted text: the key form's material box takes it whole, including newlines.
+    pub fn on_paste(&mut self, text: &str) -> Action {
+        let text = text.replace("\r\n", "\n").replace('\r', "\n");
+        if let Some(form) = self.key_form.as_mut() {
+            match form.field {
+                0 if form.editing.is_empty() => {
+                    form.name.push_str(&text.replace('\n', ""));
+                    form.error = None;
+                }
+                2 => {
+                    form.key.push_str(text.trim_end_matches('\n'));
+                    form.error = None;
+                }
+                _ => {}
+            }
+            self.touch();
+            return Action::None;
+        }
+        if self.picker.is_none()
+            && self.provider_form.is_none()
+            && self.project_form.is_none()
+            && self.group_form.is_none()
+            && self.term.is_none()
+        {
+            self.tab_mut().insert_input(&text);
+        }
+        Action::None
     }
 
     /// routes one key press to the open overlay, the composer or the tab keys.

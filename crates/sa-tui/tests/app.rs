@@ -10,9 +10,9 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, ModifierKe
 use ratatui::backend::TestBackend;
 use ratatui::Terminal;
 use sa_tui::app::{
-    transcript_lines, Action, App, CloneProgress, Daemon, HandoverProgress, KeyItem, PickerItem,
-    PickerKind, ProjectItem, ProviderItem, ProviderList, Role, ServedModel, SupportedItem,
-    VerifyState,
+    transcript_lines, Action, App, CloneProgress, Daemon, HandoverProgress, KeyForm, KeyItem,
+    PickerItem, PickerKind, ProjectItem, ProviderItem, ProviderList, Role, ServedModel,
+    SupportedItem, VerifyState,
 };
 use sa_tui::ui::{picker_text_area, tab_hits};
 use serde_json::json;
@@ -5547,7 +5547,7 @@ fn key_app() -> App {
     let mut item = KeyItem::default();
     item.name = "work-gpg".to_owned();
     item.kind = "gpg".to_owned();
-    item.scope = "group:work".to_owned();
+    item.scopes = vec!["group:work".to_owned()];
     item.fingerprint = "9EFB82E21C657C8F0C9B2ED4B79A63A5B9C859B5".to_owned();
     app.set_keys(vec![item]);
     app.open_key_picker();
@@ -5583,7 +5583,7 @@ fn the_key_picker_lists_keys_and_deletes_them() {
     let form = app.key_form.as_ref().expect("new key form");
     assert_eq!(form.editing, "");
     assert_eq!(form.kind, "ssh");
-    assert_eq!(form.scope, "global");
+    assert_eq!(KeyForm::FIELD_COUNT, 3);
 }
 
 #[test]
@@ -5593,22 +5593,32 @@ fn the_key_form_edits_and_submits_a_new_key() {
     typed(&mut app, "work-ssh");
     app.on_key(key(KeyCode::Tab));
     assert_eq!(app.key_form.as_ref().expect("form").field, 1);
+    // kind is a dropdown, not a text field.
+    assert_eq!(app.on_key(key(KeyCode::Enter)), Action::None);
+    let picker = app.picker.as_ref().expect("kind dropdown");
+    assert_eq!(picker.kind, PickerKind::KeyKind);
+    assert_eq!(
+        picker
+            .items
+            .iter()
+            .map(|item| item.id.as_str())
+            .collect::<Vec<_>>(),
+        ["ssh", "gpg"]
+    );
+    app.on_key(key(KeyCode::Down));
+    app.on_key(key(KeyCode::Enter));
+    assert!(app.picker.is_none());
+    assert_eq!(app.key_form.as_ref().expect("form").kind, "gpg");
     app.on_key(key(KeyCode::Tab));
     assert_eq!(app.key_form.as_ref().expect("form").field, 2);
-    for _ in 0..6 {
-        app.on_key(key(KeyCode::Backspace));
-    }
-    typed(&mut app, "project:work/demo");
-    app.on_key(key(KeyCode::Tab));
     typed(&mut app, "/home/chrisaw/.ssh/work");
     let action = app.on_key(key(KeyCode::Enter));
     let Action::KeySave(form) = action else {
         panic!("expected key save, got {action:?}");
     };
     assert_eq!(form.name, "work-ssh");
-    assert_eq!(form.kind, "ssh");
-    assert_eq!(form.scope, "project:work/demo");
-    assert_eq!(form.path, "/home/chrisaw/.ssh/work");
+    assert_eq!(form.kind, "gpg");
+    assert_eq!(form.key, "/home/chrisaw/.ssh/work");
     assert!(app.key_form.is_none());
 }
 
@@ -5619,11 +5629,86 @@ fn editing_an_existing_key_leaves_the_key_file_blank() {
     let form = app.key_form.as_ref().expect("edit form");
     assert_eq!(form.editing, "work-gpg");
     assert_eq!(form.kind, "gpg");
-    assert_eq!(form.scope, "group:work");
-    assert_eq!(form.path, "");
-    app.on_key(key(KeyCode::Enter));
+    assert_eq!(form.key, "");
+    let action = app.on_key(key(KeyCode::Enter));
+    assert!(matches!(action, Action::KeySave(_)));
     assert!(app.key_form.is_none());
     assert!(sa_tui::app::HELP_COMMANDS.contains("/keys"));
+    assert!(sa_tui::app::HELP_COMMANDS.contains("/goal"));
+}
+
+#[test]
+fn the_key_box_accepts_pasted_multiline_key_material() {
+    let mut app = key_app();
+    app.on_key(key(KeyCode::Char('n')));
+    typed(&mut app, "work-ssh");
+    app.on_key(key(KeyCode::Tab));
+    app.on_key(key(KeyCode::Tab));
+    assert_eq!(app.key_form.as_ref().expect("form").field, 2);
+    let pasted =
+        "-----BEGIN OPENSSH PRIVATE KEY-----\nAAAA\nBBBB\n-----END OPENSSH PRIVATE KEY-----";
+    app.on_paste(pasted);
+    let form = app.key_form.as_ref().expect("form");
+    assert_eq!(form.key, pasted);
+    assert_eq!(form.key.lines().count(), 4);
+    // shift+enter adds another line without submitting, and every line is drawn.
+    app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
+    let screen = rows(&mut app, 80, 30).join("\n");
+    assert!(screen.contains("BEGIN OPENSSH PRIVATE KEY"), "{screen}");
+    assert!(screen.contains("AAAA"), "{screen}");
+    assert!(screen.contains("BBBB"), "{screen}");
+    let Action::KeySave(form) = app.on_key(key(KeyCode::Enter)) else {
+        panic!("expected key save");
+    };
+    assert!(form.key.ends_with("PRIVATE KEY-----\n"));
+    assert!(app.key_form.is_none());
+}
+
+#[test]
+fn keys_are_selected_at_group_and_project_level() {
+    let mut app = key_app();
+    app.set_keys(vec![{
+        let mut item = KeyItem::default();
+        item.name = "work-ssh".to_owned();
+        item.kind = "ssh".to_owned();
+        item.fingerprint = "SHA256:abcdef".to_owned();
+        item
+    }]);
+    app.set_projects(
+        Daemon::Local,
+        vec![ProjectItem::new("work", "demo", "/tmp/demo", 1, 1)],
+        vec!["work".to_owned()],
+    );
+    app.open_group_picker();
+    assert_eq!(app.picker.as_ref().expect("picker").kind, PickerKind::Group);
+    app.on_key(key(KeyCode::Char('k')));
+    let picker = app.picker.as_ref().expect("key selection");
+    assert_eq!(picker.kind, PickerKind::KeySelect);
+    assert_eq!(app.pending_key_scope.as_deref(), Some("group:work"));
+    assert!(
+        picker.items[0].label.starts_with('\u{25cb}'),
+        "{:?}",
+        picker.items
+    );
+    let action = app.on_key(key(KeyCode::Enter));
+    assert_eq!(
+        action,
+        Action::KeySelect("group:work".to_owned(), vec!["work-ssh".to_owned()])
+    );
+    // esc returns to the group picker.
+    app.on_key(key(KeyCode::Esc));
+    assert_eq!(app.picker.as_ref().expect("picker").kind, PickerKind::Group);
+
+    app.open_project_picker(Daemon::Local, "work");
+    app.on_key(key(KeyCode::Char('k')));
+    assert_eq!(app.pending_key_scope.as_deref(), Some("project:work/demo"));
+    let picker = app.picker.as_ref().expect("key selection");
+    assert_eq!(picker.kind, PickerKind::KeySelect);
+    let action = app.on_key(key(KeyCode::Enter));
+    assert_eq!(
+        action,
+        Action::KeySelect("project:work/demo".to_owned(), vec!["work-ssh".to_owned()])
+    );
 }
 
 #[test]

@@ -152,6 +152,7 @@ impl Dispatcher {
             "key.delete" => self.key_delete(&params),
             "key.export" => self.key_export(),
             "key.list" => self.key_list(),
+            "key.select" => self.key_select(&params),
             "key.sync" => self.key_sync(&params),
             "lsp.list" => self.lsp_list(),
             "mcp.list" => self.mcp_list(),
@@ -647,15 +648,15 @@ impl Dispatcher {
     }
 
     fn key_export(&self) -> Result<Value, RpcError> {
-        let keys = self.manager.key_export().map_err(Self::key_error)?;
-        Ok(json!({"keys": keys}))
+        let snapshot = self.manager.key_export().map_err(Self::key_error)?;
+        serde_json::to_value(snapshot)
+            .map_err(|err| RpcError::new(code::INTERNAL_ERROR, format!("bad keys: {err}")))
     }
 
     fn key_add(&self, params: &Value) -> Result<Value, RpcError> {
         let name = string_field(params, "name")?;
         let kind =
             crate::keys::KeyKind::parse(&string_field(params, "kind")?).map_err(Self::key_error)?;
-        let scope = string_field(params, "scope")?;
         let private_key = params
             .get("private_key")
             .and_then(Value::as_str)
@@ -664,7 +665,6 @@ impl Dispatcher {
         let entry = crate::keys::KeyEntry {
             name,
             kind,
-            scope,
             private_key,
             fingerprint: String::new(),
         };
@@ -678,11 +678,28 @@ impl Dispatcher {
         Ok(json!({"keys": keys}))
     }
 
+    fn key_select(&self, params: &Value) -> Result<Value, RpcError> {
+        let scope = string_field(params, "scope")?;
+        let names = params
+            .get("keys")
+            .and_then(Value::as_array)
+            .map(|keys| {
+                keys.iter()
+                    .filter_map(|key| key.as_str().map(str::to_owned))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let keys = self
+            .manager
+            .key_select(&scope, names)
+            .map_err(Self::key_error)?;
+        Ok(json!({"keys": keys}))
+    }
+
     fn key_sync(&self, params: &Value) -> Result<Value, RpcError> {
-        let keys = params.get("keys").cloned().unwrap_or_else(|| json!([]));
-        let entries: Vec<crate::keys::KeyEntry> = serde_json::from_value(keys)
+        let snapshot: crate::keys::KeysConfig = serde_json::from_value(params.clone())
             .map_err(|err| RpcError::new(code::INVALID_PARAMS, format!("bad keys: {err}")))?;
-        let keys = self.manager.key_sync(entries).map_err(Self::key_error)?;
+        let keys = self.manager.key_sync(snapshot).map_err(Self::key_error)?;
         Ok(json!({"keys": keys}))
     }
 

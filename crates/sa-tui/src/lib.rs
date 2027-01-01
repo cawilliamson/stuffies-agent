@@ -197,6 +197,7 @@ impl Drop for Restore {
         crossterm::execute!(
             std::io::stdout(),
             crossterm::event::DisableMouseCapture,
+            crossterm::event::DisableBracketedPaste,
             LeaveAlternateScreen
         )
         .unwrap_or(());
@@ -243,7 +244,10 @@ pub async fn run(daemons: &mut Daemons, landing: Landing) -> Result<(), String> 
         std::io::stdout(),
         EnterAlternateScreen,
         // tabs and the scroll wheel are clickable, so the terminal reports the mouse.
-        crossterm::event::EnableMouseCapture
+        crossterm::event::EnableMouseCapture,
+        // bracketed paste keeps a pasted ssh or gpg key as one multiline block instead of a
+        // stream of newlines that would submit the form halfway through.
+        crossterm::event::EnableBracketedPaste
     )
     .map_err(|e| e.to_string())?;
     // without this the terminal reports shift+enter as a plain enter, and the operator's
@@ -499,6 +503,7 @@ where
         enum Incoming {
             Key(crossterm::event::KeyEvent),
             Mouse(crossterm::event::MouseEvent),
+            Paste(String),
             /// a notification, and the daemon it came from.
             Frame(Daemon, Value),
             Tick,
@@ -516,6 +521,7 @@ where
                     Incoming::Key(key)
                 }
                 Some(Ok(Event::Mouse(mouse))) => Incoming::Mouse(mouse),
+                Some(Ok(Event::Paste(text))) => Incoming::Paste(text),
                 // a resize must force a redraw, or the frames keep their old width.
                 Some(Ok(Event::Resize(_, _))) => Incoming::Resize,
                 Some(Ok(_)) => continue,
@@ -561,6 +567,10 @@ where
                 }
             }
             Incoming::Resize => app.touch(),
+            Incoming::Paste(text) => {
+                action = app.on_paste(&text);
+                force_draw = true;
+            }
             Incoming::Mouse(mouse) => {
                 let area = terminal
                     .size()
@@ -1095,11 +1105,16 @@ fn parse_key_list(value: &Value) -> Vec<app::KeyItem> {
                             .and_then(Value::as_str)
                             .unwrap_or_default()
                             .to_owned(),
-                        scope: key
-                            .get("scope")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_owned(),
+                        scopes: key
+                            .get("scopes")
+                            .and_then(Value::as_array)
+                            .map(|scopes| {
+                                scopes
+                                    .iter()
+                                    .filter_map(|scope| scope.as_str().map(str::to_owned))
+                                    .collect()
+                            })
+                            .unwrap_or_default(),
                         fingerprint: key
                             .get("fingerprint")
                             .and_then(Value::as_str)
@@ -1292,7 +1307,6 @@ async fn sync_keys_to_nodes(daemons: &mut Daemons) -> Result<(), String> {
         };
         rpc(local, "key.export", json!({})).await?
     };
-    let entries = exported.get("keys").cloned().unwrap_or_else(|| json!([]));
     let mut errors = Vec::new();
     for which in daemons.attached() {
         if which == Daemon::Local {
@@ -1301,7 +1315,7 @@ async fn sync_keys_to_nodes(daemons: &mut Daemons) -> Result<(), String> {
         let Some(client) = daemons.client(which) else {
             continue;
         };
-        if let Err(err) = rpc(client, "key.sync", json!({"keys": entries.clone()})).await {
+        if let Err(err) = rpc(client, "key.sync", exported.clone()).await {
             errors.push(format!("keys on {}: {err}", which.name()));
         }
     }
@@ -1353,20 +1367,27 @@ async fn apply_key_action(
         Action::KeySave(form) => {
             let form = *form;
             let mut failed = form.clone();
-            let private_key = if form.path.trim().is_empty() {
+            let raw = form.key.trim();
+            let private_key = if raw.is_empty() {
                 String::new()
+            } else if raw.contains('\n') || raw.starts_with("-----BEGIN") {
+                raw.to_owned()
             } else {
-                let path = app::expand_home(form.path.trim());
-                match std::fs::read_to_string(&path) {
-                    Ok(body) => body,
-                    Err(err) => {
-                        let message = format!("{path}: {err}");
-                        failed.error = Some(message.clone());
-                        app.key_form = Some(failed);
-                        app.tab_mut().push(app::Role::Error, message);
-                        app.touch();
-                        return Ok(Flow::Continue);
+                let path = std::path::PathBuf::from(app::expand_home(raw));
+                if path.is_file() {
+                    match std::fs::read_to_string(&path) {
+                        Ok(body) => body,
+                        Err(err) => {
+                            let message = format!("{}: {err}", path.display());
+                            failed.error = Some(message.clone());
+                            app.key_form = Some(failed);
+                            app.tab_mut().push(app::Role::Error, message);
+                            app.touch();
+                            return Ok(Flow::Continue);
+                        }
                     }
+                } else {
+                    raw.to_owned()
                 }
             };
             let response = {
@@ -1379,7 +1400,6 @@ async fn apply_key_action(
                     json!({
                         "name": form.name.trim(),
                         "kind": form.kind.trim(),
-                        "scope": form.scope.trim(),
                         "private_key": private_key,
                     }),
                 )
@@ -1427,6 +1447,24 @@ async fn apply_key_action(
                     app.open_key_picker();
                 }
             }
+        }
+        Action::KeySelect(scope, names) => {
+            let response = {
+                let Some(local) = daemons.client(Daemon::Local) else {
+                    return Ok(Flow::Skip);
+                };
+                rpc(local, "key.select", json!({"scope": scope, "keys": names})).await
+            };
+            match response {
+                Ok(list) => {
+                    app.set_keys(parse_key_list(&list));
+                    if let Err(err) = sync_keys_to_nodes(daemons).await {
+                        app.tab_mut().push(app::Role::Error, err);
+                    }
+                }
+                Err(err) => app.tab_mut().push(app::Role::Error, err),
+            }
+            app.open_key_select_picker(&scope);
         }
         _ => {}
     }
@@ -1612,7 +1650,10 @@ async fn apply_action(
         app.touch();
         return Ok(Flow::Continue);
     }
-    if matches!(&action, Action::KeySave(_) | Action::KeyDelete(_)) {
+    if matches!(
+        &action,
+        Action::KeySave(_) | Action::KeyDelete(_) | Action::KeySelect(..)
+    ) {
         return apply_key_action(daemons, app, action).await;
     }
     if matches!(
@@ -1665,7 +1706,7 @@ async fn apply_action(
         Action::ProviderSave(_) | Action::ProviderActivate(..) | Action::ProviderDelete(..) => {
             unreachable!("provider actions are handled above");
         }
-        Action::KeySave(_) | Action::KeyDelete(_) => {
+        Action::KeySave(_) | Action::KeyDelete(_) | Action::KeySelect(..) => {
             unreachable!("key actions are handled above");
         }
         Action::Cancel
@@ -1897,8 +1938,9 @@ async fn enter_locked_project(
     app.tab_mut().push(app::Role::System, notice);
 }
 
-/// refreshes the project list after a handover and turns a locked placeholder tab into a
-/// live session once handback unlocks its project.
+/// refreshes the project list after a handover and moves the view with the work: a
+/// completed handover opens a remote tab for the handed project so a goal can be set there,
+/// and a completed handback brings the view back to a local tab.
 #[expect(
     clippy::future_not_send,
     reason = "the tui editor holds an rc clipboard, so this future runs on the main task and is never spawned"
@@ -1910,9 +1952,10 @@ async fn after_handover_done(
     frame: &Value,
 ) {
     refresh_all_projects(daemons, app).await;
-    if frame.pointer("/params/direction").and_then(Value::as_str) != Some("back") {
-        return;
-    }
+    let direction = frame
+        .pointer("/params/direction")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
     let (Some(group), Some(name)) = (
         frame.pointer("/params/group").and_then(Value::as_str),
         frame.pointer("/params/name").and_then(Value::as_str),
@@ -1920,16 +1963,51 @@ async fn after_handover_done(
         return;
     };
     let key = format!("{group}/{name}");
-    let tab = app.tab();
-    if tab.daemon != Daemon::Local || !tab.session.is_empty() || app::project_label(&tab.cwd) != key
-    {
+    if direction == "over" {
+        let Some(remote) = daemons.client(Daemon::Remote) else {
+            app.tab_mut().push(
+                app::Role::Error,
+                "handed over, but the remote daemon is not attached to open it".to_owned(),
+            );
+            return;
+        };
+        match list_projects(remote).await {
+            Ok((projects, groups)) => {
+                let path = projects
+                    .iter()
+                    .find(|project| project.key() == key)
+                    .map(|project| project.path.clone());
+                app.set_projects(Daemon::Remote, projects, groups);
+                if let Some(path) = path {
+                    enter_project(remote, app, fallback_model, Daemon::Remote, &key, &path).await;
+                }
+            }
+            Err(err) => app.tab_mut().push(app::Role::Error, err),
+        }
         return;
     }
-    let path = tab.cwd.clone();
-    if let Some(client) = daemons.client(Daemon::Local) {
-        replace_active_tab_with_project(client, app, fallback_model, Daemon::Local, &key, &path)
-            .await;
+    if direction != "back" {
+        return;
     }
+    let Some(local) = daemons.client(Daemon::Local) else {
+        return;
+    };
+    let Some(path) = app
+        .projects
+        .get(&Daemon::Local)
+        .and_then(|projects| projects.iter().find(|project| project.key() == key))
+        .map(|project| project.path.clone())
+    else {
+        return;
+    };
+    if let Some(index) = app
+        .tabs
+        .iter()
+        .position(|tab| tab.daemon == Daemon::Local && app::project_label(&tab.cwd) == key)
+    {
+        app.switch_tab(index);
+    }
+    enter_project(local, app, fallback_model, Daemon::Local, &key, &path).await;
 }
 
 /// runs the ctrl+h shortcut: handback when the active project is handed over, otherwise
@@ -1973,6 +2051,14 @@ async fn run_slash_action(
     if matches!(name, "/keys" | "/key") {
         refresh_keys(daemons, app).await;
         app.open_key_picker();
+        return Ok(Flow::Continue);
+    }
+    if name == "/goal" {
+        let which = app.tab().daemon;
+        let Some(client) = daemons.client(which) else {
+            return Ok(Flow::Skip);
+        };
+        goal_command(client, app, arg).await;
         return Ok(Flow::Continue);
     }
     let which = app.tab().daemon;
@@ -4357,6 +4443,82 @@ async fn set_model(client: &mut Client, app: &mut App, model: &str) {
         }
         Err(err) => app.tab_mut().push(app::Role::Error, err),
     }
+}
+
+/// `/goal <text>` sets the goal and starts working toward it; `status` and `stop` report and
+/// close it. the daemon owns the loop, so closing the window leaves it running.
+#[expect(
+    clippy::future_not_send,
+    reason = "the tui editor holds an rc clipboard, so this future runs on the main task and is never spawned"
+)]
+async fn goal_command(client: &mut Client, app: &mut App, arg: &str) {
+    let sid = app.tab().session.clone();
+    if sid.is_empty() {
+        app.tab_mut().push(
+            app::Role::Error,
+            "open a project session before setting a goal".to_owned(),
+        );
+        return;
+    }
+    let arg = arg.trim();
+    if arg.is_empty() || arg == "status" {
+        match rpc(client, "goal.status", json!({"session_id": sid})).await {
+            Ok(status) => {
+                let line = describe_goal(&status);
+                app.tab_mut().push(app::Role::System, line);
+            }
+            Err(err) => app.tab_mut().push(app::Role::Error, err),
+        }
+        return;
+    }
+    if arg == "stop" {
+        match rpc(client, "goal.stop", json!({"session_id": sid})).await {
+            Ok(status) => {
+                let summary = status
+                    .get("summary")
+                    .and_then(Value::as_str)
+                    .unwrap_or("stopped by you");
+                app.tab_mut().push(
+                    app::Role::System,
+                    format!("goal loop stopped \u{00b7} {summary}"),
+                );
+            }
+            Err(err) => app.tab_mut().push(app::Role::Error, err),
+        }
+        return;
+    }
+    match rpc(client, "goal.set", json!({"session_id": sid, "text": arg})).await {
+        Ok(status) => {
+            let max = status
+                .get("max_iterations")
+                .and_then(Value::as_u64)
+                .unwrap_or_default();
+            app.tab_mut().push(
+                app::Role::System,
+                format!("goal set \u{00b7} stops after {max} nudges"),
+            );
+            if let Err(err) = send_prompt(client, app, arg).await {
+                app.tab_mut().push(app::Role::Error, err);
+            }
+        }
+        Err(err) => app.tab_mut().push(app::Role::Error, err),
+    }
+}
+
+/// the one-line answer `/goal status` shows.
+fn describe_goal(status: &Value) -> String {
+    if !status["active"].as_bool().unwrap_or(false) {
+        return status["summary"].as_str().map_or_else(
+            || "no active goal \u{00b7} /goal <text> to set one".to_owned(),
+            |summary| format!("no active goal \u{00b7} last result: {summary}"),
+        );
+    }
+    format!(
+        "goal: {}\n  nudges: {} of {}",
+        status["text"].as_str().unwrap_or_default(),
+        status["iterations"].as_u64().unwrap_or_default(),
+        status["max_iterations"].as_u64().unwrap_or_default()
+    )
 }
 
 /// sends a prompt: steers the running turn if there is one, otherwise starts a new
