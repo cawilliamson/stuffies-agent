@@ -191,7 +191,10 @@ project after the operator types its directory name to confirm. Deleting a proje
 its sessions; a tab working in it closes, and when it was the last tab a fresh session opens
 on the first remaining project while the picker returns to the project list. If no projects
 remain, the window keeps an empty landing tab with the create-group picker open rather than
-inventing a placeholder project. In the group picker `d` deletes an empty group after typing
+inventing a placeholder project. Handed-over projects remain selectable from the picker;
+selecting one opens a locked tab where only `/handback` (or `ctrl+h`) is allowed. Closing the
+last open tab retires its session and opens the project picker on an empty landing tab instead
+of silently reusing the last project. In the group picker `d` deletes an empty group after typing
 its name; non-empty groups must have their projects deleted first. Groups show how many
 projects they contain, projects show how many folders and files they hold, and `/projects`
 prints the grouped local list with those counts. `/project <group>/<name>` switches directly

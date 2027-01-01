@@ -1718,26 +1718,7 @@ async fn apply_action(
                 set_effort(client, app, &level).await;
             }
         }
-        Action::CloseTab => {
-            // the tab being closed may be the only one on its daemon, so which daemon it
-            // was is read before the tab goes.
-            let which = app.tab().daemon;
-            let cwd = tab_cwd(&*app);
-            if let Some(client) = daemons.client(which) {
-                if let Some(closed) = app.close_tab() {
-                    // a closed tab is retired, not parked: sessions are tabs, not history.
-                    drop(rpc(client, "session.delete", json!({"session_id": closed})).await);
-                } else {
-                    // the last tab: retire it and let the strip refill, rather than
-                    // leaving the window with nothing to type into.
-                    let previous = app.tab().session.clone();
-                    drop(rpc(client, "session.delete", json!({"session_id": previous})).await);
-                    if let Err(err) = sync_tabs(client, app, fallback_model, &cwd, which).await {
-                        app.tab_mut().push(app::Role::Error, err);
-                    }
-                }
-            }
-        }
+        Action::CloseTab => close_active_tab(daemons, app, fallback_model).await,
         Action::Submit(prompt) => {
             if !require_project(app) {
                 return Ok(Flow::Continue);
@@ -2035,6 +2016,37 @@ fn require_project(app: &mut App) -> bool {
         "no project open \u{00b7} press ctrl+p to choose one".to_owned(),
     );
     false
+}
+
+/// closes the active tab; closing the last tab retires its session and opens the project
+/// picker on an empty landing tab rather than silently reusing the last project.
+#[expect(
+    clippy::future_not_send,
+    reason = "the tui editor holds an rc clipboard, so this future runs on the main task and is never spawned"
+)]
+async fn close_active_tab(daemons: &mut Daemons, app: &mut App, fallback_model: &str) {
+    let which = app.tab().daemon;
+    {
+        let Some(client) = daemons.client(which) else {
+            return;
+        };
+        if let Some(closed) = app.close_tab() {
+            // a closed tab is retired, not parked: sessions are tabs, not history.
+            if !closed.is_empty() {
+                drop(rpc(client, "session.delete", json!({"session_id": closed})).await);
+            }
+            return;
+        }
+        let previous = app.tab().session.clone();
+        if !previous.is_empty() {
+            drop(rpc(client, "session.delete", json!({"session_id": previous})).await);
+        }
+    }
+    app.tabs.clear();
+    app.active = 0;
+    app.add_tab(String::new(), fallback_model.to_owned());
+    refresh_all_projects(daemons, app).await;
+    app.open_group_picker();
 }
 
 /// advances the strip's marquee for the tab the operator is looking at, and says whether
@@ -3499,6 +3511,35 @@ mod daemon_tests {
             app.picker.as_ref().map(|picker| picker.kind),
             Some(app::PickerKind::Group),
             "the picker returns to host selection"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn closing_the_last_tab_opens_the_project_picker_without_reusing_it() {
+        let (client, _server) = daemon(vec![
+            ("session.delete", json!({"deleted": true})),
+            (
+                "project.list",
+                json!({"projects": [{"group": "work", "name": "demo", "path": "/projects/work/demo"}], "groups": ["work"]}),
+            ),
+        ]);
+        let mut daemons = Daemons::local(client);
+        let mut app = App::new("s1", "m");
+        app.tabs[0].daemon = Daemon::Local;
+        app.tabs[0].cwd = "/projects/work/demo".to_owned();
+        app.tab_mut().hydrated = true;
+
+        apply_action(&mut daemons, &mut app, "m", Action::CloseTab)
+            .await
+            .expect("close last tab");
+
+        assert_eq!(app.tabs.len(), 1, "an empty landing tab replaces it");
+        assert_eq!(app.tab().session, "");
+        assert_eq!(app.tab().cwd, "");
+        assert_eq!(
+            app.picker.as_ref().map(|picker| picker.kind),
+            Some(app::PickerKind::Group),
+            "the project manager opens instead of reusing the last project"
         );
     }
 
