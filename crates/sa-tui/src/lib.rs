@@ -3283,6 +3283,27 @@ mod daemon_tests {
         );
     }
 
+    #[test]
+    fn every_help_command_sits_under_a_group() {
+        let mut group: Option<&str> = None;
+        for line in app::HELP_COMMANDS.lines() {
+            if line.starts_with("  ") {
+                assert!(
+                    group.is_some(),
+                    "{line:?} is listed before any group header"
+                );
+            } else if line.trim().is_empty() {
+                group = None;
+            } else {
+                assert!(
+                    !line.contains('/'),
+                    "{line:?} looks like a command, not a group header"
+                );
+                group = Some(line);
+            }
+        }
+    }
+
     #[tokio::test]
     async fn a_long_history_is_paged_until_its_last_event() {
         // the regression: the first replay page ended on a turn.started, so a session with

@@ -795,6 +795,7 @@ fn help() {
          /checkpoints — list this workspace's checkpoints, newest first\n  \
          /rewind <id> — restore the workspace to a checkpoint\n\
          \n\
+         help\n  \
          /help — this list\n\
          ctrl-c cancels the running turn; at an idle prompt it exits.\x1b[0m"
     );

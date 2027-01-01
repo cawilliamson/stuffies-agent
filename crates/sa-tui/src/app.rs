@@ -368,7 +368,8 @@ servers
 remote
   /term — open a terminal on the daemon's host; ctrl+d leaves it
 
-/help — this list";
+help
+  /help — this list";
 
 /// a gap between text deltas longer than this is a stall, not generation: the clock stops
 /// for it, so thinking and tool time never dilute the figure.
