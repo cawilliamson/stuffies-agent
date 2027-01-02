@@ -421,3 +421,219 @@ fn handback_preserves_local_ignored_files_without_syncing_them() {
     );
     assert!(!staging.join("cache/remote-artifact").exists());
 }
+
+/// one session in a project with a subdirectory working directory and a short log.
+fn session_with_log(manager: &Arc<Manager>, cwd: &std::path::Path) -> String {
+    let id = manager
+        .create_session(cwd.to_str().expect("utf8"), None, "test")
+        .expect("session")
+        .session_id;
+    manager
+        .append(
+            &id,
+            sa_proto::session::kinds::TURN_STARTED,
+            &serde_json::json!({"turn_id": "t1"}),
+        )
+        .expect("turn started");
+    manager
+        .append(
+            &id,
+            sa_proto::session::kinds::LLM_DELTA,
+            &serde_json::json!({"text": "hi"}),
+        )
+        .expect("delta");
+    manager
+        .append(
+            &id,
+            sa_proto::session::kinds::TURN_COMPLETED,
+            &serde_json::json!({"turn_id": "t1"}),
+        )
+        .expect("turn completed");
+    id
+}
+
+#[test]
+fn a_session_travels_to_the_daemon_that_takes_its_project() {
+    use sa_proto::session::SessionState;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let local = manager_at(dir.path());
+    let remote_dir = tempfile::tempdir().expect("tempdir");
+    let remote = manager_at(remote_dir.path());
+    let local_project = local.projects_dir().join("work/demo");
+    let local_cwd = local_project.join("sub");
+    std::fs::create_dir_all(&local_cwd).expect("project");
+    let remote_project = remote.projects_dir().join("work/demo");
+    std::fs::create_dir_all(remote_project.join("sub")).expect("remote project");
+
+    let id = session_with_log(&local, &local_cwd);
+    let before = local
+        .attach(&id, 0, 500)
+        .expect("attach")
+        .events
+        .iter()
+        .map(|event| {
+            (
+                event.seq,
+                event.kind.clone(),
+                event.at,
+                event.payload.clone(),
+            )
+        })
+        .collect::<Vec<_>>();
+
+    let moved = local
+        .export_project_sessions("work", "demo")
+        .expect("export sessions");
+    assert_eq!(moved.len(), 1, "one session in the project: {moved:?}");
+    let first = moved.first().expect("one session in the project");
+    assert_eq!(first.id, id);
+    assert_eq!(
+        first.cwd_rel, "sub",
+        "the working directory travels relative to the project root"
+    );
+    assert!(
+        remote
+            .export_project_sessions("work", "demo")
+            .expect("export sessions")
+            .is_empty(),
+        "a session belongs to one host at a time"
+    );
+
+    // the receiving side: row first, then the log in pages, then live.
+    remote
+        .transfer_session_begin("work", "demo", first)
+        .expect("begin");
+    let landing = remote
+        .list_sessions()
+        .expect("sessions")
+        .into_iter()
+        .find(|row| row.id == id)
+        .expect("the received session is listed");
+    assert_eq!(
+        landing.state,
+        SessionState::Relocating,
+        "a half arrived log takes no turns"
+    );
+    assert_eq!(
+        std::path::Path::new(&landing.cwd),
+        remote_project.join("sub"),
+        "the working directory is re-rooted on the receiving host"
+    );
+    let mut from_seq = 0;
+    loop {
+        let page = local
+            .transfer_session_events(&id, from_seq, 2)
+            .expect("page");
+        if !page.events.is_empty() {
+            remote
+                .transfer_session_write(&id, &page.events)
+                .expect("write");
+        }
+        if !page.more {
+            break;
+        }
+        from_seq = page.next_seq;
+    }
+    remote
+        .transfer_session_finish(&id, first.state)
+        .expect("finish");
+
+    let live = remote
+        .list_sessions()
+        .expect("sessions")
+        .into_iter()
+        .find(|row| row.id == id)
+        .expect("listed");
+    assert_eq!(live.state, SessionState::Active);
+    let after = remote
+        .attach(&id, 0, 500)
+        .expect("attach")
+        .events
+        .iter()
+        .map(|event| {
+            (
+                event.seq,
+                event.kind.clone(),
+                event.at,
+                event.payload.clone(),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(before, after, "the log arrives seq for seq, unchanged");
+
+    // the source keeps the row only as a marker: read-only, and no turn of its own.
+    local
+        .relocate_sessions(std::slice::from_ref(&id))
+        .expect("relocate");
+    let left = local
+        .list_sessions()
+        .expect("sessions")
+        .into_iter()
+        .find(|row| row.id == id)
+        .expect("still listed locally");
+    assert_eq!(left.state, SessionState::Relocated);
+    assert!(
+        local
+            .start_turn(&sa_core::manager::NewTurn::new(&id, "hello"))
+            .is_err(),
+        "a relocated session takes no turn on the host it left"
+    );
+}
+
+#[test]
+fn a_move_that_fails_leaves_no_half_arrived_session_behind() {
+    use sa_proto::session::SessionState;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let local = manager_at(dir.path());
+    let remote_dir = tempfile::tempdir().expect("tempdir");
+    let remote = manager_at(remote_dir.path());
+    let local_cwd = local.projects_dir().join("work/demo");
+    std::fs::create_dir_all(&local_cwd).expect("project");
+    std::fs::create_dir_all(remote.projects_dir().join("work/demo")).expect("remote project");
+    let id = session_with_log(&local, &local_cwd);
+    let moved = local
+        .export_project_sessions("work", "demo")
+        .expect("export sessions");
+    remote
+        .transfer_session_begin(
+            "work",
+            "demo",
+            moved.first().expect("one session in the project"),
+        )
+        .expect("begin");
+
+    // the transfer errors out: the receiving side drops what it staged.
+    remote
+        .transfer_abort_project("work", "demo")
+        .expect("abort");
+    let left: Vec<_> = remote
+        .list_sessions()
+        .expect("sessions")
+        .into_iter()
+        .filter(|row| row.id == id)
+        .collect();
+    assert!(
+        left.is_empty(),
+        "an aborted move leaves no session staged: {left:?}"
+    );
+    assert_eq!(
+        remote
+            .list_sessions_including_deleted()
+            .expect("sessions")
+            .into_iter()
+            .find(|row| row.id == id)
+            .map(|row| row.state),
+        Some(SessionState::Deleted)
+    );
+
+    // and the source session is untouched: it still takes its turns.
+    let still = local
+        .list_sessions()
+        .expect("sessions")
+        .into_iter()
+        .find(|row| row.id == id)
+        .expect("listed");
+    assert_eq!(still.state, SessionState::Active);
+}

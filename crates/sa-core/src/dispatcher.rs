@@ -13,8 +13,9 @@ use sa_proto::rpc::{
     HelloParams, HelloResult, PingResult, Request, Response, DAEMON_VERSION, PROTOCOL_VERSION,
 };
 use sa_proto::session::{
-    AttachParams, CreateSessionParams, ListSessionsParams, ReplayParams, SteerParams,
-    TurnStartParams,
+    AttachParams, CreateSessionParams, ListSessionsParams, ReplayParams,
+    SessionTransferBeginParams, SessionTransferEventsParams, SessionTransferFinishParams,
+    SessionTransferListParams, SessionTransferWriteParams, SteerParams, TurnStartParams,
 };
 use serde_json::{json, Value};
 
@@ -192,6 +193,11 @@ impl Dispatcher {
             "session.list" => self.session_list(&params),
             "session.rename" => self.session_rename(&params),
             "session.restore" => self.session_restore(&params),
+            "session.transfer.begin" => self.session_transfer_begin(&params),
+            "session.transfer.events" => self.session_transfer_events(&params),
+            "session.transfer.finish" => self.session_transfer_finish(&params),
+            "session.transfer.list" => self.session_transfer_list(&params),
+            "session.transfer.write" => self.session_transfer_write(&params),
             "session.usage" => self.session_usage(&params),
             "term.close" => self.term_close(&params),
             "term.input" => self.term_input(&params),
@@ -312,6 +318,57 @@ impl Dispatcher {
             .delete_session(&session_id)
             .map_err(crate::manager::ManagerError::into_rpc)?;
         Ok(json!({}))
+    }
+
+    /// the sessions working in a project, described for the daemon carrying it away.
+    fn session_transfer_list(&self, params: &Value) -> Result<Value, RpcError> {
+        let params: SessionTransferListParams = parse(params)?;
+        let sessions = self
+            .manager
+            .export_project_sessions(&params.group, &params.name)
+            .map_err(crate::manager::ManagerError::into_rpc)?;
+        Ok(json!({"sessions": sessions}))
+    }
+
+    /// one page of a session's log on its way to another daemon.
+    fn session_transfer_events(&self, params: &Value) -> Result<Value, RpcError> {
+        let params: SessionTransferEventsParams = parse(params)?;
+        let page = self
+            .manager
+            .transfer_session_events(
+                &params.session_id,
+                params.from_seq,
+                params.limit.unwrap_or(500).clamp(1, 5000),
+            )
+            .map_err(crate::manager::ManagerError::into_rpc)?;
+        Ok(json!(page))
+    }
+
+    /// receives a session's row before its log.
+    fn session_transfer_begin(&self, params: &Value) -> Result<Value, RpcError> {
+        let params: SessionTransferBeginParams = parse(params)?;
+        self.manager
+            .transfer_session_begin(&params.group, &params.name, &params.session)
+            .map_err(crate::manager::ManagerError::into_rpc)?;
+        Ok(json!({}))
+    }
+
+    /// appends one page of a received log.
+    fn session_transfer_write(&self, params: &Value) -> Result<Value, RpcError> {
+        let params: SessionTransferWriteParams = parse(params)?;
+        self.manager
+            .transfer_session_write(&params.session_id, &params.events)
+            .map_err(crate::manager::ManagerError::into_rpc)?;
+        Ok(json!({}))
+    }
+
+    /// the whole log has arrived: the session is live here.
+    fn session_transfer_finish(&self, params: &Value) -> Result<Value, RpcError> {
+        let params: SessionTransferFinishParams = parse(params)?;
+        self.manager
+            .transfer_session_finish(&params.session_id, params.state)
+            .map_err(crate::manager::ManagerError::into_rpc)?;
+        Ok(json!({"session_id": params.session_id}))
     }
 
     fn session_usage(&self, params: &Value) -> Result<Value, RpcError> {

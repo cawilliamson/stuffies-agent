@@ -456,6 +456,144 @@ impl TurnStatus {
     }
 }
 
+/// a session as it moves between daemons: its row, with the working directory given
+/// relative to the project root so the receiving host places it under its own.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct SessionMove {
+    /// the session id, kept across the move so tabs and transcripts follow it.
+    pub id: String,
+    /// the session title.
+    pub title: String,
+    /// the lifecycle state the source holds.
+    pub state: SessionState,
+    /// the working directory relative to the project root; empty for the root itself.
+    pub cwd_rel: String,
+    /// the pinned model.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// the pinned reasoning effort.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    /// unix time the session was made.
+    pub created_at: i64,
+    /// unix time of the last change.
+    pub updated_at: i64,
+}
+
+impl SessionMove {
+    /// a session row described to another daemon.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the constructor mirrors the wire fields; a builder would only add ceremony"
+    )]
+    #[must_use]
+    pub fn new(
+        id: impl Into<String>,
+        title: impl Into<String>,
+        state: SessionState,
+        cwd_rel: impl Into<String>,
+        model: Option<String>,
+        effort: Option<String>,
+        created_at: i64,
+        updated_at: i64,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            title: title.into(),
+            state,
+            cwd_rel: cwd_rel.into(),
+            model,
+            effort,
+            created_at,
+            updated_at,
+        }
+    }
+}
+
+/// params of `session.transfer.list`: the sessions working in a project.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct SessionTransferListParams {
+    /// the project whose sessions are asked for.
+    pub group: String,
+    /// the project name.
+    pub name: String,
+}
+
+/// params of `session.transfer.events`: one page of a session's log.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct SessionTransferEventsParams {
+    /// the session being moved.
+    pub session_id: String,
+    /// the first seq to return.
+    pub from_seq: u64,
+    /// the most events to return in one page.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+}
+
+/// result of `session.transfer.events`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct SessionTransferEventsResult {
+    /// the events in the page.
+    pub events: Vec<Event>,
+    /// whether more events remain.
+    pub more: bool,
+    /// the seq to pass as `from_seq` when asking again.
+    pub next_seq: u64,
+}
+
+impl SessionTransferEventsResult {
+    /// one page of a session's log on its way to another daemon.
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "the wire field is a bool; an enum would only rename it"
+    )]
+    #[must_use]
+    pub const fn new(events: Vec<Event>, more: bool, next_seq: u64) -> Self {
+        Self {
+            events,
+            more,
+            next_seq,
+        }
+    }
+}
+
+/// params of `session.transfer.begin`: the row of a session about to arrive.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct SessionTransferBeginParams {
+    /// the project the session belongs to on the receiving host.
+    pub group: String,
+    /// the project name.
+    pub name: String,
+    /// the session's row.
+    pub session: SessionMove,
+}
+
+/// params of `session.transfer.events` on the receiving side: one page of the log.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct SessionTransferWriteParams {
+    /// the session being received.
+    pub session_id: String,
+    /// the events, in log order.
+    pub events: Vec<Event>,
+}
+
+/// params of `session.transfer.finish`: the last page has arrived.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct SessionTransferFinishParams {
+    /// the session that finished arriving.
+    pub session_id: String,
+    /// the state the source held, so the receiver does not invent one.
+    pub state: SessionState,
+}
+
 /// event kind names, so the daemon and clients cannot drift on spelling.
 pub mod kinds {
     /// a recovery point was written before a detached turn.

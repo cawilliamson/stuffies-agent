@@ -1006,6 +1006,7 @@ async fn start_handover_command(daemons: &mut Daemons, app: &mut App, name: &str
                 group,
                 project_name,
                 if name == "/handover" { "over" } else { "back" },
+                app.tab().session.clone(),
                 crate::clock::now(),
             ));
             app.touch();
@@ -1050,25 +1051,8 @@ fn handover_frame(app: &mut App, method: &str, frame: &Value) -> bool {
             }
         }
         "project.handover.done" => {
-            if let Some(finished) = app
-                .handover
-                .take()
-                .filter(|handover| handover.job_id == job)
-            {
-                let action = if finished.direction == "back" {
-                    "handed back to local"
-                } else {
-                    "handed over to remote"
-                };
-                app.tab_mut().push(
-                    app::Role::System,
-                    format!(
-                        "project {action}: {}/{} \u{00b7} gitignored files skipped",
-                        finished.group, finished.name
-                    ),
-                );
-                app.touch();
-            }
+            // the landing tab and the notice are the view's business, and after_handover_done
+            // has both: it is the one that knows which host the session moved to.
         }
         "project.handover.error" => {
             if app
@@ -1792,13 +1776,8 @@ async fn apply_action(
     Ok(Flow::Continue)
 }
 
-/// the lock reason when the active local tab's project is handed over.
-fn active_lock_reason(app: &App) -> Option<String> {
-    let tab = app.tab();
-    if tab.daemon != Daemon::Local {
-        return None;
-    }
-    let key = app::project_label(&tab.cwd);
+/// the lock reason a project key carries on the local daemon, whichever host's tab asks.
+fn project_lock_reason(app: &App, key: &str) -> Option<String> {
     if key.is_empty() {
         return None;
     }
@@ -1816,6 +1795,15 @@ fn active_lock_reason(app: &App) -> Option<String> {
                 project.lock_reason.clone()
             }
         })
+}
+
+/// the lock reason when the active local tab's project is handed over.
+fn active_lock_reason(app: &App) -> Option<String> {
+    let tab = app.tab();
+    if tab.daemon != Daemon::Local {
+        return None;
+    }
+    project_lock_reason(app, &app::project_label(&tab.cwd))
 }
 
 /// the line shown when a locked project tab is selected.
@@ -1938,9 +1926,11 @@ async fn enter_locked_project(
     app.tab_mut().push(app::Role::System, notice);
 }
 
-/// refreshes the project list after a handover and moves the view with the work: a
-/// completed handover opens a remote tab for the handed project so a goal can be set there,
-/// and a completed handback brings the view back to a local tab.
+/// refreshes the project list after a handover and follows the session the operator was
+/// on to the host that runs it now: the remote daemon for a handover, the local one for a
+/// handback. the tab keeps its session id, so a goal set on it keeps running where the
+/// project now is; a locked placeholder tab turns into a live session once handback
+/// unlocks its project.
 #[expect(
     clippy::future_not_send,
     reason = "the tui editor holds an rc clipboard, so this future runs on the main task and is never spawned"
@@ -1952,10 +1942,79 @@ async fn after_handover_done(
     frame: &Value,
 ) {
     refresh_all_projects(daemons, app).await;
-    let direction = frame
-        .pointer("/params/direction")
+    if let Some(remote) = daemons.client(Daemon::Remote) {
+        if let Ok((projects, groups)) = list_projects(remote).await {
+            app.set_projects(Daemon::Remote, projects, groups);
+        }
+    }
+    let job = frame
+        .pointer("/params/job_id")
         .and_then(Value::as_str)
         .unwrap_or_default();
+    let finished = app
+        .handover
+        .take()
+        .filter(|handover| handover.job_id == job);
+    let back = frame.pointer("/params/direction").and_then(Value::as_str) == Some("back");
+    let moved = finished
+        .as_ref()
+        .map(|handover| handover.session.clone())
+        .unwrap_or_default();
+    if !moved.is_empty() {
+        let target = if back { Daemon::Local } else { Daemon::Remote };
+        if let Some(client) = daemons.client(target) {
+            if let Ok(rows) = list_sessions(client).await {
+                if let Some(row) = rows
+                    .iter()
+                    .find(|row| row["id"].as_str() == Some(moved.as_str()))
+                    .cloned()
+                {
+                    if let Some(index) = app.tabs.iter().position(|tab| tab.session == moved) {
+                        // a tab on the host the session left carries that host's history:
+                        // start it again on the host that runs it now rather than appending
+                        // a second copy of the same conversation to the old one.
+                        if app.tabs.get(index).is_some_and(|tab| tab.daemon != target) {
+                            if let Some(tab) = app.tabs.get_mut(index) {
+                                *tab =
+                                    app::Tab::new(moved.clone(), tab_model(&row, fallback_model));
+                                tab.daemon = target;
+                            }
+                            app.touch();
+                        }
+                        app.switch_tab(index);
+                        open_tab(client, app, &row, fallback_model, target).await;
+                    } else {
+                        open_tab(client, app, &row, fallback_model, target).await;
+                        if let Some(index) = app
+                            .tabs
+                            .iter()
+                            .position(|tab| tab.daemon == target && tab.session == moved)
+                        {
+                            app.switch_tab(index);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(handover) = &finished {
+        let action = if handover.direction == "back" {
+            "handed back to local"
+        } else {
+            "handed over to remote \u{00b7} turns run on the remote host"
+        };
+        app.tab_mut().push(
+            app::Role::System,
+            format!(
+                "project {action}: {}/{} \u{00b7} gitignored files skipped",
+                handover.group, handover.name
+            ),
+        );
+        app.touch();
+    }
+    if !back {
+        return;
+    }
     let (Some(group), Some(name)) = (
         frame.pointer("/params/group").and_then(Value::as_str),
         frame.pointer("/params/name").and_then(Value::as_str),
@@ -1963,62 +2022,27 @@ async fn after_handover_done(
         return;
     };
     let key = format!("{group}/{name}");
-    if direction == "over" {
-        let Some(remote) = daemons.client(Daemon::Remote) else {
-            app.tab_mut().push(
-                app::Role::Error,
-                "handed over, but the remote daemon is not attached to open it".to_owned(),
-            );
-            return;
-        };
-        match list_projects(remote).await {
-            Ok((projects, groups)) => {
-                let path = projects
-                    .iter()
-                    .find(|project| project.key() == key)
-                    .map(|project| project.path.clone());
-                app.set_projects(Daemon::Remote, projects, groups);
-                if let Some(path) = path {
-                    enter_project(remote, app, fallback_model, Daemon::Remote, &key, &path).await;
-                }
-            }
-            Err(err) => app.tab_mut().push(app::Role::Error, err),
-        }
-        return;
-    }
-    if direction != "back" {
-        return;
-    }
-    let Some(local) = daemons.client(Daemon::Local) else {
-        return;
-    };
-    let Some(path) = app
-        .projects
-        .get(&Daemon::Local)
-        .and_then(|projects| projects.iter().find(|project| project.key() == key))
-        .map(|project| project.path.clone())
-    else {
-        return;
-    };
-    if let Some(index) = app
-        .tabs
-        .iter()
-        .position(|tab| tab.daemon == Daemon::Local && app::project_label(&tab.cwd) == key)
+    let tab = app.tab();
+    if tab.daemon != Daemon::Local || !tab.session.is_empty() || app::project_label(&tab.cwd) != key
     {
-        app.switch_tab(index);
+        return;
     }
-    enter_project(local, app, fallback_model, Daemon::Local, &key, &path).await;
+    let path = tab.cwd.clone();
+    if let Some(client) = daemons.client(Daemon::Local) {
+        replace_active_tab_with_project(client, app, fallback_model, Daemon::Local, &key, &path)
+            .await;
+    }
 }
-
 /// runs the ctrl+h shortcut: handback when the active project is handed over, otherwise
-/// handover.
+/// handover. the shortcut belongs to the project, so it behaves the same from the remote
+/// tab that runs it as from the locked local one.
 #[expect(
     clippy::future_not_send,
     reason = "the tui editor holds an rc clipboard, so this future runs on the main task and is never spawned"
 )]
 async fn run_handover_shortcut(daemons: &mut Daemons, app: &mut App) {
     refresh_all_projects(daemons, app).await;
-    let name = if active_lock_reason(app).is_some() {
+    let name = if project_lock_reason(app, &app::project_label(&app.tab().cwd)).is_some() {
         "/handback"
     } else {
         "/handover"
@@ -2419,9 +2443,23 @@ async fn enter_project(
 }
 
 /// the session rows the daemon knows about.
+///
+/// a session that moved to another host is the other host's tab now, not this one's: only
+/// a session taking turns here is listed.
 async fn list_sessions(client: &mut Client) -> Result<Vec<Value>, String> {
     let list = rpc(client, "session.list", json!({})).await?;
-    let mut rows = list.as_array().cloned().unwrap_or_default();
+    let mut rows: Vec<Value> = list
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|row| {
+            !matches!(
+                row["state"].as_str(),
+                Some("relocated" | "relocating" | "deleted")
+            )
+        })
+        .collect();
     // the strip is a history, not a recency list: a tab keeps the place it was opened in, so
     // opening a session does not shuffle the ones beside it.
     rows.sort_by_key(|row| std::cmp::Reverse(row["created_at"].as_i64().unwrap_or_default()));
@@ -3738,6 +3776,72 @@ mod daemon_tests {
         assert!(!screen.contains("tamberine"), "{screen}");
         assert!(screen.contains("work (1 project)"), "{screen}");
         assert!(screen.contains("+ create group"), "{screen}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_handed_over_session_becomes_a_tab_on_the_remote_daemon() {
+        let (local, _local_server) = daemon(vec![(
+            "project.list",
+            json!({
+                "projects": [{
+                    "group": "work",
+                    "name": "demo",
+                    "path": "/projects/work/demo",
+                    "folders": 0,
+                    "files": 0,
+                    "locked": true,
+                    "lock_reason": "handed over to remote"
+                }],
+                "groups": ["work"]
+            }),
+        )]);
+        let (remote, _remote_server) = daemon(vec![
+            (
+                "session.list",
+                json!([session_row("s1", "/remote/projects/work/demo")]),
+            ),
+            (
+                "events.replay",
+                json!({"events": [
+                    {"kind": "turn.started", "payload": {"prompt": "hello"}},
+                    {"kind": "turn.completed", "payload": {}}
+                ]}),
+            ),
+            ("events.subscribe", json!({"subscription_id": 1})),
+        ]);
+        let mut daemons = Daemons::local(local).with_remote(remote);
+        let mut app = App::new("s1", "m");
+        app.tab_mut().cwd = "/projects/work/demo".to_owned();
+        app.handover = Some(app::HandoverProgress::new(
+            "job-1",
+            "work",
+            "demo",
+            "over",
+            "s1",
+            crate::clock::now(),
+        ));
+        let frame = json!({
+            "method": "project.handover.done",
+            "params": {"job_id": "job-1", "group": "work", "name": "demo", "direction": "over"}
+        });
+
+        after_handover_done(&mut daemons, &mut app, "m", &frame).await;
+
+        assert!(app.handover.is_none(), "the progress overlay is gone");
+        assert_eq!(
+            app.tab().daemon,
+            Daemon::Remote,
+            "the same session is prompted from the remote host now"
+        );
+        assert_eq!(app.tab().session, "s1");
+        assert_eq!(
+            app.tabs.len(),
+            1,
+            "the session is one tab, not one per host: {:?}",
+            app.tabs.iter().map(|tab| &tab.session).collect::<Vec<_>>()
+        );
+        let notice = &app.tab().transcript.last().expect("notice").text;
+        assert!(notice.contains("handed over to remote"), "{notice}");
     }
 
     #[tokio::test(flavor = "multi_thread")]

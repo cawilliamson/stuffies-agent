@@ -272,6 +272,81 @@ impl Store {
             .ok_or_else(|| StoreError::SessionNotFound(new.id.clone()))
     }
 
+    /// writes a session row and its log the way another daemon held them: the id, the
+    /// timestamps, the model and effort pins and every event's seq and time are kept.
+    ///
+    /// a row already here under that id is replaced rather than merged: a moved session's
+    /// log is the source of truth, so whatever a stale copy held gives way to it.
+    pub fn import_session(&self, row: &SessionRow, events: &[Event]) -> Result<(), StoreError> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute("DELETE FROM events WHERE session_id = ?1", params![row.id])?;
+        tx.execute("DELETE FROM sessions WHERE id = ?1", params![row.id])?;
+        tx.execute(
+            "INSERT INTO sessions (id, title, state, owner_host, owner_epoch, cwd,
+                                   repo_id, model, effort, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                row.id,
+                row.title,
+                row.state.as_str(),
+                row.owner_host,
+                i64::try_from(row.owner_epoch).unwrap_or(i64::MAX),
+                row.cwd,
+                row.repo_id,
+                row.model,
+                row.effort,
+                row.created_at,
+                row.updated_at,
+            ],
+        )?;
+        for event in events {
+            let stored = stored_payload(&tx, &event.payload)?;
+            tx.execute(
+                "INSERT INTO events (session_id, seq, kind, payload, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    row.id,
+                    i64::try_from(event.seq).unwrap_or(i64::MAX),
+                    event.kind,
+                    stored,
+                    event.at,
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// appends received events to a session that is being moved, keeping each event's
+    /// seq and time: the log is the source's, not one this daemon renumbered.
+    pub fn import_events(&self, session_id: &str, events: &[Event]) -> Result<(), StoreError> {
+        if events.is_empty() {
+            return Ok(());
+        }
+        if self.get_session(session_id)?.is_none() {
+            return Err(StoreError::SessionNotFound(session_id.to_owned()));
+        }
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        for event in events {
+            let stored = stored_payload(&tx, &event.payload)?;
+            tx.execute(
+                "INSERT INTO events (session_id, seq, kind, payload, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    session_id,
+                    i64::try_from(event.seq).unwrap_or(i64::MAX),
+                    event.kind,
+                    stored,
+                    event.at,
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// the session row, or `None`.
     pub fn get_session(&self, id: &str) -> Result<Option<SessionRow>, StoreError> {
         let conn = self.conn()?;
@@ -391,13 +466,7 @@ impl Store {
         }
         // only a payload with something large in it is copied again to be spilled: the common
         // one is stored exactly as it is handed back.
-        let stored = if needs_spill(&payload) {
-            let mut spilled = payload.clone();
-            spill(&tx, &mut spilled)?;
-            serde_json::to_string(&spilled)?
-        } else {
-            serde_json::to_string(&payload)?
-        };
+        let stored = stored_payload(&tx, &payload)?;
 
         tx.execute(
             "INSERT INTO events (session_id, seq, kind, payload, created_at)
@@ -714,6 +783,20 @@ fn map_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<SessionRow, S
         created_at: row.get(9)?,
         updated_at: row.get(10)?,
     }))
+}
+
+/// the payload json as it is stored: version stamped, oversized strings spilled.
+fn stored_payload(conn: &Connection, payload: &Value) -> Result<String, StoreError> {
+    let mut payload = payload.clone();
+    if let Value::Object(map) = &mut payload {
+        map.entry("v").or_insert(json!(PAYLOAD_VERSION));
+    }
+    if needs_spill(&payload) {
+        let mut spilled = payload;
+        spill(conn, &mut spilled)?;
+        return Ok(serde_json::to_string(&spilled)?);
+    }
+    Ok(serde_json::to_string(&payload)?)
 }
 
 /// whether anything in this payload is large enough to move to the blob table.

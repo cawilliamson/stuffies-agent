@@ -2721,6 +2721,9 @@ pub struct HandoverProgress {
     pub name: String,
     /// `over` (local to remote) or `back` (remote to local).
     pub direction: String,
+    /// the session the operator started the move from, so the view can follow it to the
+    /// host that runs it now.
+    pub session: String,
     /// the current phase reported by the daemon.
     pub phase: String,
     /// bytes transferred so far.
@@ -2743,6 +2746,7 @@ impl HandoverProgress {
         group: impl Into<String>,
         name: impl Into<String>,
         direction: impl Into<String>,
+        session: impl Into<String>,
         started: std::time::Instant,
     ) -> Self {
         Self {
@@ -2750,6 +2754,7 @@ impl HandoverProgress {
             group: group.into(),
             name: name.into(),
             direction: direction.into(),
+            session: session.into(),
             phase: "starting".to_owned(),
             bytes_done: 0,
             bytes_total: 0,

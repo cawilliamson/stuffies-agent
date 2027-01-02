@@ -62,6 +62,21 @@ atomically swapping the staging tree into place. Both directions show a progress
 phase, percentage, bytes, entry counts, elapsed time as hours:minutes:seconds rounded up, and
 an estimated time remaining.
 
+Sessions travel with their project. A handover carries every live session working in the
+project — its row, its model and effort pins and its whole event log, seq for seq — to the
+remote daemon, and handback carries them back. The session id is kept, so the tab the
+operator was on follows the session to the host that runs it now: after `/handover` the same
+tab is a remote tab, and prompting it runs the turn on the server. Closing the client then
+changes nothing — the turn is the daemon's, not the connection's, so it carries on and the
+next attach picks up where the log is. `ctrl+h` from that tab hands the project back.
+
+On the receiving host a session lands in `relocating` state with its working directory
+re-rooted under the receiving daemon's own project root, so the sending and receiving paths
+need not match. It takes no turns until its log has all arrived; only then does it go live.
+A move that fails leaves nothing staged: the half-received sessions are dropped and the
+source sessions are untouched. A session that has moved away is `relocated` where it came
+from — read-only, refused for turns, and not scanned for open turns until it moves back.
+
 While a project is handed over, local editing through sa is locked: turns, new sessions,
 moving sessions into it, `/term` and git updates are refused with the lock reason, and the
 project picker shows the lock. The remote side is unlocked only after the handover succeeds.
@@ -144,9 +159,10 @@ and no shim exists to protect a decision that has not shipped.
 3. Shut the laptop down and the daemon carries on with the turn already running.
 4. In the morning, attach again and read what happened. Nothing was moved to do it.
 
-There is no hand over and no hand back. A session stays on the host that runs it, so a
-client is only ever a view of the log: closing one changes nothing, and opening another
-picks up exactly where the log is. The daemon is the same program whether it is reached over
+A client is only ever a view of the log: closing one changes nothing, and opening another
+picks up exactly where the log is. A session is never moved to do that — it is handed over
+only when the operator explicitly moves the project it works in to the other daemon. The
+daemon is the same program whether it is reached over
 the unix socket on the same machine or over the encrypted tcp listener from the laptop, so
 "local" is just the daemon on your own box — and the laptop needs no copy of the
 repository, no toolchain and no session state to be a client of one.
@@ -186,10 +202,9 @@ when the tab already has a conversation. Checking into a project starts a backgr
 and fast-forward in a timed `git` tool call; the project opens immediately while pending local
 changes, a diverged branch or an unavailable remote leave the worktree untouched and the
 result appears under the tool call when it finishes. Working on another node is explicit
-handover: `/handover` copies the local project there and locks the local copy, then opens the
-remote tab for that project so `/goal` can keep it working there; `/handback` brings the remote
-copy back in the morning, removes the remote copy and returns the view to a local tab; `ctrl+h`
-toggles between handover and handback for the active tab.
+handover: `/handover` copies the local project and its sessions there and locks the local
+copy, leaving the tab on the session that is now the remote host's; `/handback` brings them
+back; `ctrl+h` toggles between handover and handback for the active tab.
 
 `/goal <text>` sets the goal for the active tab's session and starts the first turn;
 `/goal status` reports the goal loop and `/goal stop` closes it. The daemon owns the loop, so
@@ -204,7 +219,8 @@ its sessions; a tab working in it closes, and when it was the last tab a fresh s
 on the first remaining project while the picker returns to the project list. If no projects
 remain, the window keeps an empty landing tab with the create-group picker open rather than
 inventing a placeholder project. Handed-over projects remain selectable from the picker;
-selecting one opens a locked tab where only `/handback` (or `ctrl+h`) is allowed. Closing the
+selecting one opens a locked tab where only `/handback` (or `ctrl+h`) is allowed — the
+session itself is the other host's tab now, so it is a remote tab rather than a local one. Closing the
 last open tab retires its session and opens the project picker on an empty landing tab instead
 of silently reusing the last project. In the group picker `d` deletes an empty group after typing
 its name; non-empty groups must have their projects deleted first. Groups show how many

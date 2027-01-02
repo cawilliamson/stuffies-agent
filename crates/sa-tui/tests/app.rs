@@ -5714,7 +5714,8 @@ fn keys_are_selected_at_group_and_project_level() {
 #[test]
 fn handover_shows_a_progress_bar_and_blocks_typing() {
     let mut app = App::new("s", "m");
-    let mut progress = HandoverProgress::new("job-1", "work", "demo", "over", sa_tui::clock::now());
+    let mut progress =
+        HandoverProgress::new("job-1", "work", "demo", "over", "s", sa_tui::clock::now());
     progress.phase = "syncing".to_owned();
     progress.bytes_done = 512;
     progress.bytes_total = 1024;

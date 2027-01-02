@@ -1340,6 +1340,12 @@ impl Manager {
                 build.entries_total,
             );
         }
+        // the sessions working in the project come with it, staged in `relocating` state:
+        // the operator carries on prompting from the same client, only now the turns run
+        // on the remote host, and closing the client leaves them running there.
+        let moved = self
+            .send_sessions(conn, job, group, name, "over", &mut remote_client)
+            .await?;
         remote_client
             .call(
                 "project.transfer.import.finish",
@@ -1349,6 +1355,96 @@ impl Manager {
             .map_err(|err| format!("remote import finish failed: {err}"))?;
         drop(file);
         drop(std::fs::remove_file(&archive));
+        self.live_sessions(&mut remote_client, &moved).await?;
+        let ids: Vec<String> = moved.into_iter().map(|(id, _)| id).collect();
+        self.relocate_sessions(&ids)
+            .map_err(|err| err.to_string())?;
+        Ok(())
+    }
+
+    /// sends a project's sessions to the daemon receiving them: the row first, then the log
+    /// in pages. returns each session's id and the state its source held.
+    async fn send_sessions(
+        &self,
+        conn: u64,
+        job: &str,
+        group: &str,
+        name: &str,
+        direction: &str,
+        remote: &mut sa_client::Client,
+    ) -> Result<Vec<(String, SessionState)>, String> {
+        let moves = self
+            .export_project_sessions(group, name)
+            .map_err(|err| err.to_string())?;
+        let total = u64::try_from(moves.len()).unwrap_or(u64::MAX);
+        let mut out = Vec::new();
+        for (index, session) in moves.iter().enumerate() {
+            self.notify_progress(
+                conn,
+                job,
+                group,
+                name,
+                direction,
+                "sessions",
+                0,
+                0,
+                u64::try_from(index).unwrap_or(u64::MAX),
+                total,
+            );
+            remote
+                .call(
+                    "session.transfer.begin",
+                    json!({
+                        "group": group,
+                        "name": name,
+                        "session": serde_json::to_value(session)
+                            .map_err(|err| err.to_string())?,
+                    }),
+                )
+                .await
+                .map_err(|err| format!("remote session begin failed: {err}"))?;
+            let mut from_seq = 0_u64;
+            loop {
+                let page = self
+                    .transfer_session_events(&session.id, from_seq, 500)
+                    .map_err(|err| err.to_string())?;
+                if !page.events.is_empty() {
+                    remote
+                        .call(
+                            "session.transfer.write",
+                            json!({"session_id": session.id, "events": page.events}),
+                        )
+                        .await
+                        .map_err(|err| format!("remote session write failed: {err}"))?;
+                }
+                if !page.more {
+                    break;
+                }
+                from_seq = page.next_seq;
+            }
+            out.push((session.id.clone(), session.state));
+        }
+        self.notify_progress(
+            conn, job, group, name, direction, "sessions", 0, 0, total, total,
+        );
+        Ok(out)
+    }
+
+    /// makes the sessions that just arrived live on the daemon that took them.
+    async fn live_sessions(
+        &self,
+        remote: &mut sa_client::Client,
+        moved: &[(String, SessionState)],
+    ) -> Result<(), String> {
+        for (id, state) in moved {
+            remote
+                .call(
+                    "session.transfer.finish",
+                    json!({"session_id": id, "state": state}),
+                )
+                .await
+                .map_err(|err| format!("remote session finish failed: {err}"))?;
+        }
         Ok(())
     }
 
@@ -1401,6 +1497,7 @@ impl Manager {
                                 .await,
                         );
                     }
+                    manager.drop_relocating_sessions(&group, &name);
                     drop(manager.set_lock_reason(&group, &name, Some(&previous)));
                     manager.notify(
                         conn,
@@ -1436,6 +1533,11 @@ impl Manager {
             .unwrap_or_default()
             .to_owned();
         let total_entries = started.get("entries").and_then(Value::as_u64).unwrap_or(0);
+        // the sessions the remote host worked in travel back before its copy goes: they
+        // land here in `relocating` state and go live once the project is in place.
+        let received = self
+            .pull_sessions(conn, job, group, name, &mut remote_client)
+            .await?;
 
         let local_path = crate::project::project_path(&self.config.projects_dir, group, name);
         let local_manifest = if local_path.exists() {
@@ -1647,6 +1749,91 @@ impl Manager {
             )
             .await
             .map_err(|err| format!("remote export finish failed: {err}"))?;
+        self.live_local_sessions(&received)?;
+        Ok(())
+    }
+
+    /// takes a project's sessions from the daemon handing it back: the rows and their logs
+    /// land here in `relocating` state. returns each session's id and the state its source
+    /// held.
+    async fn pull_sessions(
+        &self,
+        conn: u64,
+        job: &str,
+        group: &str,
+        name: &str,
+        remote: &mut sa_client::Client,
+    ) -> Result<Vec<(String, SessionState)>, String> {
+        let listed = remote
+            .call(
+                "session.transfer.list",
+                json!({"group": group, "name": name}),
+            )
+            .await
+            .map_err(|err| format!("remote session list failed: {err}"))?;
+        let moves: Vec<sa_proto::session::SessionMove> =
+            serde_json::from_value(listed.get("sessions").cloned().unwrap_or_else(|| json!([])))
+                .map_err(|err| format!("bad remote session list: {err}"))?;
+        let total = u64::try_from(moves.len()).unwrap_or(u64::MAX);
+        let mut out = Vec::new();
+        for (index, session) in moves.iter().enumerate() {
+            self.notify_progress(
+                conn,
+                job,
+                group,
+                name,
+                "back",
+                "sessions",
+                0,
+                0,
+                u64::try_from(index).unwrap_or(u64::MAX),
+                total,
+            );
+            self.transfer_session_begin(group, name, session)
+                .map_err(|err| err.to_string())?;
+            let mut from_seq = 0_u64;
+            loop {
+                let page = remote
+                    .call(
+                        "session.transfer.events",
+                        json!({
+                            "session_id": session.id,
+                            "from_seq": from_seq,
+                            "limit": 500,
+                        }),
+                    )
+                    .await
+                    .map_err(|err| format!("remote session events failed: {err}"))?;
+                let events: Vec<Event> = serde_json::from_value(
+                    page.get("events").cloned().unwrap_or_else(|| json!([])),
+                )
+                .map_err(|err| format!("bad remote session events: {err}"))?;
+                if !events.is_empty() {
+                    self.transfer_session_write(&session.id, &events)
+                        .map_err(|err| err.to_string())?;
+                }
+                if !page.get("more").and_then(Value::as_bool).unwrap_or(false) {
+                    break;
+                }
+                from_seq = page
+                    .get("next_seq")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(from_seq);
+            }
+            out.push((session.id.clone(), session.state));
+        }
+        self.notify_progress(
+            conn, job, group, name, "back", "sessions", 0, 0, total, total,
+        );
+        Ok(out)
+    }
+
+    /// makes the sessions that just arrived live on this daemon.
+    fn live_local_sessions(&self, moved: &[(String, SessionState)]) -> Result<(), String> {
+        for (id, state) in moved {
+            self.transfer_session_finish(id, *state)
+                .map_err(|err| err.to_string())?;
+        }
         Ok(())
     }
 
@@ -2027,7 +2214,183 @@ impl Manager {
             drop(std::fs::remove_file(&job.archive));
             self.set_lock_reason(&job.group, &job.name, job.previous_lock.as_deref())?;
         }
+        self.drop_relocating_sessions(group, name);
         Ok(())
+    }
+
+    // ---- sessions travel with their project ---------------------------------
+
+    /// the sessions working in a project, each with where it sits under the project root.
+    fn project_sessions(
+        &self,
+        group: &str,
+        name: &str,
+    ) -> Result<Vec<(SessionRow, String)>, ManagerError> {
+        let root = std::fs::canonicalize(&self.config.projects_dir)
+            .unwrap_or_else(|_| self.config.projects_dir.clone());
+        let path = crate::project::project_path(&root, group, name);
+        let path = std::fs::canonicalize(&path).unwrap_or(path);
+        let mut out = Vec::new();
+        for summary in self.store.list_sessions()? {
+            if matches!(
+                summary.state,
+                SessionState::Deleted | SessionState::Relocated | SessionState::Relocating
+            ) {
+                continue;
+            }
+            let cwd =
+                std::fs::canonicalize(&summary.cwd).unwrap_or_else(|_| PathBuf::from(&summary.cwd));
+            let Ok(rel) = cwd.strip_prefix(&path) else {
+                continue;
+            };
+            let Some(row) = self.store.get_session(&summary.id)? else {
+                continue;
+            };
+            out.push((row, rel.to_string_lossy().into_owned()));
+        }
+        Ok(out)
+    }
+
+    /// the sessions working in a project, described for another daemon: their working
+    /// directories are relative to the project root, so the receiver places them under its
+    /// own root, which need not be the same path.
+    pub fn export_project_sessions(
+        &self,
+        group: &str,
+        name: &str,
+    ) -> Result<Vec<sa_proto::session::SessionMove>, ManagerError> {
+        Ok(self
+            .project_sessions(group, name)?
+            .into_iter()
+            .map(|(row, cwd_rel)| {
+                sa_proto::session::SessionMove::new(
+                    row.id,
+                    row.title,
+                    row.state,
+                    cwd_rel,
+                    row.model,
+                    row.effort,
+                    row.created_at,
+                    row.updated_at,
+                )
+            })
+            .collect())
+    }
+
+    /// one page of a session's log for another daemon carrying it away, with each event's
+    /// seq and time intact.
+    pub fn transfer_session_events(
+        &self,
+        session_id: &str,
+        from_seq: u64,
+        limit: usize,
+    ) -> Result<sa_proto::session::SessionTransferEventsResult, ManagerError> {
+        if self.store.get_session(session_id)?.is_none() {
+            return Err(ManagerError::Rpc(not_found(session_id)));
+        }
+        let (events, more) = self
+            .store
+            .events_between(session_id, from_seq, None, limit)?;
+        let next_seq = events.last().map_or(from_seq, |event| event.seq);
+        Ok(sa_proto::session::SessionTransferEventsResult::new(
+            events, more, next_seq,
+        ))
+    }
+
+    /// receives a session's row: it lands under this daemon's project root in `relocating`
+    /// state, so no turn can start on a log that has only half arrived.
+    pub fn transfer_session_begin(
+        &self,
+        group: &str,
+        name: &str,
+        session: &sa_proto::session::SessionMove,
+    ) -> Result<(), ManagerError> {
+        let root = std::fs::canonicalize(&self.config.projects_dir)
+            .unwrap_or_else(|_| self.config.projects_dir.clone());
+        let cwd = crate::project::project_path(&root, group, name).join(&session.cwd_rel);
+        let row = SessionRow {
+            id: session.id.clone(),
+            title: session.title.clone(),
+            state: SessionState::Relocating,
+            owner_host: self.config.host_fingerprint.clone(),
+            owner_epoch: 0,
+            cwd: cwd.display().to_string(),
+            repo_id: None,
+            model: session.model.clone(),
+            effort: session.effort.clone(),
+            created_at: session.created_at,
+            updated_at: session.updated_at,
+        };
+        self.store.import_session(&row, &[])?;
+        Ok(())
+    }
+
+    /// appends one page of a received log, keeping the source's seq and times.
+    pub fn transfer_session_write(
+        &self,
+        session_id: &str,
+        events: &[Event],
+    ) -> Result<(), ManagerError> {
+        self.store.import_events(session_id, events)?;
+        Ok(())
+    }
+
+    /// the log is all here: the session takes the state its source held (a session that
+    /// was not in flight arrives ready for turns), and every client is told the set of
+    /// sessions changed.
+    pub fn transfer_session_finish(
+        &self,
+        session_id: &str,
+        state: SessionState,
+    ) -> Result<(), ManagerError> {
+        let state = match state {
+            SessionState::Relocating | SessionState::Relocated | SessionState::Deleted => {
+                SessionState::Active
+            }
+            other => other,
+        };
+        self.store.set_session_state(session_id, state)?;
+        self.announce_sessions();
+        Ok(())
+    }
+
+    /// marks sessions as moved to another host: read-only here, and no longer this
+    /// daemon's turns to sweep, until they move back.
+    pub fn relocate_sessions(&self, ids: &[String]) -> Result<(), ManagerError> {
+        for id in ids {
+            self.store.set_session_state(id, SessionState::Relocated)?;
+            self.append(
+                id,
+                kinds::SESSION_STATE,
+                &json!({"state": "relocated", "reason": "handover"}),
+            )?;
+        }
+        self.announce_sessions();
+        Ok(())
+    }
+
+    /// deletes the half-received sessions a failed move left behind in a project.
+    fn drop_relocating_sessions(&self, group: &str, name: &str) {
+        let Ok(sessions) = self.store.list_sessions() else {
+            return;
+        };
+        let root = std::fs::canonicalize(&self.config.projects_dir)
+            .unwrap_or_else(|_| self.config.projects_dir.clone());
+        let path = crate::project::project_path(&root, group, name);
+        let path = std::fs::canonicalize(&path).unwrap_or(path);
+        for summary in sessions {
+            if summary.state != SessionState::Relocating {
+                continue;
+            }
+            let cwd =
+                std::fs::canonicalize(&summary.cwd).unwrap_or_else(|_| PathBuf::from(&summary.cwd));
+            if cwd.starts_with(&path) {
+                drop(
+                    self.store
+                        .set_session_state(&summary.id, SessionState::Deleted),
+                );
+            }
+        }
     }
 
     /// the shell `/term` opens on this daemon's host.
