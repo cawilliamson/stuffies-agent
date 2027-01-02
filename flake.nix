@@ -82,6 +82,7 @@
               pkgs.clang
               pkgs.clippy
               pkgs.cmake
+              pkgs.gnupg
               pkgs.llvmPackages.libclang
               pkgs.marksman
               pkgs.pkg-config
